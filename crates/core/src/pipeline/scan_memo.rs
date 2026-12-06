@@ -11,8 +11,9 @@ use crate::config::Settings;
 use crate::detect::Game;
 use crate::engine::mvmz::lookahead::Candidate;
 use crate::extract::Extraction;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,17 +38,52 @@ const SCANNED_EXTENSIONS: &[&str] = &[
     "json", "js", "txt", "csv", "tsv", "yaml", "yml", "xml", "ini",
 ];
 
+struct CachedResource {
+    path: PathBuf,
+    stamp: Option<(u64, u128)>,
+    file: crate::resources::ResourceFile,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    Some((meta.len(), modified))
+}
+
 /// One finished scan.
 pub(crate) struct Scan {
     fingerprint: u64,
     pub(crate) ex: Extraction<'static>,
     /// The lookahead candidates that are not extracted lines, for the pair
-    /// in the fingerprint. Computed on first use.
+    /// in the fingerprint. Computed on first use, or seeded by the monitor scan.
     lookahead: OnceLock<Vec<Candidate>>,
+    #[cfg(test)]
+    lookahead_runs: AtomicUsize,
     /// Drawn text back to the extracted line it came from.
     pub(crate) resolver: crate::engine::mvmz::resolve::Resolver,
     /// Each location's scene group, read on first use.
     groups: OnceLock<Vec<crate::engine::mvmz::scenes::Group>>,
+    /// Incremental screen-monitor sightings across Auto fix batches.
+    sightings: Mutex<crate::observe::SightingsMemo>,
+    /// Assembled scenes for this scan, built once on first use.
+    scenes: OnceLock<Vec<super::scene::Scene>>,
+    /// Character mentions and candidates for this scan, built once on first use.
+    characters: OnceLock<Arc<crate::characters::Scanned>>,
+    /// Last-loaded character/glossary resource file, reloaded when its
+    /// modification time or size changes.
+    resource_file: Mutex<Option<CachedResource>>,
+    /// Section lookup for every extracted line, built once on first use.
+    sections: OnceLock<HashMap<String, super::Section>>,
+    /// Proper-name glossary extracted from database JSON files, built once on first use.
+    glossary: OnceLock<Vec<String>>,
+    #[cfg(test)]
+    section_builds: AtomicUsize,
+    #[cfg(test)]
+    glossary_builds: AtomicUsize,
 }
 
 impl Scan {
@@ -59,8 +95,46 @@ impl Scan {
             ),
             ex,
             lookahead: OnceLock::new(),
+            #[cfg(test)]
+            lookahead_runs: AtomicUsize::new(0),
             groups: OnceLock::new(),
+            sightings: Mutex::new(crate::observe::SightingsMemo::default()),
+            scenes: OnceLock::new(),
+            characters: OnceLock::new(),
+            resource_file: Mutex::new(None),
+            sections: OnceLock::new(),
+            glossary: OnceLock::new(),
+            #[cfg(test)]
+            section_builds: AtomicUsize::new(0),
+            #[cfg(test)]
+            glossary_builds: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn drawn_sightings(
+        &self,
+        game: &Game,
+        src: &str,
+        tgt: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        self.sightings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .read(game, src, tgt)
+    }
+
+    pub(crate) fn warm_drawn_sightings(
+        &self,
+        game: &Game,
+        src: &str,
+        tgt: &str,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<()> {
+        self.sightings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .read_until_stop(game, src, tgt, Some(stop))
+            .map(|_| ())
     }
 
     pub(crate) fn groups(
@@ -74,8 +148,107 @@ impl Scan {
         Ok(self.groups.get_or_init(|| groups))
     }
 
+    pub(crate) fn scenes(&self, game: &Game) -> anyhow::Result<&[super::scene::Scene]> {
+        if let Some(scenes) = self.scenes.get() {
+            return Ok(scenes);
+        }
+        let assembled = super::scene::assemble_from(&self.ex, self.groups(game)?);
+        Ok(self.scenes.get_or_init(|| assembled))
+    }
+
+    pub(crate) fn resource_file(
+        &self,
+        game: &Game,
+        pair: (&str, &str),
+    ) -> anyhow::Result<(PathBuf, crate::resources::ResourceFile)> {
+        let path = crate::resources::resource_path(game, pair.0, pair.1)?;
+        let stamp = file_stamp(&path);
+        {
+            let guard = self
+                .resource_file
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(cached) = guard
+                .as_ref()
+                .filter(|cached| cached.path == path && cached.stamp == stamp)
+            {
+                return Ok((path, cached.file.clone()));
+            }
+        }
+        let file = crate::resources::read_resource_file(&path)?;
+        let mut guard = self
+            .resource_file
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = Some(CachedResource {
+            path: path.clone(),
+            stamp,
+            file: file.clone(),
+        });
+        Ok((path, file))
+    }
+
+    pub(crate) fn characters(
+        &self,
+        game: &Game,
+        pair: (&str, &str),
+    ) -> anyhow::Result<crate::characters::Index> {
+        let scanned = if let Some(scanned) = self.characters.get() {
+            scanned.clone()
+        } else {
+            let scenes = self.scenes(game)?;
+            let built = Arc::new(crate::characters::Scanned::new(
+                game,
+                scenes,
+                &self.ex.name_box_names,
+            )?);
+            self.characters.get_or_init(|| built).clone()
+        };
+        let (path, file) = self.resource_file(game, pair)?;
+        Ok(crate::characters::Index::from_scanned(scanned, path, file))
+    }
+
+    pub(crate) fn section_map(&self) -> &HashMap<String, super::Section> {
+        self.sections.get_or_init(|| {
+            #[cfg(test)]
+            self.section_builds.fetch_add(1, Ordering::Relaxed);
+            super::section_map(&self.ex)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn section_builds(&self) -> usize {
+        self.section_builds.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn glossary(&self, game: &Game) -> &[String] {
+        self.glossary.get_or_init(|| {
+            #[cfg(test)]
+            self.glossary_builds.fetch_add(1, Ordering::Relaxed);
+            super::extract_glossary(game)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glossary_builds(&self) -> usize {
+        self.glossary_builds.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn seed_lookahead(&self, candidates: Vec<Candidate>) {
+        let _ = self.lookahead.set(candidates);
+    }
+
     pub(crate) fn lookahead(&self, compute: impl FnOnce() -> Vec<Candidate>) -> &[Candidate] {
-        self.lookahead.get_or_init(compute)
+        self.lookahead.get_or_init(|| {
+            #[cfg(test)]
+            self.lookahead_runs.fetch_add(1, Ordering::Relaxed);
+            compute()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookahead_runs(&self) -> usize {
+        self.lookahead_runs.load(Ordering::Relaxed)
     }
 }
 
@@ -160,6 +333,16 @@ thread_local! {
 #[cfg(any(test, feature = "gui-test-support"))]
 pub fn walks_on_this_thread() -> usize {
     WALKS.with(std::cell::Cell::get)
+}
+
+/// Settings stamped with the session's pair so `observe::start_session` and
+/// every Auto fix round compute the same [`fingerprint`].
+pub(crate) fn paired_settings(cfg: &Settings, game: &Path, src: &str, tgt: &str) -> Settings {
+    let mut paired = cfg.clone();
+    paired.insert("source_language".into(), src.into());
+    paired.insert("target_language".into(), tgt.into());
+    crate::lang::selection::pin_game_source(&mut paired, game, src);
+    paired
 }
 
 /// The scan's inputs: every file it can read, by size and modification time,

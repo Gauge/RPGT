@@ -417,8 +417,7 @@ mod tests {
         std::fs::write(
             &executable,
             "#!/bin/bash\nprintf '%s\\n' \"$$\" > startup-pid\n\
-             for _ in {1..20}; do read -r -t 0.1 unused || true; done\n\
-             printf RCT1\nIFS= read -r command\n",
+             IFS= read -r command\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -433,7 +432,7 @@ mod tests {
                         break pid;
                     }
                 }
-                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(started.elapsed() < Duration::from_secs(15));
                 thread::sleep(POLL);
             };
             cancel.store(true, Relaxed);

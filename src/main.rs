@@ -36,6 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Internal helper spawned during "Restart now" to apply a staged update.
+    #[command(hide = true)]
+    ApplyUpdate {
+        #[arg(long)]
+        app_dir: std::path::PathBuf,
+    },
     /// Run headless diagnostics: a shareable report and a local issue log
     #[command(hide = true)]
     Diagnose {
@@ -181,11 +187,6 @@ enum Command {
         lang: Option<String>,
         #[arg(long)]
         target: Option<String>,
-    },
-    /// Export or import one game's translations
-    Pack {
-        #[command(subcommand)]
-        action: PackCommand,
     },
     /// List characters or set their pronouns for a game and language pair
     Characters {
@@ -691,77 +692,6 @@ fn print_user_model(model: &runtime::user_model::UserModel) {
     }
 }
 
-#[derive(Subcommand)]
-enum PackCommand {
-    /// Export the translation for one language pair
-    Export {
-        game: std::path::PathBuf,
-        file: std::path::PathBuf,
-        /// Override the game's detected or configured source language
-        #[arg(long)]
-        lang: Option<String>,
-        /// Override the configured target language
-        #[arg(long)]
-        target: Option<String>,
-    },
-    /// Import a translation into the pack's language pair
-    Import {
-        game: std::path::PathBuf,
-        file: std::path::PathBuf,
-        /// Confirm import even when the game fingerprint differs
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-fn pack(action: PackCommand) -> anyhow::Result<()> {
-    use rpgt::pack;
-    use std::io::Write;
-
-    let cfg = config::try_load_config()?;
-    match action {
-        PackCommand::Export {
-            game,
-            file,
-            lang,
-            target,
-        } => {
-            let detected = detect::Game::detect(
-                game.to_str()
-                    .ok_or_else(|| anyhow::anyhow!("game path is not valid Unicode"))?,
-            )?;
-            let source = flow::effective_source_language(&cfg, lang.as_deref(), &detected.path)?
-                .ok_or_else(|| anyhow::anyhow!(flow::SOURCE_NOT_DETECTED))?;
-            let target = target.unwrap_or_else(|| flow::target_language(&cfg));
-            pack::export(&game, &file, &cfg, &source, &target)?;
-            println!("Translation pack written to {}", file.display());
-        }
-        PackCommand::Import { game, file, yes } => {
-            let pending = pack::PendingImport::open(&game, &file, &cfg)?;
-            let mut confirmed = yes;
-            if !pending.fingerprint_matches() {
-                eprintln!("{}", pack::FINGERPRINT_WARNING);
-                if !confirmed {
-                    eprint!("Continue importing? [y/N] ");
-                    std::io::stderr().flush()?;
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-                    if !confirmed {
-                        println!("Import cancelled.");
-                        return Ok(());
-                    }
-                }
-            }
-            let (source, target) = pending.pair();
-            let pair = format!("{source} → {target}");
-            let report = pending.merge(&cfg, confirmed)?;
-            println!("Imported into {pair}. {report}");
-        }
-    }
-    Ok(())
-}
-
 #[derive(Args)]
 struct ActivityArgs {
     /// List saved sessions, newest first
@@ -857,6 +787,13 @@ fn run_gui() -> anyhow::Result<()> {
         }
     }));
     let result = (|| {
+        let app_dir = config::app_dir();
+        if rpgt::update::apply_pending_on_startup(&app_dir)
+            == rpgt::update::StartupUpdateAction::ExitForRestart
+        {
+            return Ok(());
+        }
+        let _instance_lock = rpgt::update::acquire_instance_shared_lock(&app_dir);
         let cfg = config::try_load_config()?;
         let _activity = activity::start_session(&cfg);
         gui::run()
@@ -883,7 +820,10 @@ fn main() -> anyhow::Result<()> {
     };
     let _activity = if matches!(
         &command,
-        Command::Activity(_) | Command::Explore { .. } | Command::DiagnosticExplorer { .. }
+        Command::Activity(_)
+            | Command::ApplyUpdate { .. }
+            | Command::Explore { .. }
+            | Command::DiagnosticExplorer { .. }
     ) {
         None
     } else {
@@ -896,6 +836,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     match command {
+        Command::ApplyUpdate { app_dir } => rpgt::update::run_apply_update_helper(&app_dir),
         Command::Diagnose {
             game,
             mode,
@@ -953,7 +894,6 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Activity(args) => saved_activity(args),
         Command::Models { action, pair } => models(action, pair),
-        Command::Pack { action } => pack(action),
         Command::Improve {
             game,
             line,
@@ -1621,5 +1561,24 @@ mod tests {
                 ..
             }) if game == "some-game"
         ));
+    }
+
+    #[test]
+    fn cli_has_no_pack_subcommand() {
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("\n  pack"), "{help}");
+        for args in [
+            ["rpgt", "pack", "export", "game", "out.rpgmrt"].as_slice(),
+            ["rpgt", "pack", "import", "game", "in.rpgmrt"].as_slice(),
+        ] {
+            let err = Cli::try_parse_from(args)
+                .err()
+                .expect("pack subcommand should be rejected");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{err}"
+            );
+        }
     }
 }

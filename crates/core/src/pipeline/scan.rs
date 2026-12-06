@@ -30,6 +30,9 @@ pub(super) struct Sources {
     pub runtime: BTreeSet<String>,
     pub lookahead: Vec<String>,
     pub lookahead_set: BTreeSet<String>,
+    /// All lookahead candidates excluding only the pre-diagnostic extracted
+    /// strings, matching what `textfit::install_display` computes during inject.
+    pub lookahead_for_inject: Option<BTreeSet<String>>,
     pub lookahead_files: HashMap<String, String>,
     pub lookahead_params: BTreeSet<String>,
 }
@@ -95,13 +98,33 @@ impl Scan<'_> {
         log: &mut dyn FnMut(&str),
     ) -> anyhow::Result<Sources> {
         let g = self.game;
+        if g.engine == EngineKind::Unity && only.is_some() {
+            // Unity live batches only translate the lines the plugin asked for;
+            // there is no RPG Maker boot guard, screen monitor, or JS lookahead.
+            return Ok(Sources {
+                queued: BTreeSet::new(),
+                draws: BTreeSet::new(),
+                replayed_draws: false,
+                runtime: BTreeSet::new(),
+                lookahead: Vec::new(),
+                lookahead_set: BTreeSet::new(),
+                lookahead_for_inject: None,
+                lookahead_files: HashMap::new(),
+                lookahead_params: BTreeSet::new(),
+            });
+        }
+        let extracted_before_diag: HashSet<String> = ex.seen.iter().cloned().collect();
         crate::engine::mvmz::boot_guard::add_diagnostic_candidates(g, tgt, ex);
         let backstop_enabled = textfit::backstop_enabled(cfg);
         let queued = observe::queued(&g.path, src, tgt)?;
         let mut draws = BTreeSet::new();
         let mut replayed_draws = false;
         if backstop_enabled && !src.is_empty() {
-            match observe::drawn_sightings(g, src, tgt) {
+            let sightings = match memo_scan {
+                Some(scan) => scan.drawn_sightings(g, src, tgt),
+                None => observe::drawn_sightings(g, src, tgt),
+            };
+            match sightings {
                 Ok(sightings) => {
                     draws = sightings;
                     replayed_draws = true;
@@ -133,23 +156,26 @@ impl Scan<'_> {
         let mut lookahead_files: HashMap<String, String> = HashMap::new();
         let mut lookahead_params = BTreeSet::new();
         let engine_has_runtime_text_fit = g.engine.caps().text_fit == TextFitMode::Runtime;
+        let mut lookahead_for_inject = None;
         let lookahead: Vec<String> =
             if backstop_enabled && !src.is_empty() && engine_has_runtime_text_fit {
-                let found: Vec<_> = match memo_scan {
-                    // The session's candidates exclude extracted lines only;
-                    // this run's runtime-only lines leave them here.
-                    Some(scan) => session_lookahead(g, cfg, scan, (src, tgt))
-                        .iter()
-                        .filter(|candidate| !runtime.contains(&candidate.text))
-                        .cloned()
-                        .collect(),
+                let all_found: Vec<_> = match memo_scan {
+                    Some(scan) => session_lookahead(g, cfg, scan, (src, tgt)).to_vec(),
                     None => crate::engine::mvmz::lookahead::candidates(
                         g,
                         (src, tgt),
-                        &|text| extracted.contains(text) || runtime.contains(text),
+                        &|text| extracted_before_diag.contains(text),
                         assets,
                     ),
                 };
+                lookahead_for_inject = Some(all_found.iter().map(|c| c.text.clone()).collect());
+                let found: Vec<_> = all_found
+                    .into_iter()
+                    .filter(|candidate| {
+                        !extracted.contains(candidate.text.as_str())
+                            && !runtime.contains(&candidate.text)
+                    })
+                    .collect();
                 let patterns = found.iter().filter(|c| c.pattern).count();
                 if !found.is_empty() {
                     log(&format!(
@@ -195,6 +221,7 @@ impl Scan<'_> {
             runtime,
             lookahead,
             lookahead_set,
+            lookahead_for_inject,
             lookahead_files,
             lookahead_params,
         })
@@ -321,5 +348,126 @@ mod tests {
         let progress = ctl.snapshot();
         assert!(progress.total > 0);
         assert_eq!(progress.done, progress.total);
+    }
+
+    #[test]
+    fn session_sources_reuses_monitor_history_and_resets_for_new_session_or_pair() {
+        let home = TestHome::new();
+        // Use a unique folder basename so `game.title` (and `feed_dir(&game)`)
+        // cannot collide with parallel tests sharing `app_dir()`.
+        let root = home.path().join(home.path().file_name().unwrap());
+        std::fs::create_dir_all(root.join("js")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("js/rmmz_core.js"), "// synthetic MZ core").unwrap();
+        std::fs::write(root.join("data/Map001.json"), r#"{"events":[]}"#).unwrap();
+        let game = Game::detect(root.to_str().unwrap()).unwrap();
+
+        let src = "Japanese";
+        let tgt = "English";
+        let cov_dir = crate::game_store::coverage_dir(&game.path, src, tgt).unwrap();
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        let line = json!({
+            "v": 3,
+            "scene": "Scene_Map",
+            "mapId": 1,
+            "rendered_windows": true,
+            "windows": [],
+            "lines": [{"w": "Window_Base", "bitmap": 1, "x": 10, "y": 20, "t": "冒険を始める"}],
+            "drawn": [{"w": "Window_Base", "b": 1, "x": 10, "y": 20, "t": "冒険を始める"}],
+            "visible": []
+        });
+        let raw = format!("{line}\n");
+        std::fs::write(cov_dir.join("session-0001.jsonl"), &raw).unwrap();
+        std::fs::write(
+            cov_dir.join("session-0001.json"),
+            json!({
+                "v": 1,
+                "measurement": {"distinct": 0, "judged": 0, "untranslated": 0},
+                "diagnostic": [],
+                "bytes": raw.len() as u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = Settings::default();
+        let ctl = Ctl::default();
+        let memo = scan_memo::ScanMemo::default();
+        let (scan, _) = session_scan(&game, &cfg, &ctl, &memo).unwrap();
+        let scanner = Scan {
+            game: &game,
+            ctl: &ctl,
+        };
+        let assets = game.assets();
+
+        // First Auto fix batch decodes the history once.
+        let before1 = observe::sighting_rows_decoded();
+        let mut ex1 = scan.ex.detached();
+        let s1 = scanner
+            .sources(
+                &cfg,
+                &mut ex1,
+                assets.as_ref(),
+                Some(&scan),
+                (src, tgt),
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(observe::sighting_rows_decoded() - before1, 1);
+        assert!(s1.draws.contains("冒険を始める"));
+
+        // Second Auto fix batch in the same session decodes 0 snapshots.
+        let before2 = observe::sighting_rows_decoded();
+        let mut ex2 = scan.ex.detached();
+        let s2 = scanner
+            .sources(
+                &cfg,
+                &mut ex2,
+                assets.as_ref(),
+                Some(&scan),
+                (src, tgt),
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(observe::sighting_rows_decoded() - before2, 0);
+        assert_eq!(s1.draws, s2.draws);
+
+        // A full Translate run without a play session keeps its single read.
+        let before_full = observe::sighting_rows_decoded();
+        let mut ex_full = scan.ex.detached();
+        let s_full = scanner
+            .sources(
+                &cfg,
+                &mut ex_full,
+                assets.as_ref(),
+                None,
+                (src, tgt),
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(observe::sighting_rows_decoded() - before_full, 1);
+        assert_eq!(s1.draws, s_full.draws);
+
+        // A new play session starts fresh.
+        let fresh_memo = scan_memo::ScanMemo::default();
+        let (fresh_scan, _) = session_scan(&game, &cfg, &ctl, &fresh_memo).unwrap();
+        let before_fresh = observe::sighting_rows_decoded();
+        let mut ex_fresh = fresh_scan.ex.detached();
+        let s_fresh = scanner
+            .sources(
+                &cfg,
+                &mut ex_fresh,
+                assets.as_ref(),
+                Some(&fresh_scan),
+                (src, tgt),
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(observe::sighting_rows_decoded() - before_fresh, 1);
+        assert_eq!(s1.draws, s_fresh.draws);
     }
 }

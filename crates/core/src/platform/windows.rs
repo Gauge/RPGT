@@ -529,11 +529,65 @@ pub(super) fn legacy_browser_roots(_copy: &Path, _name: &str) -> Result<Vec<Path
     Ok(Vec::new())
 }
 
-pub(super) fn file_identity(path: &Path) -> io::Result<Option<(u32, u64)>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileRevision {
+    volume_serial: u32,
+    file_index: u64,
+    len: u64,
+    created: u64,
+    modified: u64,
+}
+
+impl FileRevision {
+    /// NTFS and ReFS assign a non-zero volume serial and MFT file index
+    /// (carrying a sequence number in its upper bits). A zero value means the
+    /// filesystem does not provide a stable file ID, so callers fall back to a
+    /// full re-read.
+    pub(crate) fn is_reliable(self) -> bool {
+        self.volume_serial != 0 && self.file_index != 0
+    }
+
+    pub(crate) fn len(self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn same_file(self, other: Self) -> bool {
+        self.is_reliable()
+            && other.is_reliable()
+            && self.volume_serial == other.volume_serial
+            && self.file_index == other.file_index
+    }
+}
+
+pub(crate) fn file_revision_of(file: &fs::File) -> io::Result<FileRevision> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
+    let mut record = BY_HANDLE_FILE_INFORMATION::default();
+    // The file handle and writable record live through the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut record) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Ok(FileRevision {
+        volume_serial: record.dwVolumeSerialNumber,
+        file_index: join(record.nFileIndexHigh, record.nFileIndexLow),
+        len: join(record.nFileSizeHigh, record.nFileSizeLow),
+        created: join(
+            record.ftCreationTime.dwHighDateTime,
+            record.ftCreationTime.dwLowDateTime,
+        ),
+        modified: join(
+            record.ftLastWriteTime.dwHighDateTime,
+            record.ftLastWriteTime.dwLowDateTime,
+        ),
+    })
+}
+
+pub(crate) fn file_revision(path: &Path) -> io::Result<Option<FileRevision>> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     let file = match fs::File::options()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
@@ -543,13 +597,22 @@ pub(super) fn file_identity(path: &Path) -> io::Result<Option<(u32, u64)>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut record = BY_HANDLE_FILE_INFORMATION::default();
-    // The file handle and writable record live through the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut record) } == 0 {
-        return Err(io::Error::last_os_error());
+    file_revision_of(&file).map(Some)
+}
+
+/// Lower the calling thread's CPU and I/O priority to Windows background mode
+/// so maintenance passes never starve gameplay or translation.
+pub(crate) fn set_background_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     }
-    let index = (u64::from(record.nFileIndexHigh) << 32) | u64::from(record.nFileIndexLow);
-    Ok(Some((record.dwVolumeSerialNumber, index)))
+}
+
+pub(super) fn file_identity(path: &Path) -> io::Result<Option<(u32, u64)>> {
+    Ok(file_revision(path)?.map(|rev| (rev.volume_serial, rev.file_index)))
 }
 
 #[cfg(test)]

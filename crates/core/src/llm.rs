@@ -140,6 +140,10 @@ pub(crate) fn activity_request(
 /// Activity shows whether requests really run in parallel.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+pub(crate) fn has_in_flight() -> bool {
+    IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 pub(crate) fn activity_response(
     id: Option<u64>,
     status: Option<u16>,
@@ -1097,6 +1101,50 @@ impl<'a> BatchRequest<'a> {
             ..self
         }
     }
+
+    fn to_owned_request(self) -> OwnedBatchRequest {
+        OwnedBatchRequest {
+            strings: self.strings.to_vec(),
+            source_lang: self.source_lang.to_owned(),
+            target_lang: self.target_lang.to_owned(),
+            contexts: self.contexts.map(<[String]>::to_vec),
+            glossary: self.glossary.to_vec(),
+            decisions: self.decisions.to_vec(),
+            speakers: self.scene.speakers.to_vec(),
+            characters: self.scene.characters.to_vec(),
+            shown: self.scene.shown.to_vec(),
+        }
+    }
+}
+
+struct OwnedBatchRequest {
+    strings: Vec<String>,
+    source_lang: String,
+    target_lang: String,
+    contexts: Option<Vec<String>>,
+    glossary: Vec<(String, String)>,
+    decisions: Vec<(String, String)>,
+    speakers: Vec<Option<String>>,
+    characters: Vec<String>,
+    shown: Vec<Option<String>>,
+}
+
+impl OwnedBatchRequest {
+    fn as_request(&self) -> BatchRequest<'_> {
+        BatchRequest {
+            strings: &self.strings,
+            source_lang: &self.source_lang,
+            target_lang: &self.target_lang,
+            contexts: self.contexts.as_deref(),
+            glossary: &self.glossary,
+            decisions: &self.decisions,
+            scene: ScenePrompt {
+                speakers: &self.speakers,
+                characters: &self.characters,
+                shown: &self.shown,
+            },
+        }
+    }
 }
 
 // A missing row is reserved for a discarded cap hit. Callers use the
@@ -1178,12 +1226,14 @@ pub struct Llm {
     /// every batch, but the file holds every endpoint's profile and is rewritten
     /// whole — 1 000 batches of a long run should not mean 1 000 rewrites of it.
     profile_saved: RefCell<Option<std::time::SystemTime>>,
+    saved_profile_value: RefCell<Option<Value>>,
     /// Hand the whole response body to the wire sink, not only the summary
     /// line. Off by default: a body carries the game's own text.
     pub trace_raw: bool,
     measurements: RefCell<Option<TranslationMeasurements>>,
     batch_worker: bool,
     cooldown: Option<Arc<backend::RequestCooldown>>,
+    pool: RefCell<Option<Arc<crate::harness::WorkPool>>>,
     pressure: Arc<AtomicBool>,
     batch_cap_rejected: Cell<bool>,
     lab_seed: Option<u32>,
@@ -1424,9 +1474,11 @@ impl Llm {
             last_call: RefCell::new(None),
             last_finish: RefCell::new(String::new()),
             profile_saved: RefCell::new(None),
+            saved_profile_value: RefCell::new(None),
             measurements: RefCell::new(None),
             batch_worker: false,
             cooldown: None,
+            pool: RefCell::new(None),
             pressure: Arc::default(),
             lab_seed: None,
             lab_skip_preflight: false,
@@ -1566,8 +1618,21 @@ impl Llm {
         worker.lab_batches.clone_from(&self.lab_batches);
         worker.batch_cap_rejected.set(self.batch_cap_rejected.get());
         worker.cooldown = cooldown;
+        *worker.pool.borrow_mut() = self.pool.borrow().clone();
         worker.start_measurement();
         worker
+    }
+
+    pub(crate) fn set_work_pool(&self, pool: Option<Arc<crate::harness::WorkPool>>) {
+        *self.pool.borrow_mut() = pool;
+    }
+
+    pub(crate) fn work_pool(&self) -> Option<Arc<crate::harness::WorkPool>> {
+        self.pool.borrow().clone()
+    }
+
+    pub(crate) fn sub_worker(&self) -> Self {
+        self.batch_worker(self.cooldown.clone())
     }
 
     pub(crate) fn pressure_signal(&self) -> Arc<AtomicBool> {
@@ -1594,7 +1659,11 @@ impl Llm {
                 profile.note(note);
             }
         }
-        worker.pressure.load(Ordering::Relaxed)
+        let pressured = worker.pressure.load(Ordering::Relaxed);
+        if pressured {
+            self.pressure.store(true, Ordering::Relaxed);
+        }
+        pressured
     }
 
     pub(crate) fn emit_translator_identity(&self, managed: Option<&ManagedModel>) {
@@ -1888,7 +1957,13 @@ impl Llm {
     /// Persist the profile (throughput, demoted knobs, notes) to
     /// `providers.json`. Called on a throttle during a run and once at its end.
     pub fn save_profile(&self) {
-        self.backend.save_profile(&self.profile.borrow());
+        let profile = self.profile.borrow();
+        let current = profile.to_value();
+        if self.saved_profile_value.borrow().as_ref() == Some(&current) {
+            return;
+        }
+        self.backend.save_profile(&profile);
+        *self.saved_profile_value.borrow_mut() = Some(current);
         *self.profile_saved.borrow_mut() = Some(std::time::SystemTime::now());
     }
 
@@ -3413,6 +3488,85 @@ impl Llm {
         self.measure(|metrics| metrics.splits += 1);
         let end = batch.strings.len();
         let middle = end / 2;
+        if let Some(pool) = self
+            .pool
+            .borrow()
+            .clone()
+            .filter(|_| middle > 0 && end > middle)
+        {
+            let right_owned = batch.rows(middle..end, cap_recovery).to_owned_request();
+            let right_worker = self.sub_worker();
+            let claimed = Arc::new(AtomicBool::new(false));
+            let done = Arc::new((
+                std::sync::Mutex::new(None::<std::thread::Result<(Result<SceneReplies>, Llm)>>),
+                std::sync::Condvar::new(),
+            ));
+            let task_claimed = Arc::clone(&claimed);
+            let task_done = Arc::clone(&done);
+            pool.push_subtask(Box::new(move || {
+                if task_claimed.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let res = right_worker.translate_scene_recovering(
+                        right_owned.as_request(),
+                        depth + 1,
+                        split_on_cap,
+                    );
+                    (res, right_worker)
+                }));
+                let (lock, cvar) = &*task_done;
+                *lock.lock().expect("split subtask result") = Some(result);
+                cvar.notify_one();
+            }));
+
+            let left_half = batch.rows(0..middle, cap_recovery);
+            let left_res = self.translate_scene_recovering(left_half, depth + 1, split_on_cap);
+            let wait_right = || {
+                let (lock, cvar) = &*done;
+                let mut guard = lock.lock().expect("split subtask wait");
+                let result = loop {
+                    if let Some(res) = guard.take() {
+                        break res;
+                    }
+                    guard = cvar.wait(guard).expect("split subtask condvar");
+                };
+                let (res, worker) = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                self.absorb_worker(&worker);
+                res
+            };
+
+            let mut out = Vec::with_capacity(end);
+            match left_res {
+                Ok(answers) => out.extend(answers),
+                Err(error) if cap_recovery || stopped(&error) => {
+                    out.extend(failed_rows(left_half.strings.len(), error));
+                }
+                Err(error) => {
+                    if claimed.swap(true, Ordering::AcqRel) {
+                        let _ = wait_right();
+                    }
+                    return Err(error);
+                }
+            }
+            let right_res = if !claimed.swap(true, Ordering::AcqRel) {
+                self.translate_scene_recovering(
+                    batch.rows(middle..end, cap_recovery),
+                    depth + 1,
+                    split_on_cap,
+                )
+            } else {
+                wait_right()
+            };
+            match right_res {
+                Ok(answers) => out.extend(answers),
+                Err(error) => {
+                    // Keep complete replies from the first half in their slots.
+                    out.extend(failed_rows(end - middle, error));
+                }
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(end);
         for range in [0..middle, middle..end] {
             let half = batch.rows(range, cap_recovery);
@@ -4118,7 +4272,7 @@ mod tests {
     fn capture_server_with<T: Send + 'static>(
         replies: Vec<&'static str>,
         capture: impl Fn(&[u8]) -> T + Send + 'static,
-        respond: impl Fn(&str) -> Value + Send + 'static,
+        respond: impl Fn(&str) -> Value + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<T>>>) {
         capture_server_with_status(replies, capture, move |reply| (200, respond(reply)))
     }
@@ -4126,48 +4280,69 @@ mod tests {
     fn capture_server_with_status<T: Send + 'static>(
         replies: Vec<&'static str>,
         capture: impl Fn(&[u8]) -> T + Send + 'static,
-        respond: impl Fn(&str) -> (u16, Value) + Send + 'static,
+        respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<T>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
+        let respond = Arc::new(respond);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let _ = ready_tx.send(());
             let mut reply_index = 0;
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut input = BufReader::new(&stream);
                 let mut request = String::new();
-                input.read_line(&mut request).unwrap();
+                if !matches!(input.read_line(&mut request), Ok(n) if n > 0) {
+                    continue;
+                }
                 let mut length = 0;
                 loop {
                     let mut line = String::new();
-                    if input.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
+                    match input.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if line == "\r\n" => break,
+                        Ok(_) => {
+                            if let Some(value) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
                     }
                 }
                 let mut body = vec![0; length];
-                input.read_exact(&mut body).unwrap();
-                let (status, response) = if request.starts_with("POST /tokenize") {
-                    (200, json!({"tokens": [1, 2, 3]}))
-                } else {
-                    record.lock().unwrap().push(capture(&body));
-                    let reply = replies[reply_index.min(replies.len() - 1)];
-                    reply_index += 1;
-                    respond(reply)
-                };
-                let response = response.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-                    response.len()
-                );
+                if input.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                if request.starts_with("POST /tokenize") {
+                    let response = json!({"tokens": [1, 2, 3]}).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    continue;
+                }
+                record.lock().unwrap().push(capture(&body));
+                let reply = replies[reply_index.min(replies.len() - 1)];
+                reply_index += 1;
+                let respond = Arc::clone(&respond);
+                std::thread::spawn(move || {
+                    let (status, response) = respond(reply);
+                    let response = response.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                });
             }
         });
+        let _ = ready_rx.recv();
         (base, seen)
     }
 
@@ -4354,12 +4529,12 @@ mod tests {
             vec!["Answer"],
             |body| serde_json::from_slice::<Value>(body).unwrap(),
             |reply| {
-                std::thread::sleep(Duration::from_millis(1200));
+                std::thread::sleep(Duration::from_secs(10));
                 json!({"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]})
             },
         );
         let mut llm = endpoint_fixture(base);
-        llm.timeout = 1;
+        llm.timeout = 8;
         assert!(llm
             .translate_single("Source", "English", "French", None)
             .is_none());
@@ -4373,13 +4548,13 @@ mod tests {
             |body| serde_json::from_slice::<Value>(body).unwrap(),
             |reply| {
                 if reply == "Loading" {
-                    std::thread::sleep(Duration::from_millis(1200));
+                    std::thread::sleep(Duration::from_secs(10));
                 }
                 json!({"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]})
             },
         );
         let mut llm = endpoint_fixture(base);
-        llm.timeout = 1;
+        llm.timeout = 8;
         assert_eq!(
             llm.translate_single("Source", "English", "French", None)
                 .as_deref(),

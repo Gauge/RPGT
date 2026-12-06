@@ -134,10 +134,9 @@ fn load_time_auto_fix_end_to_end() {
     let before = hashes(&game.path);
     let ours = |name: &str| name == place.name || name == format!("{}.bak", place.name);
     // A clean start: no seen list from an earlier run, in either store.
-    seen::SeenList::for_game(&game.path, "Japanese", "English", true)
-        .unwrap()
-        .clear()
-        .unwrap();
+    let mut clean = seen::SeenList::for_game(&game.path, "Japanese", "English", true).unwrap();
+    clean.clear().unwrap();
+    clean.sync().unwrap();
     let mut log = |line: &str| {
         if line.contains("CUDA")
             || line.contains("offload")
@@ -190,6 +189,7 @@ fn load_time_auto_fix_end_to_end() {
     let mut watch = crate::observe::start_session(
         &crate::game_store::copy_path(copy.as_ref(), crate::observe::FEED_FILE),
         &dir,
+        &cfg,
         "Japanese",
         "English",
         crate::observe::DEFAULT_PORT,
@@ -223,16 +223,10 @@ fn load_time_auto_fix_end_to_end() {
     }
     session.seen.flush();
     let queued = session.seen.len();
-    let in_file = crate::engine::mvmz::translation_file::read(&file).unwrap()["seen"]
-        .as_array()
-        .map_or(0, |seen| {
-            seen.iter()
-                .filter(|entry| entry.get("text").is_some())
-                .count()
-        });
-    println!("CHECK seen list in the translation file while playing: {in_file} of {queued} lines");
+    let (peeked, _) = seen::SeenList::peek(&game.path, "Japanese", "English", true).unwrap();
+    println!("CHECK seen list while playing: {peeked} of {queued} lines in seen store");
     assert!(queued > 0, "the game showed no untranslated lines");
-    assert_eq!(in_file, queued, "saved as queued");
+    assert_eq!(peeked, queued, "saved as queued");
 
     // A batch while playing: answered into the live section, applied by
     // the plugin from the file, with no inject.
@@ -607,6 +601,7 @@ fn load_time_live_on_a_map() {
     let mut watch = crate::observe::start_session(
         &crate::game_store::copy_path(copy.as_ref(), crate::observe::FEED_FILE),
         &dir,
+        &cfg,
         "Japanese",
         "English",
         crate::observe::DEFAULT_PORT,

@@ -679,7 +679,10 @@ fn copy_directory(
 }
 
 pub(crate) use os::rebuilding_check;
-pub(crate) use os::{is_link, is_sharing_error};
+pub(crate) use os::{
+    file_revision, file_revision_of, is_link, is_sharing_error, set_background_thread_priority,
+    FileRevision,
+};
 
 pub(crate) fn write_result<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
     match result {
@@ -779,6 +782,17 @@ impl Nvml {
             ((self.find)(uuid.as_ptr(), &mut handle) == 0 && (self.memory)(handle, &mut info) == 0)
                 .then_some(info.free)
         }
+    }
+}
+
+/// Return freed heap pages to the OS after dropping a large transient cache
+/// (such as the scan-phase parsed data snapshot before the model phase).
+pub(crate) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only advises the
+    // allocator to return free pages to the OS.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

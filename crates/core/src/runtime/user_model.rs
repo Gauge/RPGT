@@ -605,6 +605,7 @@ pub fn add_with(
     let config = ServerConfig {
         context: profile.context_budget_tokens,
         no_context_shift: profile.no_context_shift,
+        kv_unified: profile.kv_unified,
         parallel: 1,
         max_restarts: 0,
         startup_timeout: LOAD_TIMEOUT,

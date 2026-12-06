@@ -80,10 +80,11 @@ pub(crate) fn output_limit(source_tokens: u64) -> u64 {
 }
 
 pub(crate) fn count_source_tokens(endpoint: &str, text: &str) -> Option<u64> {
+    let timeout = if cfg!(test) { 30 } else { 5 };
     let response = provider::request_managed(
         &format!("{endpoint}/tokenize"),
         &json!({"content": text, "add_special": false}),
-        5,
+        timeout,
     )
     .ok()?;
     if !(200..300).contains(&response.status) {

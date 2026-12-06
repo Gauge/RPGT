@@ -384,7 +384,7 @@ impl Backend for ManagedBackend {
     }
 
     fn dispatch_width(&self, _caps: &BackendCaps) -> DispatchWidth {
-        let controller = DispatchWidth::new(self.widths(), false);
+        let controller = DispatchWidth::managed(self.widths());
         #[cfg(debug_assertions)]
         if let Some(width) = bench_integer("RPGMRT_BENCH_FIXED_SLOTS") {
             let mut controller = controller;

@@ -8,7 +8,7 @@ use std::sync::{LazyLock, OnceLock};
 
 pub(super) const MAX_PLUGIN_PATH: usize = 64;
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum Kind {
     #[default]
     Untyped,
@@ -45,7 +45,7 @@ impl Kind {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Field {
     pub kind: Kind,
     pub label: String,
@@ -159,7 +159,7 @@ pub(super) struct PortraitSelector {
 }
 
 impl Plugin {
-    pub fn portrait_getter(&self) -> Option<Option<PortraitSelector>> {
+    pub(super) fn portrait_getter(&self) -> Option<Option<PortraitSelector>> {
         static GETTER: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"\bGame_Message\.prototype\.faceName\s*=").expect("face getter")
         });
@@ -440,7 +440,7 @@ fn lookup_argument(before: &str, after: &str) -> bool {
 
 type Fields = BTreeMap<String, Field>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Command {
     pub args: Fields,
     pub order: Vec<String>,
@@ -703,17 +703,39 @@ pub(super) fn comment_capture(
     local_display(&body, &doc, sinks)[0].0 == Verdict::Display
 }
 
-pub(super) struct Plugin {
+pub(crate) struct Plugin {
     pub name: String,
     pub relfile: String,
     pub source: String,
     pub doc: jslex::Doc,
-    pub meta: Metadata,
+    pub(super) meta: Metadata,
     positional_text: BTreeMap<String, BTreeSet<usize>>,
     named_text: BTreeMap<(String, String), BTreeSet<String>>,
     field_names: BTreeSet<String>,
     parameter_keys: BTreeSet<String>,
     field_uses: OnceLock<BTreeMap<String, FieldUses>>,
+}
+
+fn read_plugin_source_disk(js: &Path, relfile: &str) -> Option<String> {
+    let dir = js.join("plugins").canonicalize().ok()?;
+    let joined = js.join(relfile);
+    let path = joined.canonicalize().ok()?;
+    if !path.starts_with(dir) {
+        return None;
+    }
+    crate::engine::snapshot::record_disk_read(&joined);
+    std::fs::read_to_string(path).ok()
+}
+
+pub(super) fn load_plugin_source(
+    js: &Path,
+    name: &str,
+    relfile: &str,
+) -> Option<std::sync::Arc<String>> {
+    if let Some(snap) = crate::engine::snapshot::for_path(js) {
+        return snap.plugin_source(name, || read_plugin_source_disk(js, relfile));
+    }
+    read_plugin_source_disk(js, relfile).map(std::sync::Arc::new)
 }
 
 impl Plugin {
@@ -727,13 +749,8 @@ impl Plugin {
             return None;
         }
         let relfile = format!("plugins/{name}.js");
-        let dir = js.join("plugins").canonicalize().ok()?;
-        let path = js.join(&relfile).canonicalize().ok()?;
-        if !path.starts_with(dir) {
-            return None;
-        }
-        let source = std::fs::read_to_string(path).ok()?;
-        Some(Self::from_source(name, relfile, source))
+        let source = load_plugin_source(js, &name, &relfile)?;
+        Some(Self::from_source(name, relfile, (*source).clone()))
     }
 
     fn from_source(name: String, relfile: String, source: String) -> Self {

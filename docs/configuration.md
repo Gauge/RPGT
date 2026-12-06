@@ -49,6 +49,7 @@ legacy per-game maps, it keeps the previous file as `config.json.v4.bak`
 | `working_copy` | absent | Overrides how working copies are built when set by hand: `"thin"` clones or hard-links what the game only reads, `"full"` copies every file (clones still apply). Without it, load-time translation and Unity games get a thin copy, and other games a full one. |
 | `text_backstop_enabled` | `true` | Apply cached runtime text substitutions when drawing. Re-inject to apply a setting change. |
 | `keep_activity_log` | true | Save typed Activity events locally, including any game text they contain. Set under **Settings → Activity and storage**. |
+| `check_for_updates` | true | **Check for updates at start-up** (Settings → Activity and storage). When true, the GUI checks GitHub's `releases/latest` once at start-up. When false, RPGT makes zero network requests for updates. The CLI never checks. |
 | `activity_keep_days`, `activity_keep_mb` | 30, 200 | Maximum age in days since a session started and total size of saved Activity logs in MB (1 MB = 1,000,000 bytes). RPGT prunes the oldest saved sessions first and keeps files still being written. |
 | `trace_api` | false | also dump the raw body of every API call to the log — see *What a call is doing* below |
 
@@ -150,10 +151,11 @@ the history without starting a new session.
 Telemetry under `telemetry/` uses JSON Lines with a per-event `"v": 1`. A
 reader should treat unstamped lines as v1 and report unsupported versions.
 The optional human-readable `rpgmrt_debug.log` prefixes new messages with
-`[v1]`.
+`[v1]`. Each file under `telemetry/` rotates to `<name>.1` (replacing an
+older `.1`) when an append would pass 8 MiB.
 
-See [Translation cache and packs](cache-format.md) for the shared cache,
-per-game overrides, migration, and portable translation files.
+See [Translation cache](cache-format.md) for the shared cache,
+per-game overrides, and migration.
 
 ## Environment variables
 

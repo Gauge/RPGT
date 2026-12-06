@@ -217,9 +217,6 @@ How these are enforced is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
   other copy's `Game.exe`, and RPGT takes it in when it scans that game,
   keeping any line edited there. See
   [The translation file](docs/translation-file.md).
-- `.rpgmrt` packs: `rpgt pack export` / `pack import` on the command line
-  only, deprecated, for one more release. See
-  [Translation cache and packs](docs/cache-format.md).
 - An **advanced editor** for reviewing translations.
   See [Edit translations](docs/editor.md) for search, editing, review,
   Improve, and the CLI commands.
@@ -369,8 +366,6 @@ rpgt improve <game> --line <location-or-hash> …
 rpgt edit <game> --list | --set <location-or-hash> <text>
                               # list or edit translations (see docs/editor.md)
 rpgt characters <game> --list | --set <name> <pronouns>
-rpgt pack export <game> <file.rpgmrt>
-rpgt pack import <game> <file.rpgmrt> [--yes]
 rpgt inject <game>          # apply the cache to the working copy (no API)
        [--lang <source>]      # source language of the cache
        [--target <language>]  # target language (default is target_language in config)
@@ -405,7 +400,7 @@ another location.
   kept. Every key is listed in
   [`docs/configuration.md`](docs/configuration.md).
 - `cache/`: shared translations, per-game overrides, and the list of games
-  each pair has produced text for. See [Translation cache and packs](docs/cache-format.md).
+  each pair has produced text for. See [Translation cache](docs/cache-format.md).
 - `games/<game>.<target>/`: one working copy per game and target language.
   The folder uses the canonical language key, so `en` and `English` select
   the same copy. Each copy holds its injected data, Proton prefix, saves,
@@ -440,12 +435,29 @@ for these:
 - on Windows, downloading Microsoft's Visual C++ runtime files from
   Microsoft's pinned address, when Self Host is first set up;
 - opening a link in your web browser when you press it (for example
-  **Download from Microsoft** in the System check).
+  **Download from Microsoft** in the System check);
+- checking `api.github.com` once at GUI start-up for a newer published release of
+  `Gauge/RPGT` (turn it off with **Check for updates at start-up** in Settings
+  for zero update requests; the CLI never checks), and downloading the release
+  archive and its `SHA256SUMS` from GitHub release hosts only when you press
+  **Install**.
 
-There are no update checks and no telemetry uploads. The System check only
+There are no telemetry uploads. The System check only
 looks at files and settings on this PC. Activity history,
 telemetry and logs are files on this computer. API keys are kept in the
 system keychain and never written to logs.
+
+### Updates
+
+When you open the GUI, RPGT checks GitHub once in the background for a newer
+stable release (prereleases are skipped). If one is available, a small notice
+appears above the status bar with **Install**, **Later** and **What's new**.
+Installing downloads the release archive, checks its SHA-256 against
+`SHA256SUMS`, backs up the previous files, and applies the update when you
+choose **Restart now** or **On next start** without touching your games,
+settings, saves or translations. If RPGT's folder isn't writable, the notice
+links to the download page instead. You can turn start-up checks off in
+**Settings → Activity and storage** (**Check for updates at start-up**).
 
 Coverage reports, Activity exports and request logs (`trace_api`) can contain
 game text, so read them before you share them.
@@ -466,7 +478,7 @@ game text, so read them before you share them.
 | [`docs/editor.md`](docs/editor.md) | the advanced editor and `rpgt edit` |
 | [`docs/characters.md`](docs/characters.md) | character names and pronouns |
 | [`docs/translation-file.md`](docs/translation-file.md) | the translation file beside `Game.exe`, sharing it, and the three translation modes |
-| [`docs/cache-format.md`](docs/cache-format.md) | cache, migration and translation packs |
+| [`docs/cache-format.md`](docs/cache-format.md) | cache, overrides and migration |
 | [`docs/configuration.md`](docs/configuration.md) | every config key |
 | [`docs/saves.md`](docs/saves.md) | save handling |
 | [`docs/platforms.md`](docs/platforms.md) | platform behavior, GPU choice and verification |

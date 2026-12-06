@@ -1583,6 +1583,126 @@ try {
     return payload;
   }
 
+  var DIAG_FILE = "rpgmrt-observe-diag.txt";
+  var DIAG_CAP = 256 * 1024;
+  var diagBytes = null;
+
+  function makeHasher() {
+    var fnv = 0x811c9dc5;
+    var djb = 5381;
+    function mix(code) {
+      fnv = Math.imul(fnv ^ code, 0x01000193) >>> 0;
+      djb = (Math.imul(djb, 33) ^ code) >>> 0;
+    }
+    function str(value) {
+      if (value === null || value === undefined) { mix(0xfffe); return; }
+      var text = typeof value === "string" ? value : String(value);
+      mix(text.length);
+      for (var i = 0; i < text.length; i++) mix(text.charCodeAt(i));
+      mix(0xffff);
+    }
+    function num(value) {
+      if (value === null || value === undefined) { mix(0xfffd); return; }
+      if (typeof value === "number" && (value | 0) === value) {
+        mix(value & 0xffff);
+        mix((value >>> 16) & 0xffff);
+      } else {
+        str(value);
+      }
+    }
+    function origin(w) {
+      if (!w) { mix(0xfffc); return; }
+      if (typeof w === "string") { str(w); return; }
+      if (typeof w === "object") {
+        var keys = Object.keys(w).sort();
+        mix(keys.length);
+        for (var i = 0; i < keys.length; i++) {
+          str(keys[i]);
+          str(w[keys[i]]);
+        }
+        return;
+      }
+      str(w);
+    }
+    function finish() {
+      return (fnv >>> 0).toString(16) + ":" + (djb >>> 0).toString(16);
+    }
+    return { mix: mix, str: str, num: num, origin: origin, finish: finish };
+  }
+
+  function screenFingerprint(payload) {
+    var h = makeHasher();
+    h.str(payload.scene);
+    h.num(payload.mapId);
+    h.str(payload.ctx);
+    h.str(payload.window_title && payload.window_title.t);
+    var vis = payload.visible;
+    h.num(vis.length);
+    for (var i = 0; i < vis.length; i++) {
+      var row = vis[i];
+      h.str(row.t);
+      h.str(row.cls);
+      h.str(row.window);
+      h.origin(row.w);
+      h.str(row.route);
+      h.str(row.plugin);
+      h.num(row.x);
+      h.num(row.y);
+      h.mix(row.raster ? 1 : 0);
+      h.mix(row.expanded ? 1 : 0);
+    }
+    var wins = payload.windows;
+    h.num(wins.length);
+    for (var j = 0; j < wins.length; j++) {
+      var win = wins[j];
+      h.str(win.w);
+      var r = win.r;
+      if (r) { h.num(r[0]); h.num(r[1]); h.num(r[2]); h.num(r[3]); }
+      else { h.mix(0xfffb); }
+      h.str(win.text);
+      var items = win.items;
+      if (items) {
+        h.num(items.length);
+        for (var k = 0; k < items.length; k++) h.str(items[k]);
+      } else {
+        h.mix(0xfffa);
+      }
+      h.num(win.index);
+      h.mix(win.open ? 1 : 0);
+      h.mix(win.message_state ? 1 : 0);
+    }
+    return h.finish();
+  }
+
+  function drawnFingerprint(payload) {
+    var h = makeHasher();
+    var drawn = payload.drawn;
+    h.num(drawn.length);
+    for (var i = 0; i < drawn.length; i++) {
+      var d = drawn[i];
+      h.num(d.bitmap);
+      h.str(d.w);
+      h.str(d.t);
+      h.num(d.x);
+      h.num(d.y);
+      h.num(d.s);
+      h.str(d.route);
+    }
+    var lines = payload.lines || [];
+    h.num(lines.length);
+    for (var j = 0; j < lines.length; j++) {
+      var l = lines[j];
+      h.num(l.bitmap);
+      h.str(l.w);
+      h.str(l.t);
+      h.num(l.x);
+      h.num(l.y);
+      h.num(l.s);
+      h.str(l.route);
+    }
+    return h.finish();
+  }
+
   function flush(force) {
     if (!enabled) return;
     if (!_rpgmrtCapturing()) {
@@ -1611,15 +1731,26 @@ try {
         try {
           var sc = sceneNow();
           var sm = typeof SceneManager === "undefined" ? "noSM" : (sc ? winClass(sc) : "noScene");
-          _rpgmrtFs.appendFileSync(
-            "rpgmrt-observe-diag.txt",
-            "[v1] flush#" + flush._n + " scene=" + sm +
+          var diagTail = flush._n + " scene=" + sm +
               " win=" + (payload ? payload.windows.length : "-") +
               " drawn=" + (payload ? payload.drawn.length : "-") +
               " src=" + (payload ? payload.src.length : "-") +
               " log=" + (payload ? payload.log.length : "-") +
-              (err ? " ERR " + String(err && err.stack ? err.stack : err) : "") + "\n"
-          );
+              (err ? " ERR " + String(err && err.stack ? err.stack : err) : "") + "\n";
+          if (diagBytes === null) {
+            try { diagBytes = _rpgmrtFs.statSync(DIAG_FILE).size; }
+            catch (e) { diagBytes = 0; }
+          }
+          var diagSize = (typeof Buffer !== "undefined" && Buffer.byteLength
+            ? Buffer.byteLength(diagTail, "utf8") : diagTail.length) + 11;
+          // Periodic heartbeats stop at 256 KiB; errors are always recorded.
+          if (err || diagBytes + diagSize <= DIAG_CAP) {
+            _rpgmrtFs.appendFileSync(
+            "rpgmrt-observe-diag.txt",
+            "[v1] flush#" + diagTail
+            );
+            diagBytes += diagSize;
+          }
         } catch (e) {}
       }
     }
@@ -1635,12 +1766,19 @@ try {
     // vanished long before this payload is built. Dropping it because nothing
     // is on screen now is exactly how a transitory line goes unrecorded.
     var captured = payload.src.length > 0 || payload.scripts.length > 0 || payload.log.length > 0 ||
-      (payload.overflow && payload.overflow.length > 0) || !!payload.comments;
+      (payload.overflow && payload.overflow.length > 0) || !!payload.comments ||
+      (payload.sites && payload.sites.length > 0);
     // Send on change; a quiet screen still beats every ~10 s as liveness.
-    var title = payload.window_title && payload.window_title.t;
-    var titleChanged = title !== flush.title;
-    flush.title = title;
-    if (force || captured || titleChanged || payload.visible.length || payload.windows.length || payload.drawn.length || payload.tick % 40 === 0) {
+    var screen = screenFingerprint(payload);
+    var hasDrawn = payload.drawn.length > 0 || (payload.lines && payload.lines.length > 0);
+    var drawn = hasDrawn ? drawnFingerprint(payload) : null;
+    var screenChanged = screen !== flush.screen;
+    var drawnChanged = hasDrawn && drawn !== flush.drawn;
+    var beat = payload.tick % 40 === 0;
+    if (force || captured || screenChanged || drawnChanged || beat) {
+      flush.screen = screen;
+      if (hasDrawn) flush.drawn = drawn;
+      else if (screenChanged) flush.drawn = null;
       try {
         send(payload);
       } catch (e) {

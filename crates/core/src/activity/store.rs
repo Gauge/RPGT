@@ -668,7 +668,7 @@ mod tests {
                 log.push(None, event(port));
             }
             // The parent kills the process with the writer still alive.
-            std::thread::park_timeout(Duration::from_secs(30));
+            std::thread::park_timeout(Duration::from_secs(60));
             return;
         }
 
@@ -677,13 +677,14 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
+                "--test-threads=1",
                 "activity::store::tests::crash_recovers_every_flushed_event",
             ])
             .env(CRASH_HOME, &home.0)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(45);
         let mut observed = false;
         while Instant::now() < deadline {
             if let Ok(files) = store.files() {

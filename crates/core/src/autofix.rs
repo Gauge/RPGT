@@ -36,9 +36,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A trickle (less than one request's worth) waits this long after its
-/// first line for more to join it.
+/// A trickle of background area lines (less than one request's worth) waits
+/// this long after its first line for more to join it.
 pub(crate) const BATCH_WAIT: Duration = Duration::from_secs(2);
+
+/// A trickle containing a line the player has seen on screen waits only this
+/// long before sending, while background area lines still wait [`BATCH_WAIT`].
+pub(crate) const SEEN_BATCH_WAIT: Duration = Duration::from_millis(300);
 
 /// A drawn-only line that is still growing is held until it has not grown
 /// for this long. The monitor reports a growing line about every 250 ms
@@ -91,10 +95,19 @@ impl Shape {
                 else {
                     return Self::default();
                 };
+                let expected_slots = if crate::runtime::cpu_only(cfg) {
+                    1
+                } else {
+                    profile
+                        .concurrency
+                        .as_ref()
+                        .and_then(|c| c.cuda_slots.last().copied())
+                        .unwrap_or(1)
+                };
                 Self {
                     slots: session
                         .and_then(|session| session.active_slots(id))
-                        .unwrap_or(1)
+                        .unwrap_or(expected_slots)
                         .max(1),
                     lines: profile.batch_strings.max(1),
                     chars: profile.batch_chars.max(1),
@@ -117,13 +130,20 @@ impl Shape {
         }
     }
 
-    /// How many of `lines`, from the front, fill at most [`Shape::slots`]
-    /// requests. At least one line.
+    /// How many of `lines`, from the front, fill up to four waves of
+    /// [`Shape::slots`] requests when multiple slots are available (or one
+    /// request on a single slot). At least one line.
     fn take(&self, lines: impl IntoIterator<Item = usize>) -> usize {
+        const MAX_WAVES: usize = 4;
+        let max_requests = if self.slots > 1 {
+            self.slots.saturating_mul(MAX_WAVES)
+        } else {
+            1
+        };
         let (mut requests, mut in_request, mut chars, mut taken) = (1, 0, 0, 0);
         for length in lines {
             if in_request > 0 && (in_request >= self.lines || chars + length > self.chars) {
-                if requests == self.slots {
+                if requests == max_requests {
                     break;
                 }
                 requests += 1;
@@ -137,13 +157,20 @@ impl Shape {
         taken
     }
 
-    /// Whether `lines` fill one request: a backlog, sent without a wait.
-    fn one_request(&self, lines: impl IntoIterator<Item = usize>) -> bool {
+    /// Whether `lines` fill a backlog worth sending without a wait: one full
+    /// wave for one-line models on multi-slot servers when only background
+    /// lines are queued, or one request otherwise (a seen line goes at once).
+    fn one_request(&self, lines: impl IntoIterator<Item = usize>, has_seen: bool) -> bool {
+        let min_lines = if !has_seen && self.lines == 1 && self.slots > 1 {
+            self.slots
+        } else {
+            self.lines
+        };
         let (mut count, mut chars) = (0, 0);
         for length in lines {
             count += 1;
             chars += length;
-            if count >= self.lines || chars >= self.chars {
+            if count >= min_lines || ((has_seen || self.lines > 1) && chars >= self.chars) {
                 return true;
             }
         }
@@ -247,16 +274,29 @@ impl Queue {
         self.shape = shape;
     }
 
+    /// Whether a line the player saw on screen is waiting in `pending`.
+    pub fn has_seen_waiting(&self) -> bool {
+        self.pending.iter().any(|item| item.seen)
+    }
+
     /// One background job at a time. A backlog of one request's worth or
-    /// more goes at once; a trickle waits [`BATCH_WAIT`] after its first
-    /// line for more to join it.
+    /// more goes at once (background-only trickles on one-line multi-slot
+    /// models coalesce to a full wave); a trickle waits [`SEEN_BATCH_WAIT`]
+    /// when a line the player has seen is waiting, or [`BATCH_WAIT`] for
+    /// background lines.
     pub(crate) fn ready(&self, now: Instant) -> bool {
+        let has_seen = self.has_seen_waiting();
+        let wait = if has_seen {
+            SEEN_BATCH_WAIT
+        } else {
+            BATCH_WAIT
+        };
         self.in_flight.is_empty()
             && !self.pending.is_empty()
-            && (self.shape.one_request(self.lengths())
+            && (self.shape.one_request(self.lengths(), has_seen)
                 || self
                     .since
-                    .is_some_and(|since| now.duration_since(since) >= BATCH_WAIT))
+                    .is_some_and(|since| now.duration_since(since) >= wait))
     }
 
     fn lengths(&self) -> impl Iterator<Item = usize> + '_ {
@@ -365,15 +405,41 @@ impl Queue {
     }
 
     pub(crate) fn finish(&mut self, result: &BatchResult) {
-        self.done += self.in_flight.len();
-        for item in self.in_flight.iter().filter(|item| item.seen) {
-            self.screen_done += 1;
-            self.screen_waiting -= 1;
-            if result.failed.contains(&item.text) {
-                self.screen_failures.insert(item.text.clone());
+        let deferred: HashSet<&str> = result.deferred.iter().map(String::as_str).collect();
+        let mut returned = Vec::new();
+        for item in self.in_flight.drain(..) {
+            if deferred.contains(item.text.as_str()) {
+                returned.push(item);
+                continue;
+            }
+            self.done += 1;
+            if item.seen {
+                self.screen_done += 1;
+                self.screen_waiting -= 1;
+                if result.failed.contains(&item.text) {
+                    self.screen_failures.insert(item.text.clone());
+                }
             }
         }
-        self.in_flight.clear();
+        // Return unstarted items from a preempted round unchanged, keeping
+        // newly seen lines ahead of deferred background items.
+        if !returned.is_empty() {
+            for item in returned.into_iter().rev() {
+                if item.seen {
+                    self.pending.push_front(item);
+                } else {
+                    let at = self
+                        .pending
+                        .iter()
+                        .position(|queued| !queued.seen)
+                        .unwrap_or(self.pending.len());
+                    self.pending.insert(at, item);
+                }
+            }
+            if self.since.is_none() {
+                self.since = Some(Instant::now() - BATCH_WAIT);
+            }
+        }
         self.fixed += result.fixed.len();
         self.fixed_lines.extend(result.fixed.iter().cloned());
         self.couldnt.extend(result.failed.iter().cloned());
@@ -449,6 +515,7 @@ pub struct Summary {
 /// closes, or a Continue with the game closed.
 pub struct Session {
     pub game: PathBuf,
+    detected: Option<Game>,
     pub copy: PathBuf,
     pub source: String,
     pub target: String,
@@ -492,6 +559,55 @@ pub struct Session {
     released: Vec<(String, String, Instant)>,
     /// The number families of drawn-only lines queued.
     families: HashSet<String>,
+    /// Translator, model and language pair that already passed preflight in
+    /// this session. Cleared on any change or failed round.
+    checked_model: Option<ModelCheckKey>,
+    /// Translator, model and language pair for the batch currently in flight.
+    in_flight_model: Option<ModelCheckKey>,
+    /// Language pair for which `note_game` already succeeded in this session.
+    noted_pair: Option<(String, String)>,
+}
+
+/// Identifies the translator, model and language pair a preflight verdict
+/// applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelCheckKey {
+    translator: String,
+    model: String,
+    source: String,
+    target: String,
+}
+
+impl ModelCheckKey {
+    fn from_cfg(cfg: &Settings, source: &str, target: &str) -> Option<Self> {
+        let (translator, model) = match config::translator(cfg).ok()? {
+            config::Translator::Managed(id) => ("managed".to_owned(), id.to_owned()),
+            config::Translator::Endpoint => {
+                let active = config::active_connection(cfg).ok().flatten();
+                let address = active
+                    .as_ref()
+                    .map(|connection| connection.address.as_str())
+                    .or(cfg.connection.api_url.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let model = active
+                    .as_ref()
+                    .map(|connection| connection.model.as_str())
+                    .or(cfg.connection.model.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                (format!("endpoint:{address}"), model)
+            }
+        };
+        Some(Self {
+            translator,
+            model,
+            source: source.to_owned(),
+            target: target.to_owned(),
+        })
+    }
 }
 
 /// A drawn-only line held until it stops growing.
@@ -552,6 +668,12 @@ impl Session {
     pub fn progress_started(&self) -> Instant {
         self.started
     }
+
+    /// The game detected when this session started, reused by each Auto fix
+    /// batch while the game folder is still valid.
+    pub fn detected_game(&self) -> Option<&Game> {
+        self.detected.as_ref()
+    }
     /// Keep the events file for the session and start collecting sightings.
     /// The lines left in the seen list from earlier go first.
     pub fn start(
@@ -598,6 +720,7 @@ impl Session {
         };
         let tidied = seen.take_tidied();
         let mut session = Self::with_list(game.path.clone(), copy, source, target, seen);
+        session.detected = Some(game.clone());
         session.carried = session.seen.stretch().map_or(0, |stretch| stretch.done);
         session.queue_seen_list();
         if let Some(tidied) = tidied {
@@ -628,6 +751,7 @@ impl Session {
     ) -> Self {
         Self {
             game,
+            detected: None,
             copy: copy.to_path_buf(),
             source: source.to_owned(),
             target: target.to_owned(),
@@ -652,6 +776,9 @@ impl Session {
             growing: Vec::new(),
             released: Vec::new(),
             families: HashSet::new(),
+            checked_model: None,
+            in_flight_model: None,
+            noted_pair: None,
         }
     }
 
@@ -727,8 +854,12 @@ impl Session {
     /// the lines left are finished with the game closed. Returns whether
     /// any are left.
     pub fn game_closed(&mut self, translating: bool) -> bool {
+        self.game_closed_with_log(translating, &mut |msg| eprintln!("{msg}"))
+    }
+
+    fn game_closed_with_log(&mut self, translating: bool, log: &mut dyn FnMut(&str)) -> bool {
         self.release_growing(None, None, &mut Absorbed::default());
-        self.record_added(&mut |_| {});
+        self.record_added(log);
         if let Some(io) = self.play_io.take() {
             io.finish(&self.copy, translating);
         } else if self.events.take().is_some() {
@@ -738,6 +869,16 @@ impl Session {
         self.map = None;
         self.map_place = None;
         self.restart_tally();
+        if let Err(error) = self.seen.sync() {
+            let detail = format!("Auto fix: could not save the seen list: {error:#}");
+            log(&detail);
+            crate::activity::problem(
+                None,
+                crate::activity::Severity::Warning,
+                &detail,
+                "The seen list stays in RPGT's data folder and will resume next time.",
+            );
+        }
         self.queue.counts().queued > 0
     }
 
@@ -797,11 +938,45 @@ impl Session {
         self.queue.counts().queued > 0 || self.running || !self.growing.is_empty()
     }
 
+    /// Record that a batch is starting with `cfg`. Returns `(model_checked,
+    /// game_noted)` for the worker's `Ctl`.
+    pub fn begin_batch(&mut self, cfg: &Settings) -> (bool, bool) {
+        let key = ModelCheckKey::from_cfg(cfg, &self.source, &self.target);
+        let model_checked = key.is_some() && self.checked_model == key;
+        if !model_checked {
+            self.checked_model = None;
+        }
+        self.in_flight_model = key;
+        let game_noted = self
+            .noted_pair
+            .as_ref()
+            .is_some_and(|(s, t)| s == &self.source && t == &self.target);
+        (model_checked, game_noted)
+    }
+
+    /// The batch that `begin_batch` recorded never started (the job did not
+    /// spawn).
+    pub fn cancel_batch_start(&mut self) {
+        self.in_flight_model = None;
+    }
+
+    /// Populate `ctl` for a batch started on this session (sets `live_copy`,
+    /// `scan`, `model_checked`, and `game_noted`).
+    pub fn prepare_batch_ctl(&mut self, cfg: &Settings, ctl: &mut Ctl) {
+        let (model_checked, game_noted) = self.begin_batch(cfg);
+        ctl.live_copy = Some(self.copy.clone());
+        ctl.scan = Some(self.scan.clone());
+        ctl.set_model_checked(model_checked);
+        ctl.set_game_noted(game_noted);
+    }
+
     /// A batch whose job failed outright: its lines count a try in the seen
     /// list, so they are marked failed and get one more try. Returns the
     /// lines dropped after their last try.
     pub fn abandon_batch(&mut self) -> Result<Vec<String>> {
         self.running = false;
+        self.checked_model = None;
+        self.in_flight_model = None;
         let lines = self.queue.abandon();
         let dropped = self.seen.settle(&[], &lines)?;
         self.dropped.extend(dropped.iter().cloned());
@@ -828,14 +1003,10 @@ impl Session {
         let left = self.queue.counts().queued;
         let processed = tally.done.saturating_sub(self.base.done);
         let done = processed + self.carried;
-        let map = self
-            .scan
-            .current()
-            .map(|scan| pipeline::section_map(&scan.ex))
-            .unwrap_or_default();
+        let scan = self.scan.current();
+        let map = scan.as_deref().map(|scan| scan.section_map());
         let sec_of = |text: &str| {
-            map.get(text)
-                .copied()
+            map.and_then(|map| map.get(text).copied())
                 .unwrap_or(pipeline::Section::OnScreen)
         };
         let mut sections = pipeline::Sections::standard();
@@ -910,6 +1081,16 @@ impl Session {
     /// after their last try.
     pub fn finish_batch(&mut self, result: &BatchResult) -> Result<Vec<String>> {
         self.running = false;
+        let in_flight = self.in_flight_model.take();
+        if !result.failed.is_empty() {
+            // Re-check the model on the next round after any failure.
+            self.checked_model = None;
+        } else if result.asked > 0 {
+            self.checked_model = in_flight;
+        }
+        if result.game_noted {
+            self.noted_pair = Some((self.source.clone(), self.target.clone()));
+        }
         self.queue.finish(result);
         let done: Vec<_> = result
             .fixed
@@ -928,6 +1109,7 @@ impl Session {
 
     /// The model changed: lines that failed once get their one more try now.
     pub fn retry_failed(&mut self) -> usize {
+        self.checked_model = None;
         let now = Instant::now();
         let failed: Vec<_> = self
             .seen
@@ -947,7 +1129,11 @@ impl Session {
     /// "Forget these lines": empty the seen list and the queue.
     pub fn forget(&mut self) -> Result<()> {
         self.queue.forget();
-        self.seen.clear()
+        self.seen.clear()?;
+        if !self.playing() {
+            self.seen.sync()?;
+        }
+        Ok(())
     }
 
     /// Save the lines queued since the last call.
@@ -1389,7 +1575,7 @@ impl Session {
         if !self.seen.is_empty() {
             self.save_stretch(&progress, log);
         }
-        self.game_closed(translating);
+        self.game_closed_with_log(translating, log);
         let counts = self.queue.counts();
         Summary {
             fixed: counts.fixed,
@@ -1431,6 +1617,9 @@ pub struct BatchResult {
     pub failed: Vec<String>,
     /// Lines not asked, or answered with no row to show them, by reason.
     pub skipped: Skipped,
+    /// Lines whose batch was not started because a newly seen screen line
+    /// preempted a multi-wave round; returned to the queue unchanged.
+    pub deferred: Vec<String>,
     /// Lines that need nothing more: not to be translated, kept as the
     /// original on purpose, or answered with no row to show. They leave the
     /// seen list with the fixed ones.
@@ -1446,6 +1635,8 @@ pub struct BatchResult {
     pub requests: usize,
     /// The most requests in flight at once.
     pub slots: usize,
+    /// Whether the game is now recorded in the pair's game list.
+    pub game_noted: bool,
 }
 
 /// Translate one batch through the normal pipeline and checks, then put
@@ -1465,9 +1656,7 @@ pub fn run_batch(
     let pair = (source, target);
     let mut ctl = ctl.clone();
     let memo = ctl.scan.get_or_insert_with(Arc::default).clone();
-    let mut chosen = cfg.clone();
-    chosen.insert("source_language".into(), source.into());
-    chosen.insert("target_language".into(), target.into());
+    let chosen = crate::pipeline::scan_memo::paired_settings(cfg, &game.path, source, target);
     let (scan, reused) = pipeline::session_scan(game, &chosen, &ctl, &memo)?;
     if !reused {
         log("Auto fix: read the game for this play session");
@@ -1475,9 +1664,10 @@ pub fn run_batch(
     let lookahead = pipeline::session_lookahead(game, &chosen, &scan, pair);
     let backstop = crate::engine::mvmz::textfit::backstop_enabled(&chosen);
     let planner = plan::Planner::new(&scan, lookahead, pair, backstop);
-    let cache = TranslationCache::for_game(&game.path, source, target)?;
+    let candidate_sources = planner.candidate_sources(items);
+    let mut cache = TranslationCache::for_game(&game.path, source, target)?;
     let failures = pipeline::editor_outcomes::load(&game.path, source, target)?;
-    let locations = plan::locations(game, &scan, &cache, pair);
+    let locations = plan::locations_for(game, &scan, &cache, pair, Some(&candidate_sources));
     let plan::Selected {
         planned,
         ask,
@@ -1486,7 +1676,6 @@ pub fn run_batch(
         not_needed,
     } = planner.select(items, &cache, &locations, &failures);
     drop(locations);
-    drop(cache);
     let mut result = BatchResult {
         asked: ask.len(),
         retried,
@@ -1499,6 +1688,8 @@ pub fn run_batch(
         .as_ref()
         .map(|copy| crate::game_store::LiveCursor::at_end(copy));
     let mut sent = HashSet::new();
+    let mut deferred = HashSet::new();
+    let mut live_published = pipeline::publish::LivePublished::default();
     if !ask.is_empty() {
         // Where the player saw each line, for its prompt.
         let mut shown = std::collections::HashMap::new();
@@ -1511,16 +1702,27 @@ pub fn run_batch(
         let asking = Instant::now();
         // One model does everything: lines that failed before are asked
         // again with the selected model, alongside the new ones.
-        let stats = crate::flow::translate_set(game, &chosen, pair, &ask, log, &ctl, session);
+        let stats = crate::flow::translate_set_with_cache(
+            game,
+            &chosen,
+            pair,
+            &ask,
+            log,
+            &ctl,
+            session,
+            Some(&mut cache),
+        );
         ctl.set_shown(std::collections::HashMap::new());
         let stats = stats?;
+        result.game_noted = stats.game_noted;
+        live_published = stats.live_published;
         result.translate_seconds = asking.elapsed().as_secs_f64();
         if let Some(summary) = &stats.summary {
             result.requests = summary.calls.saturating_sub(summary.preflight_calls);
             result.slots = summary.parallelism;
             log(&format!(
                 "Auto fix: {} requests in {:.2} s ({:.2} s starting the model, {:.2} s checking it)",
-                summary.calls + summary.preflight_calls,
+                summary.calls,
                 summary.seconds,
                 summary.connect_seconds,
                 summary.preflight_seconds
@@ -1529,9 +1731,9 @@ pub fn run_batch(
         sent.extend(stats.failed);
         sent.extend(stats.partial);
         sent.extend(stats.refused);
+        deferred.extend(stats.deferred);
     }
-    let cache = TranslationCache::for_game(&game.path, source, target)?;
-    let locations = plan::locations(game, &scan, &cache, pair);
+    let locations = plan::locations_for(game, &scan, &cache, pair, Some(&candidate_sources));
     publish::Fixes {
         game,
         cfg: &chosen,
@@ -1544,7 +1746,9 @@ pub fn run_batch(
         &locations,
         &planned,
         live_from,
+        &live_published,
         &sent,
+        &deferred,
         &mut result,
         log,
     )?;

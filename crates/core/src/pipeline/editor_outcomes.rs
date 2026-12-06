@@ -155,6 +155,10 @@ impl Run {
             return Ok(());
         }
         let path = path(game, source, target)?;
+        let has_problems = self.updates.values().any(|update| update.problem.is_some());
+        if !has_problems && !path.exists() {
+            return Ok(());
+        }
         std::fs::create_dir_all(config::state_dir())?;
         self.write(&path, || {
             crate::cache::TranslationCache::for_game(game, source, target)
@@ -176,6 +180,7 @@ impl Run {
             .any(|update| update.problem.is_some())
             .then(load_cache)
             .transpose()?;
+        let mut changed = false;
         for (hash, Update { time, problem }) in self.updates {
             if state.entries.get(&hash).is_some_and(|old| old.time > time) {
                 continue;
@@ -186,9 +191,13 @@ impl Run {
                     .is_some_and(|cache| problem.has_newer_answer(&hash, cache))
             }) {
                 state.entries.insert(hash, problem.outcome);
-            } else {
-                state.entries.remove(&hash);
+                changed = true;
+            } else if state.entries.remove(&hash).is_some() {
+                changed = true;
             }
+        }
+        if !changed {
+            return Ok(());
         }
         config::atomic_write(path, &serde_json::to_vec(&state)?)
     }

@@ -11,7 +11,7 @@ maintainers can see the report. Include:
 
 - the RPGT version (`rpgt --version`) and your operating system;
 - what an attacker can do, and what they need first (a crafted game folder,
-  a malicious model server, a crafted translation pack, local access, …);
+  a malicious model server, a crafted translation file, local access, …);
 - steps or a minimal synthetic reproduction. **Do not attach commercial game
   files or game text**; a small synthetic game folder is enough.
 
@@ -39,8 +39,8 @@ look for problems:
 - **Model output is untrusted.** Answers from any model are validated as plain
   display strings before they are written into a game's working copy. A
   model answer that could change game code or data structure is a bug.
-- **Translation files** and **translation packs** (`.rpgmrt` files) from other
-  people are untrusted input, parsed and validated before use.
+- **Translation files** from other people are untrusted input, parsed and
+  validated before use.
 - **Running games.** RPGT runs game executables you chose (natively, or
   through Proton on Linux), from a working copy in its data folder. Games run
   with your user's permissions; RPGT does not sandbox normal play. In the

@@ -12,6 +12,18 @@ mod runlog;
 #[cfg(test)]
 pub(crate) use issues::Issue;
 
+/// Size cap for `diagnostics/play/<game>/issues.jsonl` before rotating to
+/// `issues.jsonl.1` (replacing an older `.1`).
+const MAX_PLAY_ISSUES_BYTES: u64 = 4 * 1024 * 1024;
+
+type PlayIssueKey = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// The local issue log of play sessions: runtime-only lines Auto fix caught
 /// during play, in the `issues.jsonl` schema of a diagnostics run. Like that log,
 /// it holds game text and stays in the local app home.
@@ -20,6 +32,8 @@ pub(crate) struct PlayIssues {
     plugins: issues::PluginIds,
     run: String,
     written: usize,
+    seen: std::collections::HashSet<PlayIssueKey>,
+    cap: u64,
 }
 
 impl PlayIssues {
@@ -36,6 +50,8 @@ impl PlayIssues {
             plugins: issues::PluginIds::new(&game.path.join(&game.js_base).join("plugins")),
             run: format!("play-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")),
             written: 0,
+            seen: std::collections::HashSet::new(),
+            cap: MAX_PLAY_ISSUES_BYTES,
         })
     }
 
@@ -90,11 +106,38 @@ impl PlayIssues {
         self.append(&issue)
     }
 
+    fn rotated_path(&self) -> PathBuf {
+        let mut os = self.path.as_os_str().to_os_string();
+        os.push(".1");
+        PathBuf::from(os)
+    }
+
     fn append(&mut self, issue: &issues::Issue) -> anyhow::Result<()> {
+        let key: PlayIssueKey = (
+            issue.kind.clone(),
+            issue.location.clone(),
+            issue.text.source.clone(),
+            issue.text.shown.clone(),
+            issue.seen.draw.clone(),
+        );
+        if !self.seen.insert(key) {
+            return Ok(());
+        }
         let mut record = serde_json::to_value(issue)?;
         record["v"] = issues::VERSION.into();
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
+        let current = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if current > 0 && current.saturating_add(line.len() as u64) > self.cap {
+            match std::fs::rename(&self.path, self.rotated_path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    // On Windows, another reader may briefly hold the file;
+                    // keep appending rather than losing the issue.
+                }
+            }
+        }
         crate::game_store::append_jsonl(&self.path, &line)?;
         self.written += 1;
         Ok(())
@@ -704,6 +747,65 @@ mod tests {
         assert_eq!(
             done.summary(),
             "Crashes: 0 · Missed text: 0 kinds · Overflow: 0"
+        );
+    }
+
+    #[test]
+    fn play_issues_deduplicates_per_session_and_rotates_at_cap() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = home.path().join("orig");
+        let copy = home.path().join("copy");
+        for dir in [&game, &copy] {
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            std::fs::create_dir_all(dir.join("js/plugins")).unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+            std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
+            std::fs::write(
+                dir.join("data/System.json"),
+                r#"{"gameTitle":"CapTest","locale":"ja_JP"}"#,
+            )
+            .unwrap();
+        }
+        let mut log = PlayIssues::for_game(&game, &copy).unwrap();
+        let path = log.path.clone();
+        let rotated = log.rotated_path();
+
+        // Identical issues in the same session are deduplicated.
+        for _ in 0..5 {
+            log.not_redrawn("同じ文字列", "window Window_Base", Some(1))
+                .unwrap();
+        }
+        for _ in 0..5 {
+            log.load_time_mismatch("data/Map001.json", "/events/1", "set", true)
+                .unwrap();
+        }
+        let lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "duplicate issues in one session must be deduplicated"
+        );
+
+        // Writing past the 4 MiB cap rotates to issues.jsonl.1 and keeps
+        // issues.jsonl under the cap.
+        let pad = "あ".repeat(800);
+        for i in 0..2_500 {
+            log.not_redrawn(&format!("{pad}-{i}"), "window Window_Base", Some(1))
+                .unwrap();
+        }
+        let active_len = std::fs::metadata(&path).unwrap().len();
+        let rotated_len = std::fs::metadata(&rotated).unwrap().len();
+        assert!(
+            active_len > 0 && active_len <= MAX_PLAY_ISSUES_BYTES,
+            "active issues.jsonl must stay under 4 MiB, got {active_len}"
+        );
+        assert!(
+            rotated_len > 0 && rotated_len <= MAX_PLAY_ISSUES_BYTES,
+            "rotated issues.jsonl.1 must stay under 4 MiB, got {rotated_len}"
         );
     }
 }

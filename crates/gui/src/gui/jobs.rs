@@ -507,7 +507,10 @@ impl App {
                 Some(state) => state.session.forget(),
                 None => {
                     crate::autofix::seen::SeenList::for_game(&game, &source, &target, load_time)
-                        .and_then(|mut list| list.clear())
+                        .and_then(|mut list| {
+                            list.clear()?;
+                            list.sync()
+                        })
                 }
             };
             AutoFixDone::Forgot(state.map(|state| state.session), result)
@@ -820,7 +823,6 @@ impl App {
         let again = self.again;
         let session = self.translator.session.clone();
         let hardware = self.translator.hardware.clone();
-        let turn = self.translate_turn.clone();
         let guests = self.translate_guests.clone();
         let default_target = flow::target_language(&cfg);
         let title_targets: Vec<flow::LibraryTitleTarget> = self
@@ -868,7 +870,6 @@ impl App {
             entry.last_started = Some(std::time::SystemTime::now());
         }
         self.spawn_game(path.clone(), JobKind::Translate, move |tx, mut ctl, log| {
-            use std::sync::TryLockError;
             let g = detect_on_worker(&path)?;
             // Persist it before waiting for the translator. A first run whose
             // source is still undetected is marked once detection finishes.
@@ -882,17 +883,8 @@ impl App {
             // turn through the translator preserves the shared endpoint's
             // concurrency limit and the managed session's one active model.
             ctl.stage("Waiting for translator");
-            let _turn = loop {
-                if ctl.cancelled() {
-                    return Ok("Stopped while waiting for translator".into());
-                }
-                match turn.try_lock() {
-                    Ok(turn) => break turn,
-                    Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                    Err(TryLockError::WouldBlock) => {
-                        std::thread::park_timeout(std::time::Duration::from_millis(100));
-                    }
-                }
+            let Some(_turn) = guests.lock_turn_cancellable(|| ctl.cancelled()) else {
+                return Ok("Stopped while waiting for translator".into());
             };
             let hardware =
                 hardware.unwrap_or_else(|| std::sync::Arc::new(crate::runtime::Hardware::detect()));
@@ -907,7 +899,7 @@ impl App {
                     let _ = tx.send(Msg::LibraryTitle(game_path, title));
                 }
             }
-            ctl.guests = Some(guests);
+            ctl.guests = Some(guests.clone());
             flow::enable_live_translation(&g, &cfg, &mut ctl, log)
                 .map_err(|error| format!("{error:#}"))?;
             let started = std::time::Instant::now();
@@ -1054,19 +1046,46 @@ impl App {
         reason = "Prewarming holds the translator turn on a worker"
     )]
     fn prewarm_auto_fix(&self) {
-        if !matches!(
-            config::translator(&self.cfg),
-            Ok(config::Translator::Managed(_))
-        ) {
+        let Ok(config::Translator::Managed(id)) = config::translator(&self.cfg) else {
+            return;
+        };
+        if self.translator.session.active_slots(id).is_some() {
+            return;
+        }
+        if self
+            .prewarm_active
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
             return;
         }
         let cfg = self.cfg_form();
         let hardware = self.translator.hardware.clone();
         let session = self.translator.session.clone();
-        let turn = self.translate_turn.clone();
+        let guests = self.translate_guests.clone();
+        let active = self.prewarm_active.clone();
         let tx = self.tx.clone();
+        #[cfg(test)]
+        let hook = self.prewarm_hook.clone();
         std::thread::spawn(move || {
-            let _turn = turn.lock().unwrap_or_else(|error| error.into_inner());
+            struct Reset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = Reset(active);
+            let _turn = guests.lock_turn();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
+                return;
+            }
             let hardware =
                 hardware.unwrap_or_else(|| std::sync::Arc::new(crate::runtime::Hardware::detect()));
             let mut log = |line: &str| {
@@ -1316,6 +1335,15 @@ impl App {
             self.count_handed(&path);
             return;
         }
+        if state.session.running && state.session.queue.has_seen_waiting() {
+            if let Some(job) = self
+                .game_jobs
+                .get(&path)
+                .filter(|job| job.kind == JobKind::AutoFix)
+            {
+                job.ctl.preempt();
+            }
+        }
         let blocked = self.game_jobs.contains_key(&path)
             || self.copy_work.contains_key(&path)
             || self.launch_jobs.contains_key(&path)
@@ -1338,19 +1366,31 @@ impl App {
         let scan = state.session.scan.clone();
         state.session.running = true;
         let (source, target) = (state.session.source.clone(), state.session.target.clone());
+        let detected = state.session.detected_game().cloned();
         let cfg = self.cfg_for_game(&path, &source, &target);
+        let (model_checked, game_noted) = self
+            .auto_fix
+            .as_mut()
+            .expect("auto fix session")
+            .session
+            .begin_batch(&cfg);
         let hardware = self.translator.hardware.clone();
         let session = self.translator.session.clone();
-        let turn = self.translate_turn.clone();
+        let guests = self.translate_guests.clone();
         let worker_path = path.clone();
         self.spawn_game(path.clone(), JobKind::AutoFix, move |tx, mut ctl, log| {
             let path = worker_path;
-            let _turn = turn.lock().unwrap_or_else(|error| error.into_inner());
-            let game = detect_on_worker(&path)?;
+            let _turn = guests.lock_turn();
+            let game = match detected {
+                Some(game) if game.path == path && game.path.is_dir() => game,
+                _ => detect_on_worker(&path)?,
+            };
             let hardware =
                 hardware.unwrap_or_else(|| std::sync::Arc::new(crate::runtime::Hardware::detect()));
             ctl.live_copy = Some(copy);
             ctl.scan = Some(scan);
+            ctl.set_model_checked(model_checked);
+            ctl.set_game_noted(game_noted);
             let result = crate::autofix::run_batch(
                 &game,
                 &cfg,
@@ -1393,6 +1433,7 @@ impl App {
             // The job could not start; the lines go back to the queue.
             if let Some(state) = &mut self.auto_fix {
                 state.session.running = false;
+                state.session.cancel_batch_start();
                 state.session.queue.requeue();
             }
         }
@@ -1494,6 +1535,13 @@ impl App {
             .is_some_and(|p| p.translated > 0);
         let auto_fix = self.auto_fix_on(entry, translated);
         let monitor = self.monitor || auto_fix;
+        // Start loading a Self Host model immediately when Play is pressed, so
+        // it overlaps with preparing, launching and scanning the game.
+        if auto_fix {
+            self.prewarm_auto_fix();
+        }
+        #[cfg(test)]
+        let scan_gate = self.scan_gate.clone();
         let translating = self
             .active_game_job()
             .is_some_and(|job| job.kind == JobKind::Translate);
@@ -1502,7 +1550,6 @@ impl App {
         let translator = crate::engine::unity::session::Translator {
             source: cfg.translation.source_language.clone(),
             target: cfg.translation.target_language.clone(),
-            turn: self.translate_turn.clone(),
             guests: self.translate_guests.clone(),
             session: self.translator.session.clone(),
             hardware: self.translator.hardware.clone(),
@@ -1574,9 +1621,14 @@ impl App {
                     feed.display(),
                     dir.display()
                 ));
+                #[cfg(test)]
+                if let Some(gate) = &scan_gate {
+                    gate();
+                }
                 let session = observe::start_session(
                     &feed,
                     &dir,
+                    &cfg,
                     &src,
                     &tgt,
                     observe::DEFAULT_PORT,
@@ -1831,6 +1883,12 @@ impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context) {
         if let Some(editor) = &mut self.editor {
             editor.pump(ctx);
+        }
+        let mut update_logs = Vec::new();
+        self.update
+            .poll(&mut |line| update_logs.push(line.to_owned()));
+        for line in update_logs {
+            self.push_log(&line);
         }
         self.finish_copy_work();
         let mut received: Vec<_> = self.rx.try_iter().map(|msg| (None, msg)).collect();
@@ -2376,6 +2434,7 @@ impl App {
                 // the tile that showed it became "Auto fixed".
                 Ok(measurement) => {
                     let _ = tx.send(Msg::Line(measurement.summary()));
+                    observe::compact_all_in_background();
                 }
                 Err(error) => problem(format!("could not finish the coverage session: {error:#}")),
             }

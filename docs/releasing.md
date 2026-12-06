@@ -132,3 +132,10 @@ commit of the exported tree, never a push of this repository's history.
    the new packages. It requires both current-version `rpgt-` archives
    (`tools/site_release.py`). Check that the release is marked Latest, then
    verify that both links download the expected archives.
+
+   The GUI's start-up update checker also reads GitHub's `releases/latest`
+   endpoint for `Gauge/RPGT`, matches the platform archive
+   (`rpgt-<version>-linux-x86_64.tar.gz` or `rpgt-<version>-windows-x86_64.zip`)
+   and verifies it against `rpgt-<version>-SHA256SUMS`. Keep those asset names
+   and the `SHA256SUMS` format stable. Draft and prerelease releases are always
+   skipped and never offered by the GUI updater.

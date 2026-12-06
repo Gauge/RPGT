@@ -21,8 +21,8 @@ pub mod scan_memo;
 pub(crate) mod scene;
 mod verify;
 
-pub(crate) use guests::Guest;
 pub use guests::Guests;
+pub(crate) use guests::{Guest, TurnWait};
 pub use plan::{adjacency_context, file_positions, group_pending, make_batches};
 use plan::{dependencies_ready, BatchDependencies, BatchPrompt, SceneBatch};
 pub(crate) use progress::Rank as SectionRank;
@@ -31,7 +31,7 @@ pub use progress::{
 };
 pub(crate) use scan::{session_lookahead, session_scan};
 use verify::ShiftCounts;
-pub(crate) use verify::{assess, assess_game_locations, assess_locations};
+pub(crate) use verify::{assess, assess_game_locations, assess_locations, assess_locations_for};
 pub use verify::{check_batch_answer, CheckedAnswer, NO_FOREIGN_NOTE};
 
 use crate::config::Settings;
@@ -175,6 +175,10 @@ pub fn extract_glossary(g: &Game) -> Vec<String> {
 #[derive(Clone, Default)]
 pub struct Ctl {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set while an Auto fix round is running when a newly seen screen line
+    /// arrives in the queue: stops dispatching further background waves so the
+    /// active wave drains and the seen line starts within one batch time.
+    preempt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     progress: std::sync::Arc<ProgressInner>,
     pub live_copy: Option<std::path::PathBuf>,
     /// Lines Auto fix wants first. A running Translate moves their
@@ -195,6 +199,11 @@ pub struct Ctl {
     pub guests: Option<std::sync::Arc<Guests>>,
     /// The model passed its check earlier in this session.
     pub(crate) model_checked: bool,
+    /// The game was already recorded in the pair's game list earlier in this session.
+    pub(crate) game_noted: bool,
+    /// Simulated clock for checkpoint timing tests.
+    #[cfg(test)]
+    pub(crate) clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 pub(crate) type Answered = dyn Fn(&TranslationCache) + Send + Sync;
@@ -229,6 +238,7 @@ pub struct ProgressInner {
     sections: std::sync::Mutex<Sections>,
     live_batch: AtomicUsize,
     guest_base: std::sync::Mutex<guests::Tally>,
+    last_resource_check: std::sync::Mutex<Option<Instant>>,
 }
 
 impl ProgressInner {
@@ -291,6 +301,26 @@ impl Ctl {
         Self::default()
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    /// Skip the model check for this batch because the same translator, model,
+    /// source and target already passed it in this session.
+    pub fn set_model_checked(&mut self, checked: bool) {
+        self.model_checked = checked;
+    }
+
+    /// Skip recording the game in the pair's game list because an earlier batch
+    /// in this session already recorded it.
+    pub fn set_game_noted(&mut self, noted: bool) {
+        self.game_noted = noted;
+    }
+
     /// A closure the GUI can keep and call from the UI thread to stop the job.
     pub fn cancel_trigger(&self) -> Box<dyn Fn() + Send + Sync> {
         let c = self.cancellation();
@@ -303,6 +333,17 @@ impl Ctl {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Ask a running Auto fix round to stop dispatching further background
+    /// waves so a newly seen screen line can start within one batch time.
+    pub fn preempt(&self) {
+        self.preempt
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn preempted(&self) -> bool {
+        self.preempt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ask a running Translate to move these lines' batches forward.
@@ -586,6 +627,14 @@ impl Ctl {
     }
 }
 
+/// Scan and lookahead results captured during Translate so the immediately
+/// following Inject step reuses them instead of re-scanning the game.
+pub(crate) struct ReusableScan {
+    pub(crate) extraction: crate::extract::Extraction<'static>,
+    pub(crate) lookahead_pair: Option<(String, String)>,
+    pub(crate) lookahead: BTreeSet<String>,
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub positions: usize,
@@ -605,6 +654,18 @@ pub struct Stats {
     /// The lines a model switch stopped the run before asking, for the next
     /// model. `None` when the run was not switched.
     pub remaining: Option<Vec<String>>,
+    /// Whether this run recorded (or knew it had already recorded) the game in
+    /// the pair's game list.
+    pub(crate) game_noted: bool,
+    /// Sources and drawn rows already published live during this run.
+    pub(crate) live_published: publish::LivePublished,
+    /// Sources from batches not started because a newly seen screen line
+    /// preempted a multi-wave Auto fix round.
+    pub(crate) deferred: HashSet<String>,
+    /// Prepared Unity shipped snapshot kept in memory for injection within the same run.
+    pub(crate) unity_shipped: Option<std::sync::Arc<crate::engine::unity::shipped::Snapshot>>,
+    /// Scan and lookahead artifacts for the immediately following inject.
+    pub(crate) reusable: Option<ReusableScan>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -757,10 +818,18 @@ pub fn folder_name(g: &Game) -> String {
 /// content?", and a lost line in it is worth far less than a run whose answers
 /// are already on disk.
 pub fn note_game(src: &str, tgt: &str, g: &Game, log: &mut dyn FnMut(&str)) {
-    if let Err(e) = crate::cache::note_game(src, tgt, &g.path) {
-        log(&format!(
-            "  (could not record this game in the pair's game list: {e})"
-        ));
+    let _ = note_game_checked(src, tgt, g, log);
+}
+
+fn note_game_checked(src: &str, tgt: &str, g: &Game, log: &mut dyn FnMut(&str)) -> bool {
+    match crate::cache::note_game(src, tgt, &g.path) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!(
+                "  (could not record this game in the pair's game list: {e})"
+            ));
+            false
+        }
     }
 }
 
@@ -810,6 +879,7 @@ pub fn translate_game_ctl(
         plan::Scope::Translate { again, limit },
         log,
         ctl,
+        None,
         None,
     )
 }
@@ -957,6 +1027,7 @@ pub(crate) fn translate_game_managed_lazy<'a>(
             connect,
             judge,
         }),
+        None,
     )
 }
 
@@ -965,6 +1036,7 @@ pub(crate) fn translate_game_managed_lazy<'a>(
 /// player saw untranslated. A line in `only` that has gained a usable answer
 /// in the meantime is not asked again, so an existing translation is never
 /// replaced here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_only<'a>(
     g: &Game,
     cfg: &mut Settings,
@@ -973,6 +1045,7 @@ pub(crate) fn translate_only<'a>(
     log: &mut dyn FnMut(&str),
     ctl: &Ctl,
     managed: Option<(&'static PromptProfile, &'a mut ManagedConnect<'a>)>,
+    shared_cache: Option<&mut TranslationCache>,
 ) -> anyhow::Result<Stats> {
     translate_game_with(
         g,
@@ -986,9 +1059,11 @@ pub(crate) fn translate_only<'a>(
             connect,
             judge: None,
         }),
+        shared_cache,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_game_with(
     g: &Game,
     cfg: &mut Settings,
@@ -997,6 +1072,7 @@ fn translate_game_with(
     log: &mut dyn FnMut(&str),
     ctl: &Ctl,
     managed: Option<ManagedTranslation<'_>>,
+    shared_cache: Option<&mut TranslationCache>,
 ) -> anyhow::Result<Stats> {
     if let Some(guests) = ctl.guests.as_ref() {
         if let Ok(mut base) = ctl.progress.guest_base.lock() {
@@ -1005,7 +1081,17 @@ fn translate_game_with(
     }
     let game = activity::session().map(|_| GameRef::from(g));
     activity::for_game(game.as_ref(), || {
-        let result = translate_game_inner(g, cfg, scancfg, scope, log, ctl, managed, game.as_ref());
+        let result = translate_game_inner(
+            g,
+            cfg,
+            scancfg,
+            scope,
+            log,
+            ctl,
+            managed,
+            shared_cache,
+            game.as_ref(),
+        );
         if let (Some(game), Err(err)) = (&game, &result) {
             activity::problem(
                 Some(game),
@@ -1027,8 +1113,10 @@ fn translate_game_inner(
     log: &mut dyn FnMut(&str),
     ctl: &Ctl,
     managed: Option<ManagedTranslation<'_>>,
+    shared_cache: Option<&mut TranslationCache>,
     game: Option<&GameRef>,
 ) -> anyhow::Result<Stats> {
+    let _snapshot = crate::engine::snapshot::enter_for_game(g);
     let only = scope.selected();
     let again = scope.again();
     let _rate_limit_progress = llm::RateLimitProgress::install(ctl);
@@ -1087,8 +1175,8 @@ fn translate_game_inner(
         if let Some(guests) = &ctl.guests {
             guests.close();
         }
-        prepared?;
-        Some(crate::engine::unity::Scan::load(g, cfg)?)
+        let snapshot = prepared?;
+        Some(crate::engine::unity::Scan::from_snapshot(g, cfg, snapshot)?)
     } else {
         None
     };
@@ -1107,6 +1195,7 @@ fn translate_game_inner(
         ctl.scan.as_deref().filter(|_| scope.live()),
         log,
     )?;
+    let detached_ex = ex.detached();
     // The files are read, and nothing is translated yet. A full bar would look
     // finished while the translator gets ready.
     ctl.set_progress(0, 0);
@@ -1260,6 +1349,7 @@ fn translate_game_inner(
         runtime,
         lookahead,
         lookahead_set,
+        lookahead_for_inject,
         lookahead_files,
         lookahead_params,
     } = scanner.sources(
@@ -1281,25 +1371,48 @@ fn translate_game_inner(
         .collect();
     if unique.is_empty() {
         scanned(ex.unique.len(), 0, 0);
-        return Ok(Stats::default());
+        return Ok(Stats {
+            reusable: Some(ReusableScan {
+                extraction: detached_ex,
+                lookahead_pair: lookahead_for_inject
+                    .as_ref()
+                    .map(|_| (src.clone(), tgt.clone())),
+                lookahead: lookahead_for_inject.unwrap_or_default(),
+            }),
+            ..Default::default()
+        });
     }
 
     let trace_api = cfg.diagnostics.trace_api.unwrap_or(false);
 
-    let mut cache = TranslationCache::for_game(&g.path, &src, &tgt)?;
-    telemetry::log_cache_event(
-        "load",
-        &src,
-        &tgt,
-        None,
-        Some(json!({"entries": cache.len(), "path": cache.path.display().to_string()})),
-    );
-    let scenes = match &memo_scan {
-        Some(scan) => scene::assemble_from(&ex, scan.groups(g)?),
-        None => scene::assemble(g, &ex)?,
+    let mut owned_cache = None;
+    let cache: &mut TranslationCache = match shared_cache {
+        Some(cache) => cache,
+        None => {
+            let loaded = TranslationCache::for_game(&g.path, &src, &tgt)?;
+            telemetry::log_cache_event(
+                "load",
+                &src,
+                &tgt,
+                None,
+                Some(json!({"entries": loaded.len(), "path": loaded.path.display().to_string()})),
+            );
+            owned_cache.insert(loaded)
+        }
+    };
+    let owned_scenes;
+    let scenes: &[scene::Scene] = match &memo_scan {
+        Some(scan) => scan.scenes(g)?,
+        None => {
+            owned_scenes = scene::assemble(g, &ex)?;
+            &owned_scenes
+        }
     };
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let mut characters = characters::Index::new(g, (&src, &tgt), &scenes, &ex.name_box_names)?;
+    let mut characters = match &memo_scan {
+        Some(scan) => scan.characters(g, (&src, &tgt))?,
+        None => characters::Index::new(g, (&src, &tgt), scenes, &ex.name_box_names)?,
+    };
     let resume = ctl.resume();
     let plan::CachePlan {
         stale,
@@ -1307,13 +1420,14 @@ fn translate_game_inner(
         location_flags,
         flags,
     } = plan::CachePlan::read(
-        &cache,
+        cache,
         &ex,
         &unique,
-        &scenes,
+        scenes,
         &characters,
         &display_only,
         resume.as_ref(),
+        scope.selected(),
     );
     let usable_flags: Vec<bool> = flags.iter().map(|f| f.0).collect();
     let reviewed_flags: Vec<bool> = flags.iter().map(|f| f.1).collect();
@@ -1323,9 +1437,18 @@ fn translate_game_inner(
         sources: priority,
         resolved,
         runtime_pending,
-    } = plan::Priority::from_queue(&unique, &flags, &runtime, &queued, replayed_draws);
-    observe::clear_resolved(&g.path, &src, &tgt, &resolved)?;
-    observe::enqueue_runtime(&g.path, &src, &tgt, &runtime_pending)?;
+    } = plan::Priority::from_queue(
+        &unique,
+        &flags,
+        &runtime,
+        &queued,
+        replayed_draws,
+        scope.selected(),
+    );
+    if !scope.live() {
+        observe::clear_resolved(&g.path, &src, &tgt, &resolved)?;
+        observe::enqueue_runtime(&g.path, &src, &tgt, &runtime_pending)?;
+    }
     // Live fixes already publish those rows through the play session.
     if let Some(copy) = ctl.live_copy.as_deref().filter(|_| !scope.live()) {
         publish::Live {
@@ -1334,7 +1457,7 @@ fn translate_game_inner(
             copy,
             extraction: &ex,
         }
-        .backstop(&cache, draws, &lookahead, &lookahead_set, log)?;
+        .backstop(cache, draws, &lookahead, &lookahead_set, log)?;
     }
     let plan::Selected {
         pending,
@@ -1351,10 +1474,10 @@ fn translate_game_inner(
         priority: &priority,
         resume: resume.as_ref(),
     }
-    .run(plan::askable_title(g), &cache);
+    .run(plan::askable_title(g), cache);
     let no_answer = unique.len() - cached_before;
     let finish_queue = |cache: &TranslationCache, terms: &[&str]| -> anyhow::Result<()> {
-        if priority.is_empty() {
+        if priority.is_empty() || scope.live() {
             return Ok(());
         }
         let location_flags = assess_locations(cache, &ex, terms);
@@ -1389,11 +1512,40 @@ fn translate_game_inner(
         pending: pending.len(),
         source_lang: src.clone(),
         target_lang: tgt.clone(),
+        unity_shipped: unity_scan
+            .as_ref()
+            .and_then(crate::engine::unity::Scan::snapshot),
+        reusable: Some(ReusableScan {
+            extraction: detached_ex,
+            lookahead_pair: lookahead_for_inject
+                .as_ref()
+                .map(|_| (src.clone(), tgt.clone())),
+            lookahead: lookahead_for_inject.unwrap_or_default(),
+        }),
         ..Default::default()
     };
     if pending.is_empty() {
         return Ok(stats);
     }
+
+    // Gather everything that reads game data files (glossary and play order)
+    // before releasing the scan snapshot, so the model phase holds zero parsed
+    // data files in memory.
+    let mut glossary_terms = match &memo_scan {
+        Some(scan) => scan.glossary(g).to_vec(),
+        None => extract_glossary(g),
+    };
+    let mut glossary_seen: HashSet<String> = glossary_terms.iter().cloned().collect();
+    for term in ex.actor_names.iter().chain(&ex.name_box_names) {
+        if !ex.script_literals.contains(term) && glossary_seen.insert(term.clone()) {
+            glossary_terms.push(term.clone());
+        }
+    }
+    let glossary_matcher = plan::GlossaryMatcher::new(&glossary_terms);
+    let play_order = (g.engine.is_mv_mz() || (g.engine == EngineKind::VxAce && !scope.live()))
+        .then(|| crate::engine::mvmz::play_order::PlayOrder::load(g))
+        .flatten();
+    crate::engine::snapshot::release_parsed_data();
 
     if managed_profile.is_none() {
         let price = config::active_connection(cfg)?.and_then(|profile| profile.price_per_million);
@@ -1468,12 +1620,6 @@ fn translate_game_inner(
         ctl.switched();
     }
     llm.start_measurement();
-    let mut glossary_terms = extract_glossary(g);
-    for term in ex.actor_names.iter().chain(&ex.name_box_names) {
-        if !glossary_terms.contains(term) && !ex.script_literals.contains(term) {
-            glossary_terms.push(term.clone());
-        }
-    }
     if !glossary_terms.is_empty() {
         log(&format!(
             "Glossary: {} proper-name terms",
@@ -1496,13 +1642,14 @@ fn translate_game_inner(
         joined,
     } = planner.run(plan::BatchInput {
         game: g,
-        scenes: &scenes,
+        scenes,
         pending: &pending,
         stale: &stale,
         ordinary: &ordinary,
         lookahead_files: &lookahead_files,
         characters: &characters,
-        glossary_terms: &glossary_terms,
+        glossary: &glossary_matcher,
+        play_order: g.engine.is_mv_mz().then_some(play_order.as_ref()).flatten(),
         title: title.as_deref(),
         limits: llm.batch_limits(),
         with_context: !llm.retry_context("A").is_empty(),
@@ -1590,7 +1737,7 @@ fn translate_game_inner(
     };
     let dependencies: Vec<_> = batches
         .iter()
-        .map(|batch| BatchDependencies::new(batch, &characters, &glossary_terms))
+        .map(|batch| BatchDependencies::new(batch, &characters, &glossary_matcher))
         .collect();
     ctl.progress.processed.store(0, Relaxed);
     ctl.progress
@@ -1644,12 +1791,11 @@ fn translate_game_inner(
     );
     if !scope.live() {
         let ace_order = (g.engine == EngineKind::VxAce)
-            .then(|| crate::engine::mvmz::play_order::PlayOrder::load(g))
+            .then_some(play_order.as_ref())
             .flatten();
         play_priority.reorder_by(&mut order[usize::from(title.is_some())..], |index| {
-            let map = ace_order
-                .as_ref()
-                .and_then(|order| batches[index].file().map(|file| order.rank(file)));
+            let map =
+                ace_order.and_then(|order| batches[index].file().map(|file| order.rank(file)));
             (!fixed(index), section_run.key(index), map, index)
         });
         play_priority.set_baseline(&order);
@@ -1667,13 +1813,7 @@ fn translate_game_inner(
             let seconds = m.get("seconds")?.as_f64()?;
             (seconds > 0.0).then_some(m.get("n")?.as_f64()? / seconds)
         });
-    section_run.working(
-        order.first().copied(),
-        &batches,
-        &scenes,
-        &cache,
-        prior_speed,
-    );
+    section_run.working(order.first().copied(), &batches, scenes, cache, prior_speed);
     ctl.set_sections(&section_run.view);
     let mut done = 0;
     let mut lookahead_done = 0usize;
@@ -1682,150 +1822,55 @@ fn translate_game_inner(
     let mut first_reply_code_ok = 0;
     let mut shift = ShiftCounts::default();
     let translating_since = Instant::now();
-    // Keep play-driven promotion and live publication on their existing wave
-    // boundary. Normal Translate retains the queue order and refills early.
-    let refill = !scope.live() && play.is_none();
-    let mut last_checkpoint = Instant::now();
-    let mut checkpoint_done = 0;
+    // Publish immediately during Auto fix and play-while-translating so live
+    // rows reach the game as soon as each batch is checked; normal Translate
+    // publishes strictly in scan order (docs/harness.md Decision 1).
+    let publish_immediately = scope.live() || live.is_some();
+    // Periodic shared-cache checkpoint interval for normal Translate (not a
+    // user setting, per I6). Bounding full-cache rewrites to once per 10 s
+    // avoids quadratic write amplification on large games (measured:
+    // 103 full rewrites / ~49 MB written for a 0.94 MB cache on a 3,449-line
+    // game at 1 s) while capping abrupt-crash loss to ~10 s of answers.
+    const CACHE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+    let mut last_checkpoint = ctl.now();
+    let mut scene_checkpoint_done = 0;
     let mut scene_edits = BTreeMap::new();
-    std::thread::scope(|threads| -> anyhow::Result<()> {
-        let (finished, replies) = std::sync::mpsc::channel();
-        let mut active: HashMap<_, (_, std::sync::Arc<std::sync::atomic::AtomicBool>, _)> =
-            HashMap::new();
-        let mut next_batch = 0;
-        let mut observe = None;
-        let mut pressure_epoch = 0;
-        const RESOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
-        let mut last_resource_check: Option<Instant> = None;
-        let mut last_attention_check = Instant::now();
-        let mut resource_check = false;
-        let mut force_resource_check = false;
-        while done < batches.len() {
-            if !stopped && ctl.cancelled() {
-                stopped = true;
-                switching = false;
-                log("  stopped by user - strings translated so far are already cached");
-            } else if !stopped && !switching && ctl.switch_wanted(cfg) {
-                switching = true;
-                log("  model switch requested - the batches in flight finished on this model");
+    let pool_threads = dispatch.max_width().max(1);
+    let pool = std::sync::Arc::new(crate::harness::WorkPool::new(dispatch.width()));
+    let pending_jobs: std::sync::Mutex<HashMap<usize, (Llm, BatchPrompt)>> =
+        std::sync::Mutex::new(HashMap::new());
+    llm.set_work_pool(Some(std::sync::Arc::clone(&pool)));
+    let loop_result = std::thread::scope(|threads| -> anyhow::Result<()> {
+        struct ShutdownGuard<'a>(&'a crate::harness::WorkPool);
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                self.0.shutdown();
             }
-            let guests = ctl.guests.as_ref().filter(|guests| guests.waiting());
-            if !stopped && !switching && next_batch < batches.len() {
-                if let Some(guests) = guests.filter(|_| active.is_empty()) {
-                    // They may be waiting for lines that are done.
-                    translated += publish::checkpoint(g, &mut cache, &mut scene_edits, log)?;
-                    guests.serve(|| ctl.cancelled());
-                }
-                if active.is_empty() {
-                    if resource_check
-                        || force_resource_check
-                        || last_resource_check
-                            .is_none_or(|last| last.elapsed() >= RESOURCE_CHECK_INTERVAL)
-                    {
-                        if let Err(error) = llm.check_resources() {
-                            publish::checkpoint(g, &mut cache, &mut scene_edits, log)?;
-                            std::mem::take(&mut editor_outcomes).publish(&g.path, &src, &tgt)?;
-                            return Err(error);
-                        }
-                        resource_check = false;
-                        force_resource_check = false;
-                        last_resource_check = Some(Instant::now());
-                    }
-                    {
-                        use crate::engine::mvmz::{play_events, play_order};
-                        let mut events =
-                            play.as_mut().map_or_else(Vec::new, play_events::Feed::read);
-                        events.extend(
-                            ctl.take_promoted()
-                                .into_iter()
-                                .map(play_events::Event::Line),
-                        );
-                        if !events.is_empty() {
-                            let visible = events.iter().filter_map(|event| match event {
-                                play_events::Event::Line(text) => Some(text.as_str()),
-                                _ => None,
-                            });
-                            section_run.promote(&order[next_batch..], &batches, &visible.collect());
-                            let mut neighbours = |id| play_order::neighbours(g, id);
-                            if let Some(moved) = play_priority.absorb(
-                                events,
-                                &mut order[next_batch..],
-                                &mut neighbours,
-                            ) {
-                                let mut why = Vec::new();
-                                if let Some(map) = moved.map {
-                                    why.push(format!("entered map {map}"));
-                                }
-                                if moved.lines > 0 {
-                                    let plural = if moved.lines == 1 { "" } else { "s" };
-                                    why.push(format!(
-                                        "{} untranslated line{plural} on screen",
-                                        moved.lines
-                                    ));
-                                }
-                                log(&format!(
-                                    "  Playing: {}; {} batches moved forward",
-                                    why.join(", "),
-                                    moved.moved
-                                ));
-                            }
-                        }
-                    }
-                } else if refill
-                    && !resource_check
-                    && last_attention_check.elapsed() >= Duration::from_millis(250)
-                {
-                    resource_check = llm.resources_need_attention();
-                    last_attention_check = Instant::now();
-                }
-                // A retry can be sleeping while another worker finishes.
-                // Apply pressure before giving that slot to another batch.
-                if active
-                    .values()
-                    .any(|(epoch, pressure, _)| *epoch == pressure_epoch && pressure.load(Relaxed))
-                {
-                    dispatch.back_off();
-                    pressure_epoch += 1;
-                    observe = None;
-                }
-                // Let the worker that saw Retry-After finish and report
-                // pressure before assigning new slots.
-                let cooling_down = !active.is_empty()
-                    && cooldown
-                        .as_ref()
-                        .and_then(|cooldown| cooldown.remaining())
-                        .is_some();
-                let refill = refill && guests.is_none();
-                if !resource_check && !cooling_down && (refill || active.is_empty()) {
-                    let limit = llm.managed_slot_limit().unwrap_or(usize::MAX);
-                    if dispatch.width() > limit {
-                        dispatch.back_off();
-                        pressure_epoch += 1;
-                        observe = None;
-                    }
-                    let width = dispatch.width().min(limit);
-                    let first_title = title.is_some() && done == 0;
-                    let width = if first_title { 1 } else { width };
-                    let first = next_batch;
-                    while active.len() < width && next_batch < order.len() {
-                        let index = order[next_batch];
-                        let needs = &dependencies[index];
-                        if !dependencies_ready(needs, active.keys().map(|&i| &dependencies[i])) {
-                            break;
-                        }
-                        let scene_batch = &batches[index];
-                        let worker = llm.batch_worker(cooldown.clone());
-                        let pressure = worker.pressure_signal();
-                        let prompt =
-                            BatchPrompt::new(scene_batch, &characters, &cache, &needs.terms, ctl);
-                        let (context, request, verify) = (&context, &request, &verify);
-                        let finished = finished.clone();
-                        let run = llm::inherit_wire(move || {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    activity::for_game(game, || {
-                                        let _rate_limit_progress =
-                                            llm::RateLimitProgress::install(ctl);
+        }
+        let _shutdown = ShutdownGuard(&pool);
+        let (finished, replies) = std::sync::mpsc::channel();
+        for _ in 0..pool_threads {
+            let pool = std::sync::Arc::clone(&pool);
+            let pending_jobs = &pending_jobs;
+            let batches = &batches;
+            let (context, request, verify) = (&context, &request, &verify);
+            let finished = finished.clone();
+            let run = llm::inherit_wire(move || {
+                activity::for_game(game, || {
+                    let _rate_limit_progress = llm::RateLimitProgress::install(ctl);
+                    loop {
+                        let (item, _guard) = pool.next_work();
+                        match item {
+                            crate::harness::PoolItem::Subtask(task) => task(),
+                            crate::harness::PoolItem::Batch(index) => {
+                                let (worker, prompt) = pending_jobs
+                                    .lock()
+                                    .expect("pending jobs lock")
+                                    .remove(&index)
+                                    .expect("queued batch job");
+                                let scene_batch = &batches[index];
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                         let started = Instant::now();
                                         let requested = request.run(
                                             scene_batch,
@@ -1852,25 +1897,317 @@ fn translate_game_inner(
                                             },
                                         );
                                         (worker, answers, started.elapsed().as_secs_f64())
-                                    })
-                                }));
-                            let _ = finished.send((index, result));
-                        });
-                        #[cfg(test)]
-                        let run = activity::inherit_test_session(run);
-                        active.insert(index, (pressure_epoch, pressure, threads.spawn(run)));
-
-                        next_batch += 1;
+                                    }));
+                                let _ = finished.send((index, result));
+                            }
+                            crate::harness::PoolItem::Shutdown => break,
+                        }
                     }
-                    if next_batch != first {
+                });
+            });
+            #[cfg(test)]
+            let run = activity::inherit_test_session(run);
+            threads.spawn(run);
+        }
+
+        const LOOKAHEAD: usize = 64;
+        let mut active: HashMap<usize, (usize, std::sync::Arc<std::sync::atomic::AtomicBool>)> =
+            HashMap::new();
+        let mut dispatched = vec![false; batches.len()];
+        let mut published = vec![false; batches.len()];
+        let mut undispatched = batches.len();
+        let mut next_publish = 0usize;
+        let mut completed: HashMap<usize, verify::VerifiedBatch> = HashMap::new();
+        let mut observe = None;
+        let mut pressure_epoch = 0;
+        const RESOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+        let mut last_attention_check = Instant::now();
+        let mut resource_check = false;
+        let mut force_resource_check = false;
+
+        #[allow(clippy::too_many_arguments)]
+        let publish_one = |index: usize,
+                           result: verify::VerifiedBatch,
+                           cache: &mut TranslationCache,
+                           log: &mut dyn FnMut(&str),
+                           done: &mut usize,
+                           processed: &mut usize,
+                           lookahead_done: &mut usize,
+                           translated: &mut usize,
+                           re_asked: &mut usize,
+                           scene_checkpoint_done: &mut usize,
+                           last_checkpoint: &mut Instant,
+                           scene_edits: &mut BTreeMap<String, crate::cache::SceneEdit>,
+                           section_run: &mut progress::Run,
+                           stats: &mut Stats,
+                           editor_outcomes: &mut editor_outcomes::Run,
+                           first_reply_code_lines: &mut usize,
+                           first_reply_code_ok: &mut usize,
+                           shift: &mut ShiftCounts,
+                           published: &mut [bool],
+                           order: &[usize],
+                           next_publish: &mut usize|
+         -> anyhow::Result<()> {
+            let first_title = title.is_some() && *done == 0;
+            let scene_batch = &batches[index];
+            *first_reply_code_lines += result.first_reply_code_lines;
+            *first_reply_code_ok += result.first_reply_code_ok;
+            shift.reasked += result.shift.reasked;
+            shift.changed += result.shift.changed;
+            let batch = &scene_batch.texts;
+            *processed += batch.len();
+            if lookahead_batch(scene_batch) {
+                *lookahead_done += batch.len();
+            }
+            let next = *done + 1;
+            let now = ctl.now();
+            if scene_edits.is_empty() {
+                *scene_checkpoint_done = *done;
+            }
+            let checkpoint = if !publish_immediately {
+                next < batches.len()
+                    && now.saturating_duration_since(*last_checkpoint) >= CACHE_CHECKPOINT_INTERVAL
+            } else {
+                next.is_multiple_of(3) || next == batches.len()
+            };
+            // Bound pending scene edits to three batches without forcing a
+            // full shared-cache rewrite: scene edits live in their own small
+            // per-game overrides file.
+            let publish_scene = if publish_immediately {
+                true
+            } else {
+                checkpoint
+                    || (next < batches.len()
+                        && !scene_edits.is_empty()
+                        && next - *scene_checkpoint_done >= 3)
+            };
+            let title_flush = title.as_deref().filter(|_| first_title);
+            let outcome = publisher.run(
+                scene_batch,
+                result,
+                cache,
+                publish::Flush {
+                    checkpoint,
+                    title: title_flush,
+                    scene_edits,
+                    publish_scene,
+                },
+                log,
+            )?;
+            if checkpoint || title_flush.is_some() {
+                *last_checkpoint = now;
+            }
+            if publish_scene {
+                *scene_checkpoint_done = next;
+            }
+            if let Some(title) = &outcome.title {
+                ctl.set_title(title);
+            }
+            if let Some(live) = &live {
+                live.batch(cache, &outcome.live_answers, &mut stats.live_published, log)?;
+            }
+            *translated += outcome.translated;
+            *re_asked += outcome.re_asked;
+            stats.passthrough += outcome.passthrough;
+            let failed_in_batch: HashSet<&str> = outcome
+                .failed
+                .iter()
+                .chain(&outcome.partial)
+                .chain(&outcome.refused)
+                .map(String::as_str)
+                .collect();
+            section_run.finish(index, &batches[index].texts, &failed_in_batch);
+            stats.failed.extend(outcome.failed);
+            stats.partial.extend(outcome.partial);
+            stats.refused.extend(outcome.refused);
+            editor_outcomes.merge(outcome.editor_outcomes);
+            published[index] = true;
+            while *next_publish < order.len() && published[order[*next_publish]] {
+                *next_publish += 1;
+            }
+            *done = next;
+            ctl.batch_published(batch.len(), *done, *translated, stats.failed.len());
+            log(&format!("  {done}/{} batches", batches.len()));
+            Ok(())
+        };
+
+        while done < batches.len() {
+            if !stopped && ctl.cancelled() {
+                stopped = true;
+                switching = false;
+                log("  stopped by user - strings translated so far are already cached");
+            } else if !stopped && !switching && ctl.switch_wanted(cfg) {
+                switching = true;
+                log("  model switch requested - the batches in flight finished on this model");
+            }
+            let guests = ctl.guests.as_ref().filter(|guests| guests.waiting());
+            let preempted = scope.live() && ctl.preempted();
+            if !stopped && !switching && !preempted && undispatched > 0 {
+                if let Some(guests) = guests.filter(|_| active.is_empty()) {
+                    // They may be waiting for lines that are done.
+                    translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+                    last_checkpoint = ctl.now();
+                    scene_checkpoint_done = done;
+                    guests.serve(|| ctl.cancelled());
+                }
+                if active.is_empty() {
+                    let due = ctl
+                        .progress
+                        .last_resource_check
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_none_or(|last| last.elapsed() >= RESOURCE_CHECK_INTERVAL);
+                    if resource_check || force_resource_check || due {
+                        if let Err(error) = llm.check_resources() {
+                            publish::checkpoint(g, cache, &mut scene_edits, log)?;
+                            std::mem::take(&mut editor_outcomes).publish(&g.path, &src, &tgt)?;
+                            return Err(error);
+                        }
+                        resource_check = false;
+                        force_resource_check = false;
+                        *ctl.progress
+                            .last_resource_check
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(Instant::now());
+                    }
+                } else if !resource_check
+                    && last_attention_check.elapsed() >= Duration::from_millis(250)
+                {
+                    resource_check = llm.resources_need_attention();
+                    last_attention_check = Instant::now();
+                }
+                // Check play events and promoted lines on every completion so
+                // newly seen screen lines jump to the front without waiting for
+                // slow in-flight batches to drain.
+                {
+                    use crate::engine::mvmz::{play_events, play_order};
+                    let mut events = play.as_mut().map_or_else(Vec::new, play_events::Feed::read);
+                    events.extend(
+                        ctl.take_promoted()
+                            .into_iter()
+                            .map(play_events::Event::Line),
+                    );
+                    if !events.is_empty() {
+                        let mut fixed_head = Vec::new();
+                        let mut pending_tail = Vec::new();
+                        for &idx in &order[next_publish..] {
+                            if dispatched[idx] || published[idx] {
+                                fixed_head.push(idx);
+                            } else {
+                                pending_tail.push(idx);
+                            }
+                        }
+                        let visible = events.iter().filter_map(|event| match event {
+                            play_events::Event::Line(text) => Some(text.as_str()),
+                            _ => None,
+                        });
+                        section_run.promote(&pending_tail, &batches, &visible.collect());
+                        let mut neighbours = |id| play_order::neighbours(g, id);
+                        if let Some(moved) =
+                            play_priority.absorb(events, &mut pending_tail, &mut neighbours)
+                        {
+                            let mut why = Vec::new();
+                            if let Some(map) = moved.map {
+                                why.push(format!("entered map {map}"));
+                            }
+                            if moved.lines > 0 {
+                                let plural = if moved.lines == 1 { "" } else { "s" };
+                                why.push(format!(
+                                    "{} untranslated line{plural} on screen",
+                                    moved.lines
+                                ));
+                            }
+                            log(&format!(
+                                "  Playing: {}; {} batches moved forward",
+                                why.join(", "),
+                                moved.moved
+                            ));
+                        }
+                        order.truncate(next_publish);
+                        order.extend(fixed_head);
+                        order.extend(pending_tail);
+                    }
+                }
+                // A retry can be sleeping while another worker finishes.
+                // Apply pressure before giving that slot to another batch.
+                if active
+                    .values()
+                    .any(|(epoch, pressure)| *epoch == pressure_epoch && pressure.load(Relaxed))
+                {
+                    dispatch.back_off();
+                    pressure_epoch += 1;
+                    observe = None;
+                }
+                // Let the worker that saw Retry-After finish and report
+                // pressure before assigning new slots.
+                let cooling_down = !active.is_empty()
+                    && cooldown
+                        .as_ref()
+                        .and_then(|cooldown| cooldown.remaining())
+                        .is_some();
+                let refill = guests.is_none();
+                if !resource_check && !cooling_down && (refill || active.is_empty()) {
+                    let limit = llm.managed_slot_limit().unwrap_or(usize::MAX);
+                    if dispatch.width() > limit {
+                        dispatch.back_off();
+                        pressure_epoch += 1;
+                        observe = None;
+                    }
+                    let width = dispatch.width().min(limit);
+                    let first_title = title.is_some() && done == 0;
+                    let width = if first_title { 1 } else { width };
+                    pool.set_limit(width);
+                    let window_end = if first_title {
+                        (next_publish + 1).min(order.len())
+                    } else {
+                        (next_publish + LOOKAHEAD).min(order.len())
+                    };
+                    let mut dispatched_now = Vec::new();
+                    for pos in next_publish..window_end {
+                        if active.len() >= width {
+                            break;
+                        }
+                        let index = order[pos];
+                        if dispatched[index] || published[index] {
+                            continue;
+                        }
+                        let needs = &dependencies[index];
+                        let earlier_ready = dependencies_ready(
+                            needs,
+                            (next_publish..pos)
+                                .filter(|&j| !published[order[j]])
+                                .map(|j| &dependencies[order[j]]),
+                        );
+                        if !earlier_ready
+                            || !dependencies_ready(needs, active.keys().map(|&i| &dependencies[i]))
+                        {
+                            continue;
+                        }
+                        let scene_batch = &batches[index];
+                        let worker = llm.batch_worker(cooldown.clone());
+                        let pressure = worker.pressure_signal();
+                        let prompt =
+                            BatchPrompt::new(scene_batch, &characters, cache, &needs.terms, ctl);
+                        pending_jobs
+                            .lock()
+                            .expect("pending jobs lock")
+                            .insert(index, (worker, prompt));
+                        active.insert(index, (pressure_epoch, pressure));
+                        dispatched[index] = true;
+                        undispatched -= 1;
+                        dispatched_now.push(index);
+                        pool.push_batch(index);
+                    }
+                    if let Some(&first_index) = dispatched_now.first() {
                         let speed = (processed != 0)
                             .then(|| processed as f64 / translating_since.elapsed().as_secs_f64())
                             .or(prior_speed);
-                        section_run.working(Some(order[first]), &batches, &scenes, &cache, speed);
+                        section_run.working(Some(first_index), &batches, scenes, cache, speed);
                         ctl.set_sections(&section_run.view);
                         peak_width = peak_width.max(active.len());
                         ctl.progress.parallelism.store(active.len(), Relaxed);
-                        if order[first..next_batch]
+                        if dispatched_now
                             .iter()
                             .any(|&index| lookahead_batch(&batches[index]))
                         {
@@ -1891,6 +2228,7 @@ fn translate_game_inner(
                                 crate::harness::DispatchSample {
                                     width: dispatch.width(),
                                     rows: 0,
+                                    output_chars: 0,
                                     failures: 0,
                                     elapsed: 0.0,
                                     request_seconds: 0.0,
@@ -1906,87 +2244,147 @@ fn translate_game_inner(
                 }
             }
             if active.is_empty() {
+                // Drain any completed out-of-order batches before stopping so
+                // accepted answers are never lost on Stop or model switch.
+                if !completed.is_empty() {
+                    let remaining_indices: Vec<usize> = order[next_publish..]
+                        .iter()
+                        .copied()
+                        .filter(|idx| completed.contains_key(idx))
+                        .collect();
+                    for idx in remaining_indices {
+                        if let Some(result) = completed.remove(&idx) {
+                            publish_one(
+                                idx,
+                                result,
+                                cache,
+                                log,
+                                &mut done,
+                                &mut processed,
+                                &mut lookahead_done,
+                                &mut translated,
+                                &mut re_asked,
+                                &mut scene_checkpoint_done,
+                                &mut last_checkpoint,
+                                &mut scene_edits,
+                                &mut section_run,
+                                &mut stats,
+                                &mut editor_outcomes,
+                                &mut first_reply_code_lines,
+                                &mut first_reply_code_ok,
+                                &mut shift,
+                                &mut published,
+                                &order,
+                                &mut next_publish,
+                            )?;
+                        }
+                    }
+                }
+                if preempted && undispatched > 0 {
+                    for (idx, batch) in batches.iter().enumerate() {
+                        if !dispatched[idx] && !published[idx] {
+                            stats.deferred.extend(batch.texts.iter().cloned());
+                        }
+                    }
+                }
                 break;
             }
             let (index, result) = replies
                 .recv()
                 .expect("active worker must report its result");
-            let (worker_epoch, _, handle) = active.remove(&index).expect("active worker");
-            handle.join().expect("worker wrapper");
+            let (worker_epoch, _) = active.remove(&index).expect("active worker");
             let (worker, result, seconds) =
                 result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let first_title = title.is_some() && done == 0;
-            let previous_failures = stats.failed.len() + stats.refused.len() + stats.partial.len();
-            let scene_batch = &batches[index];
             let pressure = llm.absorb_worker(&worker);
-            first_reply_code_lines += result.first_reply_code_lines;
-            first_reply_code_ok += result.first_reply_code_ok;
-            shift.reasked += result.shift.reasked;
-            shift.changed += result.shift.changed;
-            let batch = &scene_batch.texts;
-            processed += batch.len();
-            if lookahead_batch(scene_batch) {
-                lookahead_done += batch.len();
-            }
-            let next = done + 1;
-            let checkpoint = if refill {
-                // Bound the pending scene updates to three batches even
-                // when shared cache writes are being coalesced.
-                next < batches.len()
-                    && next - checkpoint_done >= 3
-                    && (!scene_edits.is_empty()
-                        || last_checkpoint.elapsed() >= Duration::from_secs(1))
-            } else {
-                next.is_multiple_of(3) || next == batches.len()
-            };
-            let published = publisher.run(
-                scene_batch,
-                result,
-                &mut cache,
-                publish::Flush {
-                    checkpoint,
-                    title: title.as_deref().filter(|_| first_title),
-                    scene_edits: &mut scene_edits,
-                    publish_scene: !refill || checkpoint,
-                },
-                log,
-            )?;
-            if checkpoint {
-                checkpoint_done = next;
-                last_checkpoint = Instant::now();
-            }
-            if let Some(title) = &published.title {
-                ctl.set_title(title);
-            }
-            if let Some(live) = &live {
-                live.batch(&cache, &published.live_answers, log)?;
-            }
-            translated += published.translated;
-            re_asked += published.re_asked;
-            stats.passthrough += published.passthrough;
-            let failed_in_batch: HashSet<&str> = published
-                .failed
+            let batch_rows = batches[index].texts.len();
+            let batch_output_chars: usize = result
+                .answers
                 .iter()
-                .chain(&published.partial)
-                .chain(&published.refused)
-                .map(String::as_str)
-                .collect();
-            section_run.finish(index, &batches[index].texts, &failed_in_batch);
-            stats.failed.extend(published.failed);
-            stats.partial.extend(published.partial);
-            stats.refused.extend(published.refused);
-            editor_outcomes.merge(published.editor_outcomes);
-            done = next;
-            ctl.batch_published(batch.len(), done, translated, stats.failed.len());
+                .filter_map(|(answer, _, _)| answer.text())
+                .map(|text| text.chars().count())
+                .sum();
+            let batch_failures = result
+                .answers
+                .iter()
+                .filter(|(answer, _, _)| {
+                    matches!(
+                        answer,
+                        CheckedAnswer::Failed(_)
+                            | CheckedAnswer::Refused
+                            | CheckedAnswer::Partial(_)
+                    )
+                })
+                .count();
+
+            if publish_immediately {
+                publish_one(
+                    index,
+                    result,
+                    cache,
+                    log,
+                    &mut done,
+                    &mut processed,
+                    &mut lookahead_done,
+                    &mut translated,
+                    &mut re_asked,
+                    &mut scene_checkpoint_done,
+                    &mut last_checkpoint,
+                    &mut scene_edits,
+                    &mut section_run,
+                    &mut stats,
+                    &mut editor_outcomes,
+                    &mut first_reply_code_lines,
+                    &mut first_reply_code_ok,
+                    &mut shift,
+                    &mut published,
+                    &order,
+                    &mut next_publish,
+                )?;
+            } else {
+                completed.insert(index, result);
+                while next_publish < order.len() {
+                    let head = order[next_publish];
+                    let Some(ready) = completed.remove(&head) else {
+                        break;
+                    };
+                    publish_one(
+                        head,
+                        ready,
+                        cache,
+                        log,
+                        &mut done,
+                        &mut processed,
+                        &mut lookahead_done,
+                        &mut translated,
+                        &mut re_asked,
+                        &mut scene_checkpoint_done,
+                        &mut last_checkpoint,
+                        &mut scene_edits,
+                        &mut section_run,
+                        &mut stats,
+                        &mut editor_outcomes,
+                        &mut first_reply_code_lines,
+                        &mut first_reply_code_ok,
+                        &mut shift,
+                        &mut published,
+                        &order,
+                        &mut next_publish,
+                    )?;
+                }
+            }
             let current = active
                 .keys()
                 .copied()
                 .min_by_key(|&index| (section_run.key(index), index))
-                .or_else(|| order.get(next_batch).copied());
+                .or_else(|| {
+                    order[next_publish..]
+                        .iter()
+                        .copied()
+                        .find(|&idx| !dispatched[idx] && !published[idx])
+                });
             let speed = processed as f64 / translating_since.elapsed().as_secs_f64();
-            section_run.working(current, &batches, &scenes, &cache, Some(speed));
+            section_run.working(current, &batches, scenes, cache, Some(speed));
             ctl.set_sections(&section_run.view);
-            log(&format!("  {done}/{} batches", batches.len()));
 
             if pressure {
                 force_resource_check = true;
@@ -1995,27 +2393,31 @@ fn translate_game_inner(
                     pressure_epoch += 1;
                 }
                 observe = None;
-            } else if let Some((started, completed, sample)) = &mut observe {
-                *completed += 1;
-                sample.rows += batch.len();
-                sample.failures += stats.failed.len() + stats.refused.len() + stats.partial.len()
-                    - previous_failures;
+            } else if let Some((started, completed_samples, sample)) = &mut observe {
+                *completed_samples += 1;
+                sample.rows += batch_rows;
+                sample.output_chars += batch_output_chars;
+                sample.failures += batch_failures;
                 sample.request_seconds += seconds;
-                if *completed == sample.width {
+                if *completed_samples == sample.width {
                     sample.elapsed = started.elapsed().as_secs_f64();
                     dispatch.observe(observe.take().expect("measurement").2);
                 }
             }
         }
         Ok(())
-    })?;
+    });
+    llm.set_work_pool(None);
+    loop_result?;
     section_run.view.current = None;
     ctl.set_sections(&section_run.view);
     if ctl.cancelled() {
         stopped = true;
         switching = false;
     }
-    llm.note_throughput(processed, translating_since.elapsed().as_secs_f64());
+    if !scope.live() || llm.profile.borrow().measured.get("last_call").is_none() {
+        llm.note_throughput(processed, translating_since.elapsed().as_secs_f64());
+    }
     if re_asked > 0 {
         log(&format!(
             "  {re_asked} string(s) had to be re-asked one at a time after their batch answer \
@@ -2061,9 +2463,9 @@ fn translate_game_inner(
     if stopped || switching {
         // Stop must never lose an answer: flush before returning, whatever the
         // periodic schedule had planned.
-        translated += publish::checkpoint(g, &mut cache, &mut scene_edits, log)?;
+        translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
         editor_outcomes.publish(&g.path, &src, &tgt)?;
-        finish_queue(&cache, &kept_names)?;
+        finish_queue(cache, &kept_names)?;
         if switching && done < order.len() {
             let remaining = order[done..].iter().map(|&index| &batches[index]);
             ctl.set_resume(Some(plan::Resume::for_batches(remaining.clone())));
@@ -2126,12 +2528,14 @@ fn translate_game_inner(
             None,
         );
     }
-    translated += publish::checkpoint(g, &mut cache, &mut scene_edits, log)?;
+    translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
     editor_outcomes.publish(&g.path, &src, &tgt)?;
-    finish_queue(&cache, &kept_names)?;
+    finish_queue(cache, &kept_names)?;
     // The throughput the next run's estimate is built from, written once instead
-    // of once per batch.
-    llm.save_profile();
+    // of once per batch. Live batches skip rewriting providers.json every line.
+    if !scope.live() {
+        llm.save_profile();
+    }
     telemetry::log_cache_event(
         "flush",
         &src,
@@ -2143,7 +2547,11 @@ fn translate_game_inner(
     // pair answers for this game's strings, and after a Translate again run it answers
     // for them better. Recorded after the flush, so the list can never name a
     // game whose answers are still only in memory.
-    note_game(&src, &tgt, g, log);
+    stats.game_noted = if ctl.game_noted {
+        true
+    } else {
+        note_game_checked(&src, &tgt, g, log)
+    };
     stats.translated = translated;
     stats.summary = Some(summarize(&stats));
     Ok(stats)
@@ -2688,7 +3096,7 @@ mod tests {
         }
 
         let dir = crate::platform::tests::TestDir::new();
-        let game_dir = dir.0.join("game");
+        let game_dir = dir.0.clone();
         let data_dir = game_dir.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(game_dir.join("js")).unwrap();
@@ -2774,6 +3182,7 @@ mod tests {
             &ctl,
             Some(managed),
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2791,5 +3200,1350 @@ mod tests {
             "check_resources ran {checks} times for {} batches (allowed {allowed})",
             replies.load(Ordering::SeqCst)
         );
+    }
+
+    fn parse_batch_rows(user: &str) -> Option<Vec<String>> {
+        let arr = serde_json::from_str::<serde_json::Value>(user.lines().last()?).ok()?;
+        arr.as_array()?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("t").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lookahead_dispatches_independent_batches_around_dependency_and_publishes_in_scan_order() {
+        use crate::llm::backend::{
+            Backend, BackendCaps, BackendRequest, BackendResponse, StructuredOutput,
+        };
+        use crate::provider::Profile;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        const NAME_A: &str = "ミリア";
+        const LINE_B: &str = "ミリアが扉を開けた。";
+        const LINE_C: &str = "空がとても青い。";
+        const LINE_D: &str = "風が静かに吹く。";
+
+        #[derive(Default)]
+        struct Shared {
+            started: Vec<String>,
+            a_finished: bool,
+            b_saw_alice: bool,
+            b_started_before_a_finished: bool,
+            c_and_d_ran_during_a: bool,
+        }
+
+        #[derive(Clone)]
+        struct LookaheadBackend {
+            shared: Arc<(Mutex<Shared>, Condvar)>,
+        }
+
+        impl Backend for LookaheadBackend {
+            fn capabilities(&self, _: &Profile, _: &Settings) -> BackendCaps {
+                BackendCaps {
+                    output: StructuredOutput::RootSchema,
+                    judgment: None,
+                    template_options: false,
+                    max_parallel_requests: 4,
+                    context_window: Some(4096),
+                    streaming: Some(false),
+                    sampling: Some(false),
+                    batch_of_lines: true,
+                    conversation: false,
+                    tokenizer: false,
+                }
+            }
+            fn dispatch_width(&self, _: &BackendCaps) -> crate::harness::DispatchWidth {
+                crate::harness::DispatchWidth::managed(vec![1, 2, 4])
+            }
+            fn fork(&self) -> Box<dyn Backend> {
+                Box::new(self.clone())
+            }
+            fn request_address(&self, _: &Profile) -> String {
+                "lookahead-fixture".into()
+            }
+            fn preflight(&self, _: &Llm, _: &str, _: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+                (true, Vec::new())
+            }
+            fn translate(
+                &self,
+                _: &Profile,
+                request: BackendRequest<'_>,
+                _: u64,
+            ) -> anyhow::Result<BackendResponse> {
+                let messages = request.body["messages"].as_array().unwrap();
+                let system = messages[0]["content"].as_str().unwrap_or("");
+                let user = messages[1]["content"].as_str().unwrap_or("");
+                let row = parse_batch_rows(user).unwrap();
+                let src = row[0].clone();
+                let (lock, cvar) = &*self.shared;
+                let answer = if src == NAME_A {
+                    let mut state = lock.lock().unwrap();
+                    state.started.push(src);
+                    cvar.notify_all();
+                    // Wait until BOTH independent batches C and D have started while A is running.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !(state.started.iter().any(|s| s == LINE_C)
+                        && state.started.iter().any(|s| s == LINE_D))
+                    {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar.wait_timeout(state, remaining).unwrap();
+                        state = g;
+                    }
+                    state.c_and_d_ran_during_a = state.started.iter().any(|s| s == LINE_C)
+                        && state.started.iter().any(|s| s == LINE_D);
+                    state.a_finished = true;
+                    cvar.notify_all();
+                    "Milia"
+                } else if src == LINE_B {
+                    let mut state = lock.lock().unwrap();
+                    state.started.push(src);
+                    if !state.a_finished {
+                        state.b_started_before_a_finished = true;
+                    }
+                    state.b_saw_alice = system.contains("Milia");
+                    cvar.notify_all();
+                    "Milia opened the door."
+                } else if src == LINE_C {
+                    let mut state = lock.lock().unwrap();
+                    state.started.push(src);
+                    cvar.notify_all();
+                    "The sky is very blue."
+                } else if src == LINE_D {
+                    let mut state = lock.lock().unwrap();
+                    state.started.push(src);
+                    cvar.notify_all();
+                    "The wind blows quietly."
+                } else {
+                    "Other translated line."
+                };
+                Ok(BackendResponse {
+                    status: 200,
+                    raw: String::new(),
+                    retry_after: None,
+                    answer: Some(serde_json::to_string(&[answer]).unwrap()),
+                })
+            }
+        }
+
+        let dir = crate::platform::tests::TestDir::new();
+        let game_dir = dir.0.clone();
+        let data_dir = game_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(game_dir.join("js")).unwrap();
+        std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+        std::fs::write(
+            data_dir.join("System.json"),
+            serde_json::to_string(&json!({
+                "gameTitle": "",
+                "terms": { "basic": [], "commands": [], "params": [], "messages": {} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("Actors.json"),
+            serde_json::to_string(&json!([null, {
+                "id": 1, "name": NAME_A, "nickname": "", "profile": ""
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("Map001.json"),
+            serde_json::to_string(&json!({
+                "displayName": "",
+                "events": [null, {
+                    "id": 1,
+                    "name": "EV001",
+                    "pages": [{ "list": [
+                        {"code": 401, "indent": 0, "parameters": [LINE_B]},
+                        {"code": 401, "indent": 0, "parameters": [LINE_C]},
+                        {"code": 401, "indent": 0, "parameters": [LINE_D]},
+                        {"code": 0, "indent": 0, "parameters": []}
+                    ]}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("MapInfos.json"),
+            serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+
+        let game = Game::detect(&game_dir.to_string_lossy()).unwrap();
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(1));
+        cfg.insert("parallel_requests".into(), json!(4));
+        cfg.insert("characters".into(), json!(false));
+
+        let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        let backend = LookaheadBackend {
+            shared: Arc::clone(&shared),
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(cfg, Profile::default(), None, Box::new(backend.clone()))
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let publish_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_published = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let order_cb = Arc::clone(&publish_order);
+        let seen_cb = Arc::clone(&seen_published);
+        let mut ctl = Ctl::silent();
+        ctl.answered = Some(Arc::new(move |cache: &TranslationCache| {
+            let mut order = order_cb.lock().unwrap();
+            let mut seen = seen_cb.lock().unwrap();
+            for key in [NAME_A, LINE_B, LINE_C, LINE_D] {
+                if cache.get(key).is_some() && seen.insert(key.to_owned()) {
+                    order.push(key.to_owned());
+                }
+            }
+        }));
+        translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Translate {
+                again: true,
+                limit: None,
+            },
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let state = shared.0.lock().unwrap();
+        assert!(
+            state.c_and_d_ran_during_a,
+            "independent batches C and D must run while A is in flight; started={:?}",
+            state.started
+        );
+        assert!(
+            !state.b_started_before_a_finished,
+            "dependent batch B must wait for A to finish"
+        );
+        assert!(
+            state.b_saw_alice,
+            "dependent batch B must see A's published glossary term in its prompt"
+        );
+        let published = publish_order.lock().unwrap();
+        assert_eq!(
+            *published,
+            vec![NAME_A, LINE_B, LINE_C, LINE_D],
+            "results must publish in scan order even when C and D finish first"
+        );
+    }
+
+    #[test]
+    fn failing_rows_in_one_batch_retry_in_parallel_on_shared_pool() {
+        use crate::llm::backend::{
+            Backend, BackendCaps, BackendRequest, BackendResponse, StructuredOutput,
+        };
+        use crate::provider::Profile;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        #[derive(Default)]
+        struct RetryState {
+            in_flight: usize,
+            peak: usize,
+        }
+
+        #[derive(Clone)]
+        struct ParallelRetryBackend {
+            state: Arc<(Mutex<RetryState>, Condvar)>,
+        }
+
+        impl Backend for ParallelRetryBackend {
+            fn capabilities(&self, _: &Profile, _: &Settings) -> BackendCaps {
+                BackendCaps {
+                    output: StructuredOutput::RootSchema,
+                    judgment: None,
+                    template_options: false,
+                    max_parallel_requests: 4,
+                    context_window: Some(4096),
+                    streaming: Some(false),
+                    sampling: Some(false),
+                    batch_of_lines: true,
+                    conversation: false,
+                    tokenizer: false,
+                }
+            }
+            fn dispatch_width(&self, _: &BackendCaps) -> crate::harness::DispatchWidth {
+                crate::harness::DispatchWidth::managed(vec![1, 2, 4])
+            }
+            fn fork(&self) -> Box<dyn Backend> {
+                Box::new(self.clone())
+            }
+            fn request_address(&self, _: &Profile) -> String {
+                "parallel-retry-fixture".into()
+            }
+            fn preflight(&self, _: &Llm, _: &str, _: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+                (true, Vec::new())
+            }
+            fn translate(
+                &self,
+                _: &Profile,
+                request: BackendRequest<'_>,
+                _: u64,
+            ) -> anyhow::Result<BackendResponse> {
+                let messages = request.body["messages"].as_array().unwrap();
+                let user = messages[1]["content"].as_str().unwrap_or("");
+                if let Some(rows) = parse_batch_rows(user) {
+                    if rows.len() == 8 {
+                        // Return 4 valid translations and 4 untranslated echoes so those 4 rows retry.
+                        let reply: Vec<String> = rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, src)| {
+                                if i < 4 {
+                                    src.clone()
+                                } else {
+                                    format!("Valid English line number {i}.")
+                                }
+                            })
+                            .collect();
+                        return Ok(BackendResponse {
+                            status: 200,
+                            raw: String::new(),
+                            retry_after: None,
+                            answer: Some(serde_json::to_string(&reply).unwrap()),
+                        });
+                    }
+                }
+                // Single-line retry: wait until all 4 retries overlap on the shared pool.
+                let (lock, cvar) = &*self.state;
+                {
+                    let mut st = lock.lock().unwrap();
+                    st.in_flight += 1;
+                    st.peak = st.peak.max(st.in_flight);
+                    cvar.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while st.peak < 4 {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar.wait_timeout(st, remaining).unwrap();
+                        st = g;
+                    }
+                    st.in_flight -= 1;
+                }
+                Ok(BackendResponse {
+                    status: 200,
+                    raw: String::new(),
+                    retry_after: None,
+                    answer: Some("Retried English translation.".into()),
+                })
+            }
+        }
+
+        let dir = crate::platform::tests::TestDir::new();
+        let game_dir = dir.0.clone();
+        let data_dir = game_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(game_dir.join("js")).unwrap();
+        std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+        std::fs::write(
+            data_dir.join("System.json"),
+            serde_json::to_string(&json!({
+                "gameTitle": "",
+                "terms": { "basic": [], "commands": [], "params": [], "messages": {} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lines = [
+            "地下室の扉を開けてください。",
+            "古い鍵を机の上で見つけた。",
+            "森の奥から風が吹いてくる。",
+            "明日の朝にまた出発しよう。",
+            "宿屋で少し休むことにした。",
+            "道具屋で薬を三つ買った。",
+            "橋の向こうに小さな村がある。",
+            "星空がとてもきれいに見えた。",
+        ];
+        // Give each line its own event (scene) so promoting line 9 moves its scene
+        // strictly ahead of line 8's scene.
+        let mut events: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for (i, line) in lines.iter().enumerate() {
+            events.push(json!({
+                "id": i + 1,
+                "name": format!("EV{:03}", i + 1),
+                "pages": [{ "list": [
+                    {"code": 401, "indent": 0, "parameters": [line]},
+                    {"code": 0, "indent": 0, "parameters": []}
+                ]}]
+            }));
+        }
+        std::fs::write(
+            data_dir.join("Map001.json"),
+            serde_json::to_string(&json!({
+                "displayName": "",
+                "events": events
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("MapInfos.json"),
+            serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+
+        let game = Game::detect(&game_dir.to_string_lossy()).unwrap();
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(8));
+        cfg.insert("parallel_requests".into(), json!(4));
+        cfg.insert("characters".into(), json!(false));
+
+        let state = Arc::new((Mutex::new(RetryState::default()), Condvar::new()));
+        let backend = ParallelRetryBackend {
+            state: Arc::clone(&state),
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(cfg, Profile::default(), None, Box::new(backend.clone()))
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let ctl = Ctl::silent();
+        let stats = translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Translate {
+                again: true,
+                limit: None,
+            },
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.translated, 8);
+        assert!(stats.failed.is_empty());
+        let peak = state.0.lock().unwrap().peak;
+        assert!(
+            peak >= 4,
+            "4 failing rows on a 4-slot server must overlap in time (peak={peak})"
+        );
+    }
+
+    #[test]
+    fn autofix_refills_past_slow_line_and_promotes_newly_seen_line() {
+        use crate::llm::backend::{
+            Backend, BackendCaps, BackendRequest, BackendResponse, StructuredOutput,
+        };
+        use crate::provider::Profile;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = crate::platform::tests::TestDir::new();
+        let game_dir = dir.0.clone();
+        let nonce = dir
+            .0
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("autofix");
+        let lines: Vec<String> = (0..10)
+            .map(|i| format!("冒険の記録その{i}を確認した。({nonce})"))
+            .collect();
+        let slow_line = lines[0].clone();
+        let fast_line = lines[1].clone();
+        let promoted_line = lines[9].clone();
+        let background_line = lines[8].clone();
+
+        #[derive(Default)]
+        struct RefillState {
+            started: Vec<String>,
+            promoted_sent: bool,
+            next_started_before_slow_finished: bool,
+        }
+
+        #[derive(Clone)]
+        struct RefillBackend {
+            state: Arc<(Mutex<RefillState>, Condvar)>,
+            ctl: Ctl,
+            slow_line: String,
+            fast_line: String,
+            promoted_line: String,
+            background_line: String,
+        }
+
+        impl Backend for RefillBackend {
+            fn capabilities(&self, _: &Profile, _: &Settings) -> BackendCaps {
+                BackendCaps {
+                    output: StructuredOutput::RootSchema,
+                    judgment: None,
+                    template_options: false,
+                    max_parallel_requests: 8,
+                    context_window: Some(4096),
+                    streaming: Some(false),
+                    sampling: Some(false),
+                    batch_of_lines: true,
+                    conversation: false,
+                    tokenizer: false,
+                }
+            }
+            fn dispatch_width(&self, _: &BackendCaps) -> crate::harness::DispatchWidth {
+                crate::harness::DispatchWidth::managed(vec![1, 2, 4, 8])
+            }
+            fn fork(&self) -> Box<dyn Backend> {
+                Box::new(self.clone())
+            }
+            fn request_address(&self, _: &Profile) -> String {
+                "autofix-refill-fixture".into()
+            }
+            fn preflight(&self, _: &Llm, _: &str, _: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+                (true, Vec::new())
+            }
+            fn translate(
+                &self,
+                _: &Profile,
+                request: BackendRequest<'_>,
+                _: u64,
+            ) -> anyhow::Result<BackendResponse> {
+                let messages = request.body["messages"].as_array().unwrap();
+                let user = messages[1]["content"].as_str().unwrap_or("");
+                let row = parse_batch_rows(user).unwrap();
+                let src = row[0].clone();
+                let (lock, cvar) = &*self.state;
+                if src == self.slow_line {
+                    let mut st = lock.lock().unwrap();
+                    st.started.push(src);
+                    // Promote line 9 while the first wave is in flight so it jumps ahead of line 8.
+                    if !st.promoted_sent {
+                        st.promoted_sent = true;
+                        self.ctl.promote(vec![self.promoted_line.clone()]);
+                    }
+                    cvar.notify_all();
+                    // Wait until wave-2 line starts while slow line 0 is still running!
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !st.started.iter().any(|s| s == &self.promoted_line) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar.wait_timeout(st, remaining).unwrap();
+                        st = g;
+                    }
+                    st.next_started_before_slow_finished =
+                        st.started.iter().any(|s| s == &self.promoted_line);
+                } else if src == self.promoted_line || src == self.background_line {
+                    let mut st = lock.lock().unwrap();
+                    st.started.push(src);
+                    cvar.notify_all();
+                } else if src == self.fast_line {
+                    // Wait until line 0 has queued the promotion, then finish immediately to free
+                    // exactly one slot so the promoted line must be picked ahead of background_line.
+                    let mut st = lock.lock().unwrap();
+                    st.started.push(src);
+                    cvar.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !st.promoted_sent {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar.wait_timeout(st, remaining).unwrap();
+                        st = g;
+                    }
+                } else {
+                    // Hold the remaining wave-1 slots until promoted_line has started, so only
+                    // fast_line's single freed slot is available when promotion is absorbed.
+                    let mut st = lock.lock().unwrap();
+                    st.started.push(src);
+                    cvar.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !st.started.iter().any(|s| s == &self.promoted_line) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar.wait_timeout(st, remaining).unwrap();
+                        st = g;
+                    }
+                }
+                Ok(BackendResponse {
+                    status: 200,
+                    raw: String::new(),
+                    retry_after: None,
+                    answer: Some(serde_json::to_string(&["Checked the adventure log."]).unwrap()),
+                })
+            }
+        }
+
+        let data_dir = game_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(game_dir.join("js")).unwrap();
+        std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+        std::fs::write(
+            data_dir.join("System.json"),
+            serde_json::to_string(&json!({
+                "gameTitle": "",
+                "terms": { "basic": [], "commands": [], "params": [], "messages": {} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Give each line its own event (scene) so promoting line 9 moves its scene
+        // strictly ahead of line 8's scene.
+        let mut events: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for (i, line) in lines.iter().enumerate() {
+            events.push(json!({
+                "id": i + 1,
+                "name": format!("EV{:03}", i + 1),
+                "pages": [{ "list": [
+                    {"code": 401, "indent": 0, "parameters": [line]},
+                    {"code": 0, "indent": 0, "parameters": []}
+                ]}]
+            }));
+        }
+        std::fs::write(
+            data_dir.join("Map001.json"),
+            serde_json::to_string(&json!({
+                "displayName": "",
+                "events": events
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("MapInfos.json"),
+            serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+
+        let game = Game::detect(&game_dir.to_string_lossy()).unwrap();
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(1));
+        cfg.insert("parallel_requests".into(), json!(8));
+        cfg.insert("characters".into(), json!(false));
+
+        let ctl = Ctl::silent();
+        let state = Arc::new((Mutex::new(RefillState::default()), Condvar::new()));
+        let backend = RefillBackend {
+            state: Arc::clone(&state),
+            ctl: ctl.clone(),
+            slow_line,
+            fast_line,
+            promoted_line: promoted_line.clone(),
+            background_line: background_line.clone(),
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(cfg, Profile::default(), None, Box::new(backend.clone()))
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let wanted: HashSet<String> = lines.iter().cloned().collect();
+        let stats = translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Live(&wanted),
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.translated, 10);
+        let st = state.0.lock().unwrap();
+        assert!(
+            st.next_started_before_slow_finished,
+            "Auto fix must refill and start the next line before the slow line finishes; started={:?}",
+            st.started
+        );
+        let pos_promoted = st
+            .started
+            .iter()
+            .position(|s| s == &promoted_line)
+            .expect("promoted line started");
+        let pos_background = st
+            .started
+            .iter()
+            .position(|s| s == &background_line)
+            .expect("background line started");
+        assert!(
+            pos_promoted < pos_background,
+            "newly seen promoted line must start ahead of background line; started={:?}",
+            st.started
+        );
+    }
+
+    #[test]
+    fn parallel_pool_produces_identical_prompts_and_answers_to_single_slot() {
+        use crate::llm::backend::{
+            Backend, BackendCaps, BackendRequest, BackendResponse, StructuredOutput,
+        };
+        use crate::provider::Profile;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct RecordingBackend {
+            width: usize,
+            prompts: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        impl Backend for RecordingBackend {
+            fn capabilities(&self, _: &Profile, _: &Settings) -> BackendCaps {
+                BackendCaps {
+                    output: StructuredOutput::RootSchema,
+                    judgment: None,
+                    template_options: false,
+                    max_parallel_requests: self.width,
+                    context_window: Some(4096),
+                    streaming: Some(false),
+                    sampling: Some(false),
+                    batch_of_lines: true,
+                    conversation: false,
+                    tokenizer: false,
+                }
+            }
+            fn dispatch_width(&self, _: &BackendCaps) -> crate::harness::DispatchWidth {
+                if self.width == 1 {
+                    crate::harness::DispatchWidth::managed(vec![1])
+                } else {
+                    crate::harness::DispatchWidth::managed(vec![1, 2, self.width])
+                }
+            }
+            fn fork(&self) -> Box<dyn Backend> {
+                Box::new(self.clone())
+            }
+            fn request_address(&self, _: &Profile) -> String {
+                "recording-fixture".into()
+            }
+            fn preflight(&self, _: &Llm, _: &str, _: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+                (true, Vec::new())
+            }
+            fn translate(
+                &self,
+                _: &Profile,
+                request: BackendRequest<'_>,
+                _: u64,
+            ) -> anyhow::Result<BackendResponse> {
+                let messages = request.body["messages"].as_array().unwrap();
+                let system = messages[0]["content"].as_str().unwrap_or("").to_owned();
+                let user = messages[1]["content"].as_str().unwrap_or("").to_owned();
+                self.prompts
+                    .lock()
+                    .unwrap()
+                    .push((system.clone(), user.clone()));
+                if let Some(rows) = parse_batch_rows(&user) {
+                    let reply: Vec<String> = rows
+                        .iter()
+                        .map(|src| match src.as_str() {
+                            "セレン" => "Selen".into(),
+                            "セレンが橋を渡った。" => "Selen crossed the bridge.".into(),
+                            "森の奥で光が見えた。" => {
+                                "A light appeared deep in the forest.".into()
+                            }
+                            "古い地図を開いた。" => "Opened the old map.".into(),
+                            // Trigger a single-line retry on this row in the batch reply.
+                            "港に船が着いた。" => src.clone(),
+                            other => format!("Translated: {other}"),
+                        })
+                        .collect();
+                    return Ok(BackendResponse {
+                        status: 200,
+                        raw: String::new(),
+                        retry_after: None,
+                        answer: Some(serde_json::to_string(&reply).unwrap()),
+                    });
+                }
+                Ok(BackendResponse {
+                    status: 200,
+                    raw: String::new(),
+                    retry_after: None,
+                    answer: Some("A ship arrived at the harbor.".into()),
+                })
+            }
+        }
+
+        let run_with_width = |width: usize| {
+            let dir = crate::platform::tests::TestDir::new();
+            let game_dir = dir.0.join("game");
+            let data_dir = game_dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(game_dir.join("js")).unwrap();
+            std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+            std::fs::write(
+                data_dir.join("System.json"),
+                serde_json::to_string(&json!({
+                    "gameTitle": "",
+                    "terms": { "basic": [], "commands": [], "params": [], "messages": {} }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                data_dir.join("Actors.json"),
+                serde_json::to_string(&json!([null, {
+                    "id": 1, "name": "セレン", "nickname": "", "profile": ""
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                data_dir.join("Map001.json"),
+                serde_json::to_string(&json!({
+                    "displayName": "",
+                    "events": [null, {
+                        "id": 1,
+                        "name": "EV001",
+                        "pages": [{ "list": [
+                            {"code": 401, "indent": 0, "parameters": ["セレンが橋を渡った。"]},
+                            {"code": 401, "indent": 0, "parameters": ["森の奥で光が見えた。"]},
+                            {"code": 401, "indent": 0, "parameters": ["古い地図を開いた。"]},
+                            {"code": 401, "indent": 0, "parameters": ["港に船が着いた。"]},
+                            {"code": 0, "indent": 0, "parameters": []}
+                        ]}]
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                data_dir.join("MapInfos.json"),
+                serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+
+            let game = Game::detect(&game_dir.to_string_lossy()).unwrap();
+            let mut cfg = Settings::default();
+            cfg.insert("source_language".into(), json!("Japanese"));
+            cfg.insert("target_language".into(), json!("English"));
+            cfg.insert("batch_strings".into(), json!(1));
+            cfg.insert("parallel_requests".into(), json!(width));
+            cfg.insert("characters".into(), json!(false));
+
+            let prompts = Arc::new(Mutex::new(Vec::new()));
+            let backend = RecordingBackend {
+                width,
+                prompts: Arc::clone(&prompts),
+            };
+            let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+            let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+                Llm::from_backend(cfg, Profile::default(), None, Box::new(backend.clone()))
+            };
+            let managed = ManagedTranslation {
+                profile,
+                connect: &mut connect,
+                judge: None,
+            };
+            let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+            let ctl = Ctl::silent();
+            translate_game_inner(
+                &game,
+                &mut cfg,
+                scancfg.as_ref(),
+                plan::Scope::Translate {
+                    again: true,
+                    limit: None,
+                },
+                &mut |_| {},
+                &ctl,
+                Some(managed),
+                None,
+                None,
+            )
+            .unwrap();
+            let cache = TranslationCache::for_game(&game.path, "Japanese", "English").unwrap();
+            let answers: BTreeMap<String, String> = [
+                "セレン",
+                "セレンが橋を渡った。",
+                "森の奥で光が見えた。",
+                "古い地図を開いた。",
+                "港に船が着いた。",
+            ]
+            .into_iter()
+            .map(|k| (k.to_owned(), cache.get(k).unwrap().to_owned()))
+            .collect();
+            let mut recorded = prompts.lock().unwrap().clone();
+            recorded.sort();
+            (recorded, answers)
+        };
+
+        let (prompts_1, answers_1) = run_with_width(1);
+        let (prompts_4, answers_4) = run_with_width(4);
+        assert_eq!(prompts_1, prompts_4, "prompts must be identical");
+        assert_eq!(answers_1, answers_4, "answers must be identical");
+    }
+
+    #[derive(Clone)]
+    struct ClockedBatchBackend {
+        clock_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        step_ms: u64,
+    }
+
+    impl crate::llm::backend::Backend for ClockedBatchBackend {
+        fn capabilities(
+            &self,
+            _: &crate::provider::Profile,
+            _: &Settings,
+        ) -> crate::llm::backend::BackendCaps {
+            crate::llm::backend::BackendCaps {
+                output: crate::llm::backend::StructuredOutput::RootSchema,
+                judgment: None,
+                template_options: false,
+                max_parallel_requests: 1,
+                context_window: Some(4096),
+                streaming: Some(false),
+                sampling: Some(false),
+                batch_of_lines: true,
+                conversation: false,
+                tokenizer: false,
+            }
+        }
+        fn dispatch_width(
+            &self,
+            _: &crate::llm::backend::BackendCaps,
+        ) -> crate::harness::DispatchWidth {
+            crate::harness::DispatchWidth::managed(vec![1])
+        }
+        fn fork(&self) -> Box<dyn crate::llm::backend::Backend> {
+            Box::new(self.clone())
+        }
+        fn request_address(&self, _: &crate::provider::Profile) -> String {
+            "clocked-fixture".into()
+        }
+        fn preflight(&self, _: &Llm, _: &str, _: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+            (true, Vec::new())
+        }
+        fn translate(
+            &self,
+            _: &crate::provider::Profile,
+            request: crate::llm::backend::BackendRequest<'_>,
+            _: u64,
+        ) -> anyhow::Result<crate::llm::backend::BackendResponse> {
+            self.clock_ms
+                .fetch_add(self.step_ms, std::sync::atomic::Ordering::Relaxed);
+            let messages = request.body["messages"].as_array().unwrap();
+            let user = messages[1]["content"].as_str().unwrap_or("");
+            let rows = parse_batch_rows(user).expect("batch request");
+            let reply: Vec<String> = rows
+                .iter()
+                .map(|src| {
+                    let num = src
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect::<String>();
+                    format!("The old village road number {num} continues onward.")
+                })
+                .collect();
+            Ok(crate::llm::backend::BackendResponse {
+                status: 200,
+                raw: String::new(),
+                retry_after: None,
+                answer: Some(serde_json::to_string(&reply).unwrap()),
+            })
+        }
+    }
+
+    fn make_numbered_game(root: &std::path::Path, count: usize) -> (Game, Vec<String>) {
+        let game_dir = root.join("game");
+        let data_dir = game_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(game_dir.join("js")).unwrap();
+        std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+        std::fs::write(
+            data_dir.join("System.json"),
+            serde_json::to_string(&json!({
+                "gameTitle": "",
+                "locale": "ja_JP",
+                "terms": {"basic": [], "commands": [], "params": [], "messages": {}},
+                "weaponTypes": [], "armorTypes": [], "elements": [], "skillTypes": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lines: Vec<String> = (1..=count)
+            .map(|i| format!("古い村の道が {i} 番目まで続いている。"))
+            .collect();
+        let mut commands: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| json!({"code": 401, "indent": 0, "parameters": [line]}))
+            .collect();
+        commands.push(json!({"code": 0, "indent": 0, "parameters": []}));
+        std::fs::write(
+            data_dir.join("Map001.json"),
+            serde_json::to_string(&json!({
+                "displayName": "",
+                "events": [null, {
+                    "id": 1,
+                    "name": "EV001",
+                    "pages": [{"list": commands}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("MapInfos.json"),
+            serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+        (Game::detect(&game_dir.to_string_lossy()).unwrap(), lines)
+    }
+
+    #[test]
+    fn normal_translate_checkpoints_cache_at_most_once_per_10s() {
+        use std::sync::{
+            atomic::{AtomicU64, Ordering::Relaxed},
+            Arc,
+        };
+
+        let home = crate::runtime::tests::TestHome::new();
+        let (game, lines) = make_numbered_game(home.path(), 30);
+        let cache_path = home.path().join("cache.json");
+        let mut cache = TranslationCache::at(cache_path.clone(), "Japanese", "English").unwrap();
+        let writes_before = crate::cache::body_write_count(&cache_path);
+
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(1));
+        cfg.insert("parallel_requests".into(), json!(1));
+        cfg.insert("characters".into(), json!(false));
+
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let backend = ClockedBatchBackend {
+            clock_ms: Arc::clone(&clock_ms),
+            step_ms: 1_000,
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(
+                cfg,
+                crate::provider::Profile::default(),
+                None,
+                Box::new(backend.clone()),
+            )
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let mut ctl = Ctl::silent();
+        let clock_read = Arc::clone(&clock_ms);
+        ctl.clock = Some(Arc::new(move || {
+            base + Duration::from_millis(clock_read.load(Relaxed))
+        }));
+
+        translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Translate {
+                again: true,
+                limit: None,
+            },
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            Some(&mut cache),
+            None,
+        )
+        .unwrap();
+
+        let writes = crate::cache::body_write_count(&cache_path) - writes_before;
+        // 30 batches at 1 s each = 30 s simulated time:
+        // periodic checkpoints at t = 10 s and t = 20 s, plus the final write.
+        assert_eq!(
+            writes, 3,
+            "expected 2 periodic 10 s checkpoints plus 1 final write over 30 simulated seconds"
+        );
+        let saved = TranslationCache::at(cache_path, "Japanese", "English").unwrap();
+        for line in &lines {
+            assert!(saved.get(line).is_some(), "missing cached line: {line}");
+        }
+    }
+
+    #[test]
+    fn stop_mid_run_flushes_all_accepted_answers_to_cache() {
+        use std::sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+            Arc,
+        };
+
+        let home = crate::runtime::tests::TestHome::new();
+        let (game, lines) = make_numbered_game(home.path(), 20);
+        let cache_path = home.path().join("cache.json");
+        let mut cache = TranslationCache::at(cache_path.clone(), "Japanese", "English").unwrap();
+        let writes_before = crate::cache::body_write_count(&cache_path);
+
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(1));
+        cfg.insert("parallel_requests".into(), json!(1));
+        cfg.insert("characters".into(), json!(false));
+
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let backend = ClockedBatchBackend {
+            clock_ms: Arc::clone(&clock_ms),
+            step_ms: 500,
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(
+                cfg,
+                crate::provider::Profile::default(),
+                None,
+                Box::new(backend.clone()),
+            )
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let mut ctl = Ctl::silent();
+        let clock_read = Arc::clone(&clock_ms);
+        ctl.clock = Some(Arc::new(move || {
+            base + Duration::from_millis(clock_read.load(Relaxed))
+        }));
+        let cancel = ctl.cancel_trigger();
+        let seen_count = Arc::new(AtomicUsize::new(0));
+        let writes_at_stop = Arc::new(AtomicUsize::new(usize::MAX));
+        let seen_cb = Arc::clone(&seen_count);
+        let writes_cb = Arc::clone(&writes_at_stop);
+        let path_cb = cache_path.clone();
+        ctl.answered = Some(Arc::new(move |_| {
+            if seen_cb.fetch_add(1, Relaxed) + 1 == 7 {
+                writes_cb.store(
+                    crate::cache::body_write_count(&path_cb) - writes_before,
+                    Relaxed,
+                );
+                cancel();
+            }
+        }));
+
+        translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Translate {
+                again: true,
+                limit: None,
+            },
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            Some(&mut cache),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            writes_at_stop.load(Relaxed),
+            0,
+            "no periodic cache write should occur at 3.5 s (< 10 s) before Stop"
+        );
+        let writes = crate::cache::body_write_count(&cache_path) - writes_before;
+        assert_eq!(writes, 1, "Stop must flush the cache once");
+        let saved = TranslationCache::at(cache_path, "Japanese", "English").unwrap();
+        for line in &lines[..7] {
+            assert!(
+                saved.get(line).is_some(),
+                "accepted line before Stop must be in the cache file: {line}"
+            );
+        }
+        assert_eq!(
+            saved.len(),
+            7,
+            "only the 7 lines accepted before Stop should be cached"
+        );
+    }
+
+    #[test]
+    fn guest_handoff_mid_run_flushes_cache_before_guest_proceeds() {
+        use std::sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+            Arc, Mutex,
+        };
+
+        let home = crate::runtime::tests::TestHome::new();
+        let (game, lines) = make_numbered_game(home.path(), 10);
+        let cache_path = home.path().join("cache.json");
+        let mut cache = TranslationCache::at(cache_path.clone(), "Japanese", "English").unwrap();
+        let writes_before = crate::cache::body_write_count(&cache_path);
+
+        let mut cfg = Settings::default();
+        cfg.insert("source_language".into(), json!("Japanese"));
+        cfg.insert("target_language".into(), json!("English"));
+        cfg.insert("batch_strings".into(), json!(1));
+        cfg.insert("parallel_requests".into(), json!(1));
+        cfg.insert("characters".into(), json!(false));
+
+        let base = Instant::now();
+        let clock_ms = Arc::new(AtomicU64::new(0));
+        let backend = ClockedBatchBackend {
+            clock_ms: Arc::clone(&clock_ms),
+            step_ms: 500,
+        };
+        let profile = crate::runtime::prompt_profile("fixture-schema").unwrap();
+        let mut connect = |cfg: &Settings, _: &mut dyn FnMut(&str)| {
+            Llm::from_backend(
+                cfg,
+                crate::provider::Profile::default(),
+                None,
+                Box::new(backend.clone()),
+            )
+        };
+        let managed = ManagedTranslation {
+            profile,
+            connect: &mut connect,
+            judge: None,
+        };
+        let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+        let guests = Arc::new(Guests::default());
+        let _turn = guests.lock_turn();
+        let mut ctl = Ctl::silent();
+        ctl.guests = Some(Arc::clone(&guests));
+        let clock_read = Arc::clone(&clock_ms);
+        ctl.clock = Some(Arc::new(move || {
+            base + Duration::from_millis(clock_read.load(Relaxed))
+        }));
+
+        let seen_count = Arc::new(AtomicUsize::new(0));
+        let writes_before_guest = Arc::new(AtomicUsize::new(usize::MAX));
+        let guest_saw_cached = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let guest_writes_seen = Arc::new(AtomicUsize::new(0));
+        let guest_handle = Arc::new(Mutex::new(None));
+
+        let seen_cb = Arc::clone(&seen_count);
+        let writes_cb = Arc::clone(&writes_before_guest);
+        let guest_saw_cb = Arc::clone(&guest_saw_cached);
+        let guest_writes_cb = Arc::clone(&guest_writes_seen);
+        let handle_cb = Arc::clone(&guest_handle);
+        let guests_cb = Arc::clone(&guests);
+        let path_cb = cache_path.clone();
+        let first_five: Vec<String> = lines[..5].to_vec();
+
+        ctl.answered = Some(Arc::new(move |_| {
+            if seen_cb.fetch_add(1, Relaxed) + 1 == 5 {
+                writes_cb.store(
+                    crate::cache::body_write_count(&path_cb) - writes_before,
+                    Relaxed,
+                );
+                // Register the waiting guest synchronously before publish_one
+                // returns so the next loop iteration hands off before batch 6.
+                let mut guest = guests_cb.enter();
+                let guests_t = Arc::clone(&guests_cb);
+                let path_t = path_cb.clone();
+                let first_five_t = first_five.clone();
+                let saw_t = Arc::clone(&guest_saw_cb);
+                let gw_t = Arc::clone(&guest_writes_cb);
+                *handle_cb.lock().unwrap() = Some(std::thread::spawn(move || {
+                    match guest.wait_for_turn(&guests_t, || false, || false) {
+                        guests::TurnWait::Served => {
+                            gw_t.store(
+                                crate::cache::body_write_count(&path_t) - writes_before,
+                                Relaxed,
+                            );
+                            let disk = TranslationCache::at(path_t, "Japanese", "English").unwrap();
+                            let present: Vec<bool> = first_five_t
+                                .iter()
+                                .map(|line| disk.get(line).is_some())
+                                .collect();
+                            *saw_t.lock().unwrap() = present;
+                        }
+                        _ => panic!("expected guest to be served mid-run"),
+                    }
+                }));
+            }
+        }));
+
+        translate_game_inner(
+            &game,
+            &mut cfg,
+            scancfg.as_ref(),
+            plan::Scope::Translate {
+                again: true,
+                limit: None,
+            },
+            &mut |_| {},
+            &ctl,
+            Some(managed),
+            Some(&mut cache),
+            None,
+        )
+        .unwrap();
+
+        if let Some(handle) = guest_handle.lock().unwrap().take() {
+            handle.join().unwrap();
+        } else {
+            panic!("guest thread was never spawned");
+        }
+
+        assert_eq!(
+            writes_before_guest.load(Relaxed),
+            0,
+            "no periodic cache write should occur at 2.5 s (< 10 s) before guest handoff"
+        );
+        assert_eq!(
+            guest_writes_seen.load(Relaxed),
+            1,
+            "guest handoff must flush the cache before the guest proceeds"
+        );
+        assert_eq!(
+            *guest_saw_cached.lock().unwrap(),
+            vec![true; 5],
+            "guest must see all 5 previously answered lines in the cache file"
+        );
+        let writes = crate::cache::body_write_count(&cache_path) - writes_before;
+        assert_eq!(
+            writes, 2,
+            "expected 1 flush at guest handoff plus 1 final flush at run completion"
+        );
+        let saved = TranslationCache::at(cache_path, "Japanese", "English").unwrap();
+        for line in &lines {
+            assert!(saved.get(line).is_some(), "missing cached line: {line}");
+        }
     }
 }

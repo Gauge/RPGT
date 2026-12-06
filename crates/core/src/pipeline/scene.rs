@@ -7,10 +7,10 @@ use crate::{
 use anyhow::Result;
 use std::collections::HashMap;
 
-pub(crate) struct Line<'a> {
-    pub source: &'a str,
-    pub file: &'a str,
-    pub path: &'a [Seg],
+pub(crate) struct Line {
+    pub source: String,
+    pub file: String,
+    pub path: Vec<Seg>,
     pub offset: Option<usize>,
     pub key: String,
     pub command: Option<(usize, usize)>,
@@ -19,27 +19,27 @@ pub(crate) struct Line<'a> {
     pub page: Option<usize>,
 }
 
-impl Line<'_> {
+impl Line {
     pub fn answer<'a>(&self, cache: &'a TranslationCache) -> Option<&'a str> {
-        cache.get_at(self.file, self.path, self.offset, self.source)
+        cache.get_at(&self.file, &self.path, self.offset, &self.source)
     }
 
     pub fn location(&self) -> crate::activity::Location {
         crate::activity::Location {
-            file: self.file.into(),
-            path: format_location(self.path, self.command),
+            file: self.file.clone(),
+            path: format_location(&self.path, self.command),
             script_offset: self.offset.filter(|_| self.command.is_none()),
         }
     }
 }
 
-pub(crate) struct Scene<'a> {
+pub(crate) struct Scene {
     pub kind: String,
     pub context: ContextInfo,
-    pub lines: Vec<Line<'a>>,
+    pub lines: Vec<Line>,
 }
 
-pub(crate) fn assemble<'a>(game: &Game, ex: &'a Extraction<'_>) -> Result<Vec<Scene<'a>>> {
+pub(crate) fn assemble(game: &Game, ex: &Extraction<'_>) -> Result<Vec<Scene>> {
     Ok(assemble_from(ex, &groups(game, ex)?))
 }
 
@@ -82,10 +82,10 @@ fn fields<'a>(
 }
 
 /// Scenes from groups read earlier for the same extraction.
-pub(crate) fn assemble_from<'a>(
-    ex: &'a Extraction<'_>,
+pub(crate) fn assemble_from(
+    ex: &Extraction<'_>,
     groups: &[crate::engine::mvmz::scenes::Group],
-) -> Vec<Scene<'a>> {
+) -> Vec<Scene> {
     let mut lookup = HashMap::new();
     let mut scenes = Vec::<Scene>::new();
     for ((file, path, offset, command, source), group) in fields(ex).zip(groups.iter().cloned()) {
@@ -99,11 +99,11 @@ pub(crate) fn assemble_from<'a>(
             position
         });
         scenes[position].lines.push(Line {
-            file,
-            path,
-            offset,
-            source,
             key: location_key(file, path, offset),
+            file: file.clone(),
+            path: path.clone(),
+            offset,
+            source: source.clone(),
             command,
             speaker: group.speaker,
             name: group.name,
@@ -115,8 +115,8 @@ pub(crate) fn assemble_from<'a>(
     for scene in &mut scenes {
         scene.lines.sort_by(|a, b| {
             a.file
-                .cmp(b.file)
-                .then_with(|| a.path.cmp(b.path))
+                .cmp(&b.file)
+                .then_with(|| a.path.cmp(&b.path))
                 .then(a.offset.cmp(&b.offset))
         });
     }

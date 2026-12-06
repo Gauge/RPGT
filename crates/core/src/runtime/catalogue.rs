@@ -218,6 +218,8 @@ pub struct PromptProfile {
     #[serde(default)]
     pub no_context_shift: bool,
     #[serde(default)]
+    pub kv_unified: bool,
+    #[serde(default)]
     pub concurrency: Option<MeasuredConcurrency>,
     /// Shared cap on supplemental context, in rendered characters.
     pub context_budget_chars: usize,
@@ -1592,7 +1594,8 @@ impl CatalogueEntry {
 }
 
 /// Owns a verified catalogue model's supervisor and the settings used to run it.
-fn server_slots(
+pub(super) fn server_slots(
+    entry: &CatalogueEntry,
     profile: &PromptProfile,
     hardware: &Hardware,
     device: &super::Device,
@@ -1614,13 +1617,19 @@ fn server_slots(
             row.cuda_slots.clone(),
         )
     });
+    let one_slot_vram_bytes = entry
+        .speed
+        .as_ref()
+        .map(|reference| reference.one_slot_vram_mib << 20);
     #[cfg(debug_assertions)]
-    let measured = std::env::var("RPGMRT_BENCH_PROBE_SLOTS")
+    let (measured, one_slot_vram_bytes) = match std::env::var("RPGMRT_BENCH_PROBE_SLOTS")
         .ok()
         .and_then(|width| width.parse::<usize>().ok())
         .filter(|width| (2..=64).contains(width))
-        .map(|width| (192, None, vec![1, width]))
-        .or(measured);
+    {
+        Some(width) => (Some((192, None, vec![1, width])), None),
+        None => (measured, one_slot_vram_bytes),
+    };
     #[cfg(debug_assertions)]
     let simulated_vram = std::env::var("RPGMRT_BENCH_VRAM_MIB")
         .ok()
@@ -1643,6 +1652,7 @@ fn server_slots(
         Some(super::server::SlotSizing {
             ram_bytes: hardware.ram_bytes,
             kv_bytes: kv_mib << 20,
+            one_slot_vram_bytes,
             host_ram_bytes_per_slot,
             widths,
             cuda_uuid: device.selector.clone(),
@@ -1650,6 +1660,8 @@ fn server_slots(
             vram_cap: simulated_vram
                 .zip(total_vram)
                 .map(|(cap, total)| total.saturating_sub(cap)),
+            #[cfg(test)]
+            test_memory: None,
         }),
     )
 }
@@ -1752,10 +1764,11 @@ impl ManagedModel {
                 device,
             });
         }
-        let (parallel, sizing) = server_slots(profile, hardware, &selected);
+        let (parallel, sizing) = server_slots(entry, profile, hardware, &selected);
         let config = ServerConfig {
             context: profile.context_budget_tokens,
             no_context_shift: profile.no_context_shift,
+            kv_unified: profile.kv_unified,
             parallel,
             ..ServerConfig::default()
         };
@@ -1803,7 +1816,8 @@ impl ManagedModel {
             ServerConfig {
                 context: profile.context_budget_tokens,
                 no_context_shift: profile.no_context_shift,
-                startup_timeout: Duration::from_secs(2),
+                kv_unified: profile.kv_unified,
+                startup_timeout: Duration::from_secs(10),
                 max_restarts: 0,
                 ..ServerConfig::default()
             },

@@ -1,6 +1,6 @@
 # The translation file
 
-Translation files and `.rpgmrt` packs may be up to 256 MiB. RPGT refuses
+Translation files may be up to 256 MiB. RPGT refuses
 a larger file with an error and keeps the existing file and backup. A game
 already using a translation keeps the last valid version if a reload fails.
 
@@ -228,18 +228,25 @@ In copy mode the working copy's `rpgmrt-live.jsonl` stays as it is.
 
 ## The seen list
 
-In load-time mode the Auto fix seen list is kept in `seen`: each queued
-line is written as it is queued, with `text` (the line as seen), `source`
-(the extracted line it resolved to, if any), `runtime_only`, `seen`
-(whether the player saw it), `tries`, `state` (`queued`, or `failed` after a
-try) and `mapping` (`extracted`, `pattern` or `runtime-only`). An entry
-leaves when its answer is on screen or it needs no translation. A rebuild
-keeps these entries and `stretch`.
+In load-time mode the Auto fix seen list is persisted in `seen`: each queued
+line carries `text` (the line as seen), `source` (the extracted line it
+resolved to, if any), `runtime_only`, `seen` (whether the player saw it),
+`tries`, `state` (`queued`, or `failed` after a try) and `mapping`
+(`extracted`, `pattern` or `runtime-only`). An entry leaves when its answer is
+on screen or it needs no translation. A rebuild keeps these entries and
+`stretch`.
 
-In copy mode the list is `seen.json` beside the coverage queue in RPGT's
-data folder. Switching modes carries the list over: the first time Auto fix
-or the game page opens it in the other mode, the entries move to that
-mode's store.
+While the game is running, seen-list changes are written only to `seen.json`
+beside the coverage queue in RPGT's data folder so the translation file is not
+rewritten (and reloaded by the plugin) when no translation changed. RPGT writes
+the seen list into the translation file when the file is written anyway for
+live answers, when the play session ends, or when Inject rebuilds the file. If
+RPGT or the game crashes mid-session, the next start reads the newer of
+`seen.json` and the translation file so nothing is lost.
+
+In copy mode the list stays in `seen.json`. Switching modes carries the list
+over: the first time Auto fix or the game page opens it in the other mode, the
+entries move to that mode's store.
 
 ## Sharing
 
@@ -257,9 +264,6 @@ answer never replaces a line the player edited or reviewed. Activity
 records one entry: *"Translation file found beside the game: N lines taken
 in"*. Operations that match no line stay in the file until the next
 Translate rebuilds it.
-
-`rpgt pack export` and `rpgt pack import` still read and write the old
-`.rpgmrt` packs for one more release.
 
 ## The plugin
 

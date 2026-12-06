@@ -529,8 +529,19 @@ pub(crate) fn read_seen(path: &Path) -> Result<SeenRecord> {
 }
 
 pub(crate) fn write_seen(path: &Path, record: &SeenRecord) -> Result<()> {
+    write_seen_file(path, record, false)
+}
+
+/// Like [`write_seen`], but keeps an empty `seen.json` (`{"v":1,"lines":[]}`)
+/// on disk so load-time crash recovery can tell that the session emptied the
+/// seen list after the translation file was last written.
+pub(crate) fn write_seen_keep_empty(path: &Path, record: &SeenRecord) -> Result<()> {
+    write_seen_file(path, record, true)
+}
+
+fn write_seen_file(path: &Path, record: &SeenRecord, keep_empty: bool) -> Result<()> {
     let entries = &record.entries;
-    if entries.is_empty() {
+    if entries.is_empty() && !keep_empty {
         return match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -548,7 +559,7 @@ pub(crate) fn write_seen(path: &Path, record: &SeenRecord) -> Result<()> {
                 entry: entry.clone(),
             })
             .collect(),
-        stretch: record.stretch,
+        stretch: record.stretch.filter(|_| !entries.is_empty()),
     };
     crate::config::atomic_write(path, &serde_json::to_vec(&file)?)
 }

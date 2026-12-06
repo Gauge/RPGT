@@ -424,18 +424,14 @@ impl Editor {
         let cfg = app.cfg_form();
         let session = app.translator.session.clone();
         let hardware = app.translator.hardware.clone();
-        let turn = app.translate_turn.clone();
+        let guests = app.translate_guests.clone();
         let name = app.translator_name();
         self.error = None;
         self.save_error = None;
         self.pending_improve = None;
         self.improve_note = None;
         let receiver = task(ctx, move || {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "The Improve worker holds the translator turn"
-            )]
-            let _turn = turn.lock().unwrap_or_else(|error| error.into_inner());
+            let _turn = guests.lock_turn();
             let game = crate::detect::Game::detect(&target.game.to_string_lossy())?;
             let hardware =
                 hardware.unwrap_or_else(|| std::sync::Arc::new(crate::runtime::Hardware::detect()));

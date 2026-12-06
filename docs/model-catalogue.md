@@ -250,7 +250,11 @@ it from the model's `prompt_profile` field.
   to omit a block. For single-string recovery, the adjacency limit also
   applies and the completeness reminder is still sent when needed. Set
   `no_context_shift` when a measured profile needs llama-server to stop
-  at the context limit.
+  at the context limit. Set `kv_unified` when a multi-slot profile uses a
+  smaller per-slot context budget (`context_budget_tokens`) and needs
+  llama-server's shared KV pool (`--kv-unified`, with at least a 4,096-token
+  pool) so occasional long lines can borrow unused slots' context without
+  failing.
 - Set `translation_only` for models that must only receive translation requests.
   Set `endpoint_model_markers` for recognizable aliases of these models on
   user-provided endpoints.

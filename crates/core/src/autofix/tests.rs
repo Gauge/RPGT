@@ -40,9 +40,9 @@ fn each_line_is_queued_once_per_session_and_the_seen_line_goes_first() {
     assert!(!queue.offer(item("seen", true), start), "once per session");
     assert!(!queue.offer(item("area one", false), start));
     assert_eq!(queue.counts().queued, 3);
-    // Neither 8 lines nor 2 seconds yet.
-    assert!(!queue.ready(start + Duration::from_millis(1_900)));
-    assert!(queue.ready(start + BATCH_WAIT));
+    // Seen line waits SEEN_BATCH_WAIT (300 ms), not BATCH_WAIT (2 s).
+    assert!(!queue.ready(start + Duration::from_millis(200)));
+    assert!(queue.ready(start + SEEN_BATCH_WAIT));
     let batch: Vec<_> = queue.take_batch().into_iter().map(|i| i.text).collect();
     assert_eq!(batch, ["seen", "area one", "area two"]);
     // One background job at a time.
@@ -59,6 +59,45 @@ fn each_line_is_queued_once_per_session_and_the_seen_line_goes_first() {
     );
     // A line that failed this session is not asked again.
     assert!(!queue.offer(item("area two", true), start));
+}
+
+#[test]
+fn seen_line_on_eight_line_shape_is_ready_after_300_to_400_ms() {
+    let start = Instant::now();
+    let shape = Shape {
+        slots: 1,
+        lines: 8,
+        chars: 1600,
+    };
+    let mut seen_queue = Queue::default();
+    seen_queue.set_shape(shape);
+    assert!(seen_queue.offer(item("player saw this", true), start));
+    assert!(!seen_queue.ready(start + Duration::from_millis(200)));
+    assert!(
+        seen_queue.ready(start + Duration::from_millis(350)),
+        "one seen line on an 8-line shape must be ready within 300-400 ms"
+    );
+
+    // Background area lines still wait BATCH_WAIT (2 s).
+    let mut area_queue = Queue::default();
+    area_queue.set_shape(shape);
+    assert!(area_queue.offer(item("background area line", false), start));
+    assert!(!area_queue.ready(start + Duration::from_millis(1_900)));
+    assert!(area_queue.ready(start + BATCH_WAIT));
+
+    // A background line followed by a seen line (even if the seen line is not
+    // at the front of pending) must still be ready within 300-400 ms.
+    let mut mixed_queue = Queue::default();
+    mixed_queue.set_shape(shape);
+    assert!(mixed_queue.offer(item("background area line", false), start));
+    mixed_queue
+        .pending
+        .push_back(item("seen line behind background", true));
+    assert!(!mixed_queue.ready(start + Duration::from_millis(200)));
+    assert!(
+        mixed_queue.ready(start + Duration::from_millis(350)),
+        "a seen line queued behind a background line must still be ready within 300-400 ms"
+    );
 }
 
 #[test]
@@ -93,8 +132,8 @@ fn a_backlog_fills_every_slot_and_a_trickle_waits() {
     }
     assert!(!queue.ready(now + Duration::from_millis(1_900)));
     assert!(queue.ready(now + BATCH_WAIT));
-    // A backlog of 50 lines, with seen lines offered last.
-    for n in 3..45 {
+    // A backlog of 150 lines (145 area + 5 seen) fills up to 4 waves (16 requests = 128 lines).
+    for n in 3..145 {
         queue.offer(item(&format!("area {n}"), false), now);
     }
     for n in 0..5 {
@@ -102,31 +141,285 @@ fn a_backlog_fills_every_slot_and_a_trickle_waits() {
     }
     assert!(queue.ready(now), "a backlog goes at once");
     let batch: Vec<_> = queue.take_batch().into_iter().map(|i| i.text).collect();
-    assert_eq!(batch.len(), 32, "four requests of eight lines");
+    assert_eq!(
+        batch.len(),
+        128,
+        "four waves of four requests of eight lines"
+    );
     let seen: Vec<_> = (0..5).map(|n| format!("seen {n}")).collect();
     assert_eq!(batch[..5], seen[..], "seen lines go first");
     assert_eq!(batch[5], "area 0");
     queue.finish(&done(&[], &[]));
     assert!(queue.ready(now), "the rest follows without a wait");
-    assert_eq!(queue.take_batch().len(), 18);
+    assert_eq!(queue.take_batch().len(), 22);
     queue.finish(&done(&[], &[]));
 
     // Long lines: each request is bounded by the characters it may carry.
     let long = "長".repeat(40);
-    for n in 0..20 {
+    for n in 0..40 {
         queue.offer(item(&format!("{long}{n:02}"), false), now);
     }
     assert!(queue.ready(now), "two long lines fill a request");
     assert_eq!(
         queue.take_batch().len(),
-        8,
-        "two lines in each of four requests"
+        32,
+        "two lines in each of sixteen requests (four waves of four slots)"
     );
     queue.finish(&done(&[], &[]));
+    assert_eq!(queue.take_batch().len(), 8);
+    queue.finish(&done(&[], &[]));
 
-    // One slot keeps the old batch of one request.
+    // One slot keeps the single-wave batch of one request.
+    for n in 0..12 {
+        queue.offer(item(&format!("single {n}"), false), now);
+    }
     queue.set_shape(Shape::default());
     assert_eq!(queue.take_batch().len(), 8);
+}
+
+#[test]
+fn shape_for_managed_model_uses_expected_slots_before_server_is_ready() {
+    let mut cfg = config::defaults();
+    cfg.insert(
+        config::TRANSLATOR_KEY.into(),
+        config::Translator::Managed("plamo-3-translate-0-8b").setting(),
+    );
+    let session = crate::runtime::ManagedSession::default();
+    let shape = Shape::for_translator(&cfg, Some(&session));
+    assert_eq!(
+        shape.slots, 24,
+        "first round before server reports slots must use profile's expected slot count"
+    );
+    assert_eq!(shape.lines, 1);
+
+    // Single-line multi-slot model: a single seen line goes at once, while
+    // background lines coalesce into a full wave.
+    let now = Instant::now();
+    let mut seen_queue = Queue::default();
+    seen_queue.set_shape(shape);
+    seen_queue.offer(item("seen 0", true), now);
+    assert!(
+        seen_queue.ready(now),
+        "one seen line on a 24-slot single-line model must go at once"
+    );
+
+    let mut bg_queue = Queue::default();
+    bg_queue.set_shape(shape);
+    bg_queue.offer(item("area 0", false), now);
+    assert!(
+        !bg_queue.ready(now),
+        "one background line on a 24-slot single-line model waits to coalesce"
+    );
+    for n in 1..24 {
+        bg_queue.offer(item(&format!("area {n}"), false), now);
+    }
+    assert!(
+        bg_queue.ready(now),
+        "a full wave of 24 background lines goes without waiting"
+    );
+}
+
+#[test]
+fn seen_line_preempts_multi_wave_background_round_before_last_wave() {
+    use crate::test_server::{Reply, Script};
+    use std::sync::{Arc, Mutex};
+
+    let dir = crate::platform::tests::TestDir::new();
+    let game_dir = dir.0.clone();
+    let nonce = dir
+        .0
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("preempt");
+    let bg_lines: Vec<String> = (0..8)
+        .map(|i| format!("背景の台詞その{i}です。({nonce})"))
+        .collect();
+    let seen_line = format!("画面に出た新しい台詞です。({nonce})");
+
+    let data_dir = game_dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(game_dir.join("js")).unwrap();
+    std::fs::write(game_dir.join("js/rmmz_core.js"), "").unwrap();
+    std::fs::write(
+        data_dir.join("System.json"),
+        serde_json::to_string(&json!({
+            "gameTitle": "",
+            "terms": { "basic": [], "commands": [], "params": [], "messages": {} }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+    for (i, line) in bg_lines
+        .iter()
+        .chain(std::iter::once(&seen_line))
+        .enumerate()
+    {
+        events.push(json!({
+            "id": i + 1,
+            "name": format!("EV{:03}", i + 1),
+            "pages": [{ "list": [
+                {"code": 401, "indent": 0, "parameters": [line]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]
+        }));
+    }
+    std::fs::write(
+        data_dir.join("Map001.json"),
+        serde_json::to_string(&json!({
+            "displayName": "",
+            "events": events
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        data_dir.join("MapInfos.json"),
+        serde_json::to_string(&json!([null, {"id": 1, "name": ""}])).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(game_dir.join("package.json"), r#"{"main":"index.html"}"#).unwrap();
+
+    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ctl1 = Ctl::silent();
+    let preempt_ctl = ctl1.clone();
+    let req_log = Arc::clone(&requested);
+    let mut script = Script::default();
+    script.respond(move |req| {
+        let user = req.user();
+        if let Some(last) = user.lines().last() {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(last) {
+                if let Some(src) = arr.first().and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("t").and_then(serde_json::Value::as_str))
+                }) {
+                    let mut log = req_log.lock().unwrap();
+                    log.push(src.to_owned());
+                    // Once wave 1 starts, a newly seen line arrives and preempts remaining waves.
+                    if log.len() == 1 {
+                        preempt_ctl.preempt();
+                    }
+                    drop(log);
+                    std::thread::sleep(Duration::from_millis(20));
+                    return Reply::chat(&json!(["Translated dialogue line."]).to_string());
+                }
+            }
+        }
+        Reply::chat("Translated dialogue line.")
+    });
+    let server = script.start();
+
+    let game = Game::detect(&game_dir.to_string_lossy()).unwrap();
+    let mut cfg = config::defaults();
+    cfg.insert("source_language".into(), json!("Japanese"));
+    cfg.insert("target_language".into(), json!("English"));
+    cfg.insert(
+        "connections".into(),
+        json!([{"id": "mt", "name": "MT", "address": server.url(), "model": "fixture"}]),
+    );
+    cfg.insert("active_connection".into(), json!("mt"));
+    cfg.insert(
+        config::TRANSLATOR_KEY.into(),
+        config::Translator::Endpoint.setting(),
+    );
+    cfg.insert("api_url".into(), json!(server.url()));
+    cfg.insert("model".into(), json!("fixture"));
+    cfg.insert("batch_strings".into(), json!(1));
+    cfg.insert("parallel_requests".into(), json!(2));
+    cfg.insert("characters".into(), json!(false));
+
+    let mut queue = Queue::default();
+    queue.set_shape(Shape {
+        slots: 2,
+        lines: 1,
+        chars: 1600,
+    });
+    let now = Instant::now();
+    for line in &bg_lines {
+        queue.offer(area_item(line.clone()), now);
+    }
+    // Round 1 takes all 4 waves (8 background lines on 2 slots).
+    let batch1 = queue.take_batch();
+    assert_eq!(batch1.len(), 8);
+    let mut ctl1 = ctl1;
+    ctl1.set_model_checked(true);
+    let mut log = |_: &str| {};
+    let res1 = run_batch(
+        &game,
+        &cfg,
+        ("Japanese", "English"),
+        &batch1,
+        &ctl1,
+        None,
+        &mut log,
+    )
+    .unwrap();
+    assert!(
+        !res1.deferred.is_empty(),
+        "preempted round must defer unstarted background waves"
+    );
+    assert_eq!(
+        res1.skipped.get("not_sent").copied().unwrap_or(0),
+        0,
+        "deferred lines must not be counted as not_sent"
+    );
+
+    // Queue the newly seen line and finish round 1: deferred lines return behind the seen line.
+    queue.offer(item(&seen_line, true), Instant::now());
+    queue.finish(&res1);
+    assert!(
+        queue.ready(Instant::now()),
+        "newly seen line must be ready immediately after round 1 yields"
+    );
+
+    let batch2 = queue.take_batch();
+    assert_eq!(
+        batch2[0].text, seen_line,
+        "newly seen line must be first in round 2"
+    );
+    let mut ctl2 = Ctl::silent();
+    ctl2.set_model_checked(true);
+    let res2 = run_batch(
+        &game,
+        &cfg,
+        ("Japanese", "English"),
+        &batch2,
+        &ctl2,
+        None,
+        &mut log,
+    )
+    .unwrap();
+    queue.finish(&res2);
+    while queue.counts().queued > 0 {
+        let batch = queue.take_batch();
+        let res = run_batch(
+            &game,
+            &cfg,
+            ("Japanese", "English"),
+            &batch,
+            &ctl2,
+            None,
+            &mut log,
+        )
+        .unwrap();
+        queue.finish(&res);
+    }
+
+    let order = requested.lock().unwrap();
+    let pos_seen = order
+        .iter()
+        .position(|s| s == &seen_line)
+        .expect("seen line was requested");
+    let pos_last_bg = order
+        .iter()
+        .position(|s| s == &bg_lines[7])
+        .expect("last background line was requested");
+    assert!(
+        pos_seen < pos_last_bg,
+        "seen line must start before the preempted round's last wave (seen at {pos_seen}, last bg at {pos_last_bg}, order={order:?})"
+    );
+    assert_eq!(queue.counts().queued, 0);
+    server.finish();
 }
 
 #[test]
@@ -240,6 +533,7 @@ mod loadtime_live;
 mod parallel;
 #[cfg(target_os = "linux")]
 mod responsive;
+mod round_work;
 mod sample;
 mod seen_list;
 mod stop_continue;

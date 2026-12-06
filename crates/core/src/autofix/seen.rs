@@ -7,10 +7,15 @@
 //! or after a model switch, and is dropped after that.
 //!
 //! [`SeenList`] holds the entries; where they are kept is a [`SeenStore`].
-//! In copy mode that is a file next to the coverage queue ([`FileStore`]);
-//! in load-time mode it is the translation file's `seen` section
-//! (`engine::mvmz::translation_file::TranslationFileStore`). Opening the
-//! list in one mode carries over what the other mode's store still holds.
+//! During play, changes always go to RPGT's own versioned `seen.json`
+//! ([`FileStore`]) so load-time mode does not rewrite the translation file on
+//! every queued line (which made `RPGMrtLoadTime.js` reload and parse the
+//! whole file on the game's main thread 10–40 times a minute). In load-time
+//! mode, the translation file's `seen` section
+//! (`engine::mvmz::translation_file::TranslationFileStore`) is updated when
+//! live answers are published, when the session ends, or when Inject rebuilds
+//! the file. On resume, RPGT reads the newer of the two so a crash loses
+//! nothing.
 
 use super::Item;
 use anyhow::Result;
@@ -87,18 +92,21 @@ pub(crate) trait SeenStore: Send {
     fn load(&self) -> Result<SeenRecord>;
     fn save(&mut self, record: &SeenRecord) -> Result<()>;
     /// Wait until every save is on disk.
-    #[cfg(any(test, feature = "gui-test-support"))]
     fn flush(&self) {}
 }
 
 /// A versioned JSON file, written atomically on every change.
 pub(crate) struct FileStore {
     path: PathBuf,
+    keep_empty: bool,
 }
 
 impl FileStore {
     pub(crate) fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            keep_empty: false,
+        }
     }
 
     /// The list of one game and pair, in RPGT's data folder.
@@ -106,6 +114,15 @@ impl FileStore {
         Ok(Self::at(crate::game_store::pair_file(
             game, source, target, FILE_NAME,
         )?))
+    }
+
+    /// Like [`Self::for_game`], but keeps an empty `seen.json` on disk until
+    /// synced to the translation file so crash recovery knows the list was
+    /// emptied.
+    pub(crate) fn for_game_keep_empty(game: &Path, source: &str, target: &str) -> Result<Self> {
+        let mut store = Self::for_game(game, source, target)?;
+        store.keep_empty = true;
+        Ok(store)
     }
 }
 
@@ -115,26 +132,80 @@ impl SeenStore for FileStore {
     }
 
     fn save(&mut self, record: &SeenRecord) -> Result<()> {
-        crate::game_store::write_seen(&self.path, record)
+        if self.keep_empty {
+            crate::game_store::write_seen_keep_empty(&self.path, record)
+        } else {
+            crate::game_store::write_seen(&self.path, record)
+        }
     }
 }
 
-/// The store a mode uses, and the other mode's.
-fn stores(
+fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Read `seen.json` when it is at least as new as the translation file at
+/// `translation_path`, or when the translation file has no Auto fix `text`
+/// entries and `seen.json` has some. Returns `Ok(None)` when `seen.json` is
+/// absent or the translation file is strictly newer with its own entries.
+pub(crate) fn pending_file_record(
     game: &Path,
     source: &str,
     target: &str,
-    load_time: bool,
-) -> Result<(Box<dyn SeenStore>, Box<dyn SeenStore>)> {
-    let file: Box<dyn SeenStore> = Box::new(FileStore::for_game(game, source, target)?);
-    let translation: Box<dyn SeenStore> = Box::new(
-        crate::engine::mvmz::translation_file::TranslationFileStore::for_game(game, source, target),
-    );
-    Ok(if load_time {
-        (translation, file)
-    } else {
-        (file, translation)
-    })
+    translation_path: Option<&Path>,
+    translation_has_entries: bool,
+) -> Result<Option<SeenRecord>> {
+    let path = crate::game_store::pair_file(game, source, target, FILE_NAME)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let trans_strictly_newer = match (mtime(&path), translation_path.and_then(mtime)) {
+        (Some(fm), Some(tm)) => tm > fm,
+        _ => false,
+    };
+    if trans_strictly_newer && translation_has_entries {
+        return Ok(None);
+    }
+    let record = crate::game_store::read_seen(&path)?;
+    if trans_strictly_newer && record.entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
+/// Load the newer of `seen.json` and the translation file without writing to
+/// either. Returns `(record, file_exists)` so callers know whether `seen.json`
+/// still needs syncing to the translation file at session end.
+fn load_latest(
+    file: &FileStore,
+    translation: &crate::engine::mvmz::translation_file::TranslationFileStore,
+) -> Result<(SeenRecord, bool)> {
+    let file_exists = file.path.is_file();
+    let trans_path = translation.existing();
+    match (file_exists, trans_path) {
+        (false, None) => Ok((SeenRecord::default(), false)),
+        (true, None) => Ok((file.load()?, true)),
+        (false, Some(_)) => Ok((translation.load()?, false)),
+        (true, Some(trans_path)) => {
+            let trans_strictly_newer = match (mtime(&file.path), mtime(&trans_path)) {
+                (Some(fm), Some(tm)) => tm > fm,
+                _ => false,
+            };
+            if trans_strictly_newer {
+                let trans_rec = translation.load()?;
+                if !trans_rec.entries.is_empty() {
+                    return Ok((trans_rec, true));
+                }
+                let file_rec = file.load()?;
+                if !file_rec.entries.is_empty() {
+                    return Ok((file_rec, true));
+                }
+                Ok((trans_rec, true))
+            } else {
+                Ok((file.load()?, true))
+            }
+        }
+    }
 }
 
 /// `record` with the lines only `old` has after its own, keeping the
@@ -205,7 +276,6 @@ impl Background {
         }
     }
 
-    #[cfg(any(test, feature = "gui-test-support"))]
     fn wait(&self) {
         let (lock, wake) = &*self.state;
         let mut pending = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -244,7 +314,6 @@ fn write_loop(
 }
 
 impl SeenStore for Background {
-    #[cfg(any(test, feature = "gui-test-support"))]
     fn flush(&self) {
         self.wait();
     }
@@ -298,6 +367,11 @@ impl Drop for Background {
     }
 }
 
+struct SyncTarget {
+    translation: crate::engine::mvmz::translation_file::TranslationFileStore,
+    file_path: PathBuf,
+}
+
 /// The seen list of one game and pair.
 pub struct SeenList {
     store: Box<dyn SeenStore>,
@@ -305,6 +379,10 @@ pub struct SeenList {
     stretch: Option<Stretch>,
     /// What opening the list took out of it, for the session to report.
     tidied: Option<super::growth::Tidied>,
+    /// In load-time mode, where the seen list is flushed when the session ends.
+    sync_target: Option<SyncTarget>,
+    /// Whether `seen.json` has changes not yet synced to the translation file.
+    dirty: bool,
 }
 
 impl Default for SeenList {
@@ -314,6 +392,8 @@ impl Default for SeenList {
             entries: Vec::new(),
             stretch: None,
             tidied: None,
+            sync_target: None,
+            dirty: false,
         }
     }
 }
@@ -327,14 +407,43 @@ impl SeenList {
             entries: record.entries,
             stretch: record.stretch,
             tidied: None,
+            sync_target: None,
+            dirty: false,
         })
     }
 
-    /// The list of one game and pair in the store its mode uses. What the
-    /// other mode's store holds moves over, so switching modes keeps it.
+    /// The list of one game and pair in the store its mode uses. In copy mode,
+    /// what the translation file still holds moves into `seen.json`. In
+    /// load-time mode, changes stay in `seen.json` during play and are synced
+    /// to the translation file on live publish, session end, or Inject.
     pub fn for_game(game: &Path, source: &str, target: &str, load_time: bool) -> Result<Self> {
-        let (active, mut other) = stores(game, source, target, load_time)?;
-        let mut list = Self::carried(active, other.as_mut())?;
+        let translation = crate::engine::mvmz::translation_file::TranslationFileStore::for_game(
+            game, source, target,
+        );
+        let mut list = if load_time {
+            let mut file = FileStore::for_game_keep_empty(game, source, target)?;
+            let file_path = file.path.clone();
+            let (mut record, file_exists) = load_latest(&file, &translation)?;
+            let tidied = super::growth::tidy(&mut record.entries);
+            if tidied.is_some() {
+                file.save(&record)?;
+            }
+            Self {
+                store: Box::new(file),
+                entries: record.entries,
+                stretch: record.stretch,
+                tidied,
+                sync_target: Some(SyncTarget {
+                    translation,
+                    file_path,
+                }),
+                dirty: file_exists || tidied.is_some(),
+            }
+        } else {
+            let file: Box<dyn SeenStore> = Box::new(FileStore::for_game(game, source, target)?);
+            let mut translation: Box<dyn SeenStore> = Box::new(translation);
+            Self::carried(file, translation.as_mut())?
+        };
         // The list is saved on every change while the game plays; the game
         // page changes it on the UI thread, so the writes go to a worker.
         let store = std::mem::replace(&mut list.store, Box::new(MemoryStore));
@@ -367,6 +476,8 @@ impl SeenList {
             entries: record.entries,
             stretch: record.stretch,
             tidied,
+            sync_target: None,
+            dirty: false,
         })
     }
 
@@ -383,8 +494,15 @@ impl SeenList {
         target: &str,
         load_time: bool,
     ) -> Result<(usize, Stretch)> {
-        let (active, other) = stores(game, source, target, load_time)?;
-        let record = merged(active.load()?, other.load()?);
+        let file = FileStore::for_game(game, source, target)?;
+        let translation = crate::engine::mvmz::translation_file::TranslationFileStore::for_game(
+            game, source, target,
+        );
+        let record = if load_time {
+            load_latest(&file, &translation)?.0
+        } else {
+            merged(file.load()?, translation.load()?)
+        };
         let left = record.entries.len();
         let done = record.stretch.map_or(0, |stretch| stretch.done);
         Ok((
@@ -394,6 +512,35 @@ impl SeenList {
                 total: done + left,
             },
         ))
+    }
+
+    /// Write the current seen list into the translation file (in load-time
+    /// mode) and remove `seen.json` once persisted. No-op in copy mode or
+    /// when nothing changed since the last sync.
+    pub fn sync(&mut self) -> Result<()> {
+        self.store.flush();
+        let Some(target) = &mut self.sync_target else {
+            return Ok(());
+        };
+        if !self.dirty && !target.file_path.is_file() {
+            return Ok(());
+        }
+        if self.entries.is_empty() {
+            self.stretch = None;
+        }
+        let record = SeenRecord {
+            entries: self.entries.clone(),
+            stretch: self.stretch,
+        };
+        // A2: persist into the translation file first; only remove seen.json
+        // after that write succeeds.
+        target.translation.save(&record)?;
+        match std::fs::remove_file(&target.file_path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        self.dirty = false;
+        Ok(())
     }
 
     pub(crate) fn entries(&self) -> &[SeenEntry] {
@@ -418,6 +565,7 @@ impl SeenList {
         if self.entries.is_empty() {
             self.stretch = None;
         }
+        self.dirty = true;
         self.store.save(&SeenRecord {
             entries: self.entries.clone(),
             stretch: self.stretch,

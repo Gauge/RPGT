@@ -326,7 +326,9 @@ pub(crate) fn extract_with_step<'a>(
     mut progress: Option<impl FnMut(&ExtractStep) -> Result<()>>,
 ) -> Result<Extraction<'a>> {
     let engine = crate::engine::data_for(g);
-    engine.check_scan(g)?;
+    if !cfg.already_checked() {
+        engine.check_scan(g)?;
+    }
     let mut ex = Extraction::new(assets);
     let files = engine.data_files(g);
     let total = files.len();

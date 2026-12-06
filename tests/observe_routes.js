@@ -498,4 +498,86 @@ for (const mz of [false, true]) {
         assert.equal(run("Bitmap.__rpgmrtDrawText.version"), 1, label);
     }
 }
+
+// Change-only snapshots: 20 flushes of an unchanged screen send 1 snapshot,
+// the 10 s beat (tick % 40 === 0) still fires, and a single-frame transitory
+// draw between sends is still captured.
+{
+    const { run, snapshots } = runtime(true, true);
+    run(`
+        var win = new Window_Base();
+        SceneManager._scene.children.push(win);
+        win.contents.drawText("Static menu", 4, 10);
+        for (var i = 0; i < 20; i++) RPGMrtObserve.flush(false);
+    `);
+    assert.equal(snapshots.length, 1, "20 unchanged flushes must send 1 snapshot");
+    assert.equal(snapshots[0].tick, 1);
+
+    // Next 20 unchanged flushes reach tick 40 (the liveness beat).
+    run(`for (var i = 0; i < 20; i++) RPGMrtObserve.flush(false);`);
+    assert.equal(snapshots.length, 2, "liveness beat must fire on tick 40");
+    assert.equal(snapshots[1].tick, 40);
+
+    // Transitory line drawn for a single frame between sends and cleared before
+    // flush (restoring the same visible text) must still reach a snapshot.
+    run(`
+        win.contents.drawText("One-frame flash", 4, 40);
+        win.contents.clear();
+        win.contents.drawText("Static menu", 4, 10);
+        RPGMrtObserve.flush(false);
+    `);
+    assert.equal(snapshots.length, 3, "transitory draw between sends must be sent");
+    assert.ok(
+        snapshots[2].drawn.some(d => d.t === "One-frame flash"),
+        "snapshot must contain the transitory drawn line"
+    );
+
+    // Further unchanged flushes stay quiet.
+    run(`for (var i = 0; i < 5; i++) RPGMrtObserve.flush(false);`);
+    assert.equal(snapshots.length, 3, "unchanged flushes after transitory draw stay quiet");
+
+    // Window title change or window move triggers a snapshot.
+    run(`document.title = "Updated Title"; RPGMrtObserve.flush(false);`);
+    assert.equal(snapshots.length, 4, "window title change must trigger a snapshot");
+    run(`win.x = 64; RPGMrtObserve.flush(false);`);
+    assert.equal(snapshots.length, 5, "window position change must trigger a snapshot");
+}
+
+// rpgmrt-observe-diag.txt caps periodic heartbeats at 256 KiB while still
+// recording errors past the cap.
+{
+    const DIAG_CAP = 256 * 1024;
+    let diagContent = "x".repeat(DIAG_CAP - 16);
+    const context = vm.createContext({
+        Buffer, mz: true, params: {}, console: { log() {}, warn() {}, error() {} },
+        observeParams: {},
+        process: { env: { RPGMRT_OBSERVE: "fixture", RPGMRT_DIAGNOSTIC: "" } },
+        require() {
+            return {
+                readFileSync() { return "fixture"; },
+                statSync(name) {
+                    if (name === "rpgmrt-observe-diag.txt") return { size: Buffer.byteLength(diagContent, "utf8") };
+                    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+                },
+                appendFileSync(name, line) {
+                    if (name === "rpgmrt-observe-diag.txt") diagContent += line;
+                },
+            };
+        },
+        setInterval() {}, setTimeout(fn) { fn(); },
+    });
+    vm.runInContext(engine, context, { filename: "engine.js" });
+    vm.runInContext(observer, context, { filename: "js/plugins/RPGMrtObserve.js" });
+    vm.runInContext(`for (var i = 0; i < 80; i++) RPGMrtObserve.flush(false);`, context);
+    assert.ok(
+        Buffer.byteLength(diagContent, "utf8") <= DIAG_CAP,
+        "periodic diag heartbeats must not exceed 256 KiB"
+    );
+    // An error is still written past the 256 KiB heartbeat cap.
+    vm.runInContext(`
+        SceneManager._scene = { get children() { throw new Error("forced-diag-error"); } };
+        RPGMrtObserve.flush(false);
+    `, context);
+    assert.ok(diagContent.includes("forced-diag-error"), "errors must still be written past 256 KiB");
+}
 console.log("MV and MZ screen capture and substitution fixtures passed.");

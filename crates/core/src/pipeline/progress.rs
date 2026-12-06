@@ -331,7 +331,7 @@ impl Run {
         &mut self,
         index: Option<usize>,
         batches: &[SceneBatch<'_>],
-        scenes: &[Scene<'_>],
+        scenes: &[Scene],
         cache: &TranslationCache,
         speed: Option<f64>,
     ) {

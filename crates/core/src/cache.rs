@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const PAIR_VERSION: u64 = 2;
 const BODY_VERSION: &str = "$version";
@@ -260,6 +261,24 @@ impl CacheVal {
         }
     }
 
+    fn from_value_ref(v: &Value) -> CacheVal {
+        match v {
+            Value::String(s) => CacheVal::Plain(s.clone()),
+            Value::Object(o) => match o.get("t").and_then(|t| t.as_str()) {
+                Some(t) => CacheVal::Meta {
+                    t: t.to_string(),
+                    meta: o
+                        .get("meta")
+                        .and_then(|m| m.as_object())
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+                None => CacheVal::Raw(v.clone()),
+            },
+            other => CacheVal::Raw(other.clone()),
+        }
+    }
+
     fn to_value(&self) -> Value {
         match self {
             CacheVal::Plain(s) => Value::String(s.clone()),
@@ -315,18 +334,182 @@ pub struct TranslationCache {
     pub source_lang: String,
     pub target_lang: String,
     pub path: PathBuf,
-    data: HashMap<String, CacheVal>,
+    /// Shared immutable snapshot of the last-known on-disk pair entries.
+    base: Arc<HashMap<String, CacheVal>>,
+    /// Unflushed local mutations (`Some` = put, `None` = drop) layered over `base`.
+    overlay: HashMap<String, Option<CacheVal>>,
     dirty: HashMap<String, Option<CacheVal>>,
     displaced_backup: Option<DisplacedBackup>,
     overrides: HashMap<String, LocalOverride>,
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) struct FileRevision {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    inode: u64,
+pub(crate) use crate::platform::FileRevision;
+
+pub(crate) fn file_revision(path: &Path) -> Result<Option<FileRevision>> {
+    Ok(crate::platform::file_revision(path)?)
+}
+
+/// Single in-process owner of parsed v2 pair files, keyed by canonical pair
+/// path. Every lookup verifies the current `FileRevision` and version stamp
+/// while holding `lock_pair`, so concurrent processes or external edits always
+/// trigger a fresh read from disk.
+struct CachedPair {
+    revision: FileRevision,
+    /// Exact on-disk v2 JSON entries (without `$version`), preserving key order
+    /// and unknown/extension fields.
+    entries: Arc<Map<String, Value>>,
+    decoded: Arc<HashMap<String, CacheVal>>,
+}
+
+static PAIR_STORE: OnceLock<Mutex<HashMap<PathBuf, CachedPair>>> = OnceLock::new();
+
+fn pair_store_key(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon) = parent.canonicalize() {
+            return canon.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn store_cached_pair(
+    path: &Path,
+    entries: Arc<Map<String, Value>>,
+    decoded: Arc<HashMap<String, CacheVal>>,
+) -> Result<()> {
+    if let Some(revision) = file_revision(path)?.filter(|rev| rev.is_reliable()) {
+        let key = pair_store_key(path);
+        PAIR_STORE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key,
+                CachedPair {
+                    revision,
+                    entries,
+                    decoded,
+                },
+            );
+    }
+    Ok(())
+}
+
+fn restore_cached_pair(path: &Path, cached: CachedPair) {
+    let key = pair_store_key(path);
+    PAIR_STORE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, cached);
+}
+
+fn lookup_cached_pair(path: &Path, revision: FileRevision) -> Option<CachedPair> {
+    if !revision.is_reliable() {
+        return None;
+    }
+    let key = pair_store_key(path);
+    let guard = PAIR_STORE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cached = guard.get(&key)?;
+    (cached.revision == revision).then(|| CachedPair {
+        revision: cached.revision,
+        entries: Arc::clone(&cached.entries),
+        decoded: Arc::clone(&cached.decoded),
+    })
+}
+
+fn take_cached_pair(path: &Path, revision: FileRevision) -> Option<CachedPair> {
+    if !revision.is_reliable() {
+        return None;
+    }
+    let key = pair_store_key(path);
+    let mut guard = PAIR_STORE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let matches = guard
+        .get(&key)
+        .is_some_and(|cached| cached.revision == revision);
+    matches.then(|| guard.remove(&key)).flatten()
+}
+
+fn invalidate_cached_pair(path: &Path) {
+    let key = pair_store_key(path);
+    PAIR_STORE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+#[cfg(test)]
+static PARSE_COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn note_body_parse(path: &Path) {
+    let key = pair_store_key(path);
+    *PARSE_COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn body_parse_count(path: &Path) -> usize {
+    let key = pair_store_key(path);
+    PARSE_COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+static WRITE_COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn note_body_write(path: &Path) {
+    let key = pair_store_key(path);
+    *WRITE_COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn body_write_count(path: &Path) -> usize {
+    let key = pair_store_key(path);
+    WRITE_COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Serializes `entries` followed by `"$version": 2` without cloning the map.
+struct VersionedBody<'a>(&'a Map<String, Value>);
+
+impl Serialize for VersionedBody<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len() + 1))?;
+        for (key, value) in self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.serialize_entry(BODY_VERSION, &PAIR_VERSION)?;
+        map.end()
+    }
 }
 
 pub(crate) fn game_cache_files(game: &Path, source: &str, target: &str) -> Result<Vec<PathBuf>> {
@@ -337,18 +520,47 @@ pub(crate) fn game_cache_files(game: &Path, source: &str, target: &str) -> Resul
     Ok(paths)
 }
 
-pub(crate) fn file_revision(path: &Path) -> Result<Option<FileRevision>> {
-    let meta = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+fn has_distinct_legacy(path: &Path, source: &str, target: &str) -> Result<bool> {
+    for legacy in legacy_paths(path, source, target) {
+        if file_revision(&legacy)?.is_some() && !crate::platform::same_file(path, &legacy)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn load_pair(
+    path: &Path,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<Arc<HashMap<String, CacheVal>>> {
+    let _lock = lock_pair(path)?;
+    let stamp = pair_stamp(path)?.unwrap_or_default();
+    let has_legacy = has_distinct_legacy(path, source_lang, target_lang)?;
+    if !has_legacy && stamp.version == PAIR_VERSION && !stamp.migrating {
+        if let Some(rev) = file_revision(path)? {
+            if let Some(cached) = lookup_cached_pair(path, rev) {
+                return Ok(cached.decoded);
+            }
+        }
+    }
+    let body = read_body(path)?;
+    let clean_v2 = !has_legacy
+        && stamp.version == PAIR_VERSION
+        && !stamp.migrating
+        && body
+            .as_ref()
+            .is_some_and(|b| b.version == PAIR_VERSION && !b.needs_stamp);
+    let entries = match body {
+        Some(body) if !has_legacy => body.entries,
+        Some(body) => read_with_legacy(path, source_lang, target_lang, body.entries)?,
+        None => read_with_legacy(path, source_lang, target_lang, Map::new())?,
     };
-    Ok(Some(FileRevision {
-        len: meta.len(),
-        modified: meta.modified()?,
-        #[cfg(unix)]
-        inode: std::os::unix::fs::MetadataExt::ino(&meta),
-    }))
+    let decoded = Arc::new(decode_cache(&entries));
+    if clean_v2 {
+        store_cached_pair(path, Arc::new(entries), Arc::clone(&decoded))?;
+    }
+    Ok(decoded)
 }
 
 impl TranslationCache {
@@ -363,29 +575,22 @@ impl TranslationCache {
 
     /// Cache at an explicit path (tests, tooling).
     pub fn at(path: PathBuf, source_lang: &str, target_lang: &str) -> Result<Self> {
-        let _lock = lock_pair(&path)?;
-        let disk = read_with_legacy(
-            &path,
-            source_lang,
-            target_lang,
-            read_body(&path)?
-                .map(|body| body.entries)
-                .unwrap_or_default(),
-        )?;
-        Ok(Self::from_disk(path, source_lang, target_lang, disk))
+        let base = load_pair(&path, source_lang, target_lang)?;
+        Ok(Self::from_base(path, source_lang, target_lang, base))
     }
 
-    fn from_disk(
+    fn from_base(
         path: PathBuf,
         source_lang: &str,
         target_lang: &str,
-        disk: Map<String, Value>,
+        base: Arc<HashMap<String, CacheVal>>,
     ) -> Self {
         Self {
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
             path,
-            data: decode_cache(disk),
+            base,
+            overlay: HashMap::new(),
             dirty: HashMap::new(),
             displaced_backup: None,
             overrides: HashMap::new(),
@@ -398,18 +603,17 @@ impl TranslationCache {
             "source language not detected yet"
         );
         let path = config::cache_dir().join(lang::cache_file_name(source, target));
-        let _lock = lock_pair(&path)?;
-        let disk = read_with_legacy(
-            &path,
-            source,
-            target,
-            read_body(&path)?
-                .map(|body| body.entries)
-                .unwrap_or_default(),
-        )?;
-        let mut cache = Self::from_disk(path, source, target, disk);
+        let base = load_pair(&path, source, target)?;
+        let mut cache = Self::from_base(path, source, target, base);
         cache.read_game_overrides(game)?;
         Ok(cache)
+    }
+
+    fn get_val(&self, key: &str) -> Option<&CacheVal> {
+        match self.overlay.get(key) {
+            Some(value) => value.as_ref(),
+            None => self.base.get(key),
+        }
     }
 
     /// Refresh only the game-local entries when checking several games
@@ -433,7 +637,7 @@ impl TranslationCache {
 
     pub fn edit_snapshot(&self, hash: &str, location: &str) -> EditSnapshot {
         EditSnapshot {
-            shared: self.data.get(hash).cloned(),
+            shared: self.get_val(hash).cloned(),
             local: self.overrides.get(location).and_then(|local| {
                 let (text, meta) = local.entry.with_meta()?;
                 Some(Override {
@@ -507,7 +711,7 @@ impl TranslationCache {
     }
 
     pub(crate) fn entry(&self, key: &str) -> Option<Entry> {
-        let (text, meta) = self.data.get(key)?.with_meta()?;
+        let (text, meta) = self.get_val(key)?.with_meta()?;
         Some(Entry::new(text, Provenance::from_meta(meta)))
     }
 
@@ -517,15 +721,27 @@ impl TranslationCache {
     }
 
     pub fn len(&self) -> usize {
-        self.data.len()
+        if self.overlay.is_empty() {
+            return self.base.len();
+        }
+        let mut count = self.base.len();
+        for (key, value) in &self.overlay {
+            let in_base = self.base.contains_key(key);
+            match (in_base, value.is_some()) {
+                (false, true) => count += 1,
+                (true, false) => count -= 1,
+                _ => {}
+            }
+        }
+        count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.len() == 0
     }
 
     pub fn get(&self, text: &str) -> Option<&str> {
-        match self.data.get(&text_key(text)).and_then(|v| v.as_str()) {
+        match self.get_val(&text_key(text)).and_then(|v| v.as_str()) {
             Some(v) => {
                 crate::telemetry::cache_hit(&self.pair_label());
                 Some(v)
@@ -548,8 +764,14 @@ impl TranslationCache {
         kept_terms: &'a [&str],
     ) -> impl Iterator<Item = &'a str> {
         let pair = (self.source_lang.as_str(), self.target_lang.as_str());
-        self.data
+        self.base
             .iter()
+            .filter(|(key, _)| !self.overlay.contains_key(*key))
+            .chain(
+                self.overlay
+                    .iter()
+                    .filter_map(|(key, value)| value.as_ref().map(|value| (key, value))),
+            )
             .chain(
                 self.overrides
                     .values()
@@ -579,7 +801,7 @@ impl TranslationCache {
     }
 
     pub(crate) fn get_by_hash(&self, hash: &str) -> Option<(&str, &Map<String, Value>)> {
-        self.data.get(hash)?.with_meta()
+        self.get_val(hash)?.with_meta()
     }
 
     pub fn put(&mut self, text: &str, translated: &str) {
@@ -608,11 +830,13 @@ impl TranslationCache {
 
     fn stage(&mut self, key: String, value: CacheVal) {
         if self
-            .data
-            .get(&key)
+            .get_val(&key)
             .is_none_or(|old| value.rank() >= old.rank())
         {
-            let previous = self.data.insert(key.clone(), value);
+            let previous = self
+                .overlay
+                .insert(key.clone(), Some(value))
+                .unwrap_or_else(|| self.base.get(&key).cloned());
             self.dirty.entry(key).or_insert(previous);
         }
     }
@@ -620,10 +844,14 @@ impl TranslationCache {
     /// Forget one entry if it hasn't changed on disk since it was read.
     pub fn drop(&mut self, text: &str) -> bool {
         let key = text_key(text);
-        let Some(previous) = self.data.remove(&key) else {
+        if self.get_val(&key).is_none() {
             return false;
-        };
-        self.dirty.entry(key).or_insert(Some(previous));
+        }
+        let previous = self
+            .overlay
+            .insert(key.clone(), None)
+            .unwrap_or_else(|| self.base.get(&key).cloned());
+        self.dirty.entry(key).or_insert(previous);
         true
     }
 
@@ -643,6 +871,84 @@ impl TranslationCache {
 
     pub fn flush(&mut self) -> Result<()> {
         let _lock = lock_pair(&self.path)?;
+        let stamp = pair_stamp(&self.path)?.unwrap_or_default();
+        let has_legacy = has_distinct_legacy(&self.path, &self.source_lang, &self.target_lang)?;
+        if !has_legacy && stamp.version == PAIR_VERSION && !stamp.migrating {
+            if let Some(rev) = file_revision(&self.path)? {
+                if let Some(mut cached) = take_cached_pair(&self.path, rev) {
+                    if self.dirty.is_empty() {
+                        self.base = Arc::clone(&cached.decoded);
+                        self.overlay.clear();
+                        restore_cached_pair(&self.path, cached);
+                        return Ok(());
+                    }
+                    let disk = Arc::make_mut(&mut cached.entries);
+                    let mut displaced = Map::new();
+                    let mut applied = Vec::new();
+                    for (key, before) in &self.dirty {
+                        let current = disk.get(key);
+                        let change = match self.get_val(key) {
+                            Some(value) if current.is_none_or(|old| value.rank() >= rank(old)) => {
+                                let next = value.to_value();
+                                if current == Some(&next) {
+                                    continue;
+                                }
+                                Some(next)
+                            }
+                            None if current.is_some()
+                                && current.cloned().map(CacheVal::from_value).as_ref()
+                                    == before.as_ref() =>
+                            {
+                                None
+                            }
+                            _ => continue,
+                        };
+                        if let Some(old_val) = current {
+                            displaced.insert(key.clone(), old_val.clone());
+                        }
+                        if let Some(next) = change {
+                            applied.push((key.clone(), Some(CacheVal::from_value_ref(&next))));
+                            disk.insert(key.clone(), next);
+                        } else {
+                            applied.push((key.clone(), None));
+                            disk.shift_remove(key);
+                        }
+                    }
+                    if !applied.is_empty() {
+                        if !displaced.is_empty() {
+                            archive_displaced_entries(
+                                &self.path,
+                                &mut self.displaced_backup,
+                                displaced,
+                            )?;
+                        }
+                        write_v2_body(&self.path, &cached.entries)?;
+                        // Drop our Arc to the prior decoded snapshot before mutating
+                        // so sole-owner flushes update in place without cloning.
+                        self.base = Arc::default();
+                        let decoded = Arc::make_mut(&mut cached.decoded);
+                        for (key, value) in applied {
+                            if let Some(value) = value {
+                                decoded.insert(key, value);
+                            } else {
+                                decoded.remove(&key);
+                            }
+                        }
+                        self.base = Arc::clone(&cached.decoded);
+                        self.overlay.clear();
+                        self.dirty.clear();
+                        store_cached_pair(&self.path, cached.entries, cached.decoded)?;
+                    } else {
+                        self.base = Arc::clone(&cached.decoded);
+                        self.overlay.clear();
+                        self.dirty.clear();
+                        restore_cached_pair(&self.path, cached);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         let existing = read_body(&self.path)?;
         let mut disk = read_with_legacy(
             &self.path,
@@ -655,7 +961,7 @@ impl TranslationCache {
         )?;
         for (key, before) in &self.dirty {
             let current = disk.get(key);
-            let change = match self.data.get(key) {
+            let change = match self.get_val(key) {
                 Some(value) if current.is_none_or(|old| value.rank() >= rank(old)) => {
                     let next = value.to_value();
                     if current == Some(&next) {
@@ -689,7 +995,12 @@ impl TranslationCache {
             write_stamp(&self.path, PAIR_VERSION, false)?;
         }
         retire_legacy(&self.path, &self.source_lang, &self.target_lang)?;
-        self.data = decode_cache(disk);
+        let decoded = Arc::new(decode_cache(&disk));
+        if file_revision(&self.path)?.is_some() {
+            store_cached_pair(&self.path, Arc::new(disk), Arc::clone(&decoded))?;
+        }
+        self.base = decoded;
+        self.overlay.clear();
         self.dirty.clear();
         Ok(())
     }
@@ -881,6 +1192,8 @@ fn read_body(path: &Path) -> Result<Option<Body>> {
                 .with_context(|| format!("could not read translation cache {}", path.display()))
         }
     };
+    #[cfg(test)]
+    note_body_parse(path);
     let mut entries: Map<String, Value> = serde_json::from_slice(&bytes)
         .with_context(|| format!("could not parse translation cache {}", path.display()))?;
     let version = config::check_version(
@@ -916,9 +1229,9 @@ fn read_distinct_legacy(path: &Path, legacy: &Path) -> Result<Option<Map<String,
     Ok(read_body(legacy)?.map(|body| body.entries))
 }
 
-fn decode_cache(disk: Map<String, Value>) -> HashMap<String, CacheVal> {
-    disk.into_iter()
-        .map(|(key, value)| (key, CacheVal::from_value(value)))
+fn decode_cache(disk: &Map<String, Value>) -> HashMap<String, CacheVal> {
+    disk.iter()
+        .map(|(key, value)| (key.clone(), CacheVal::from_value_ref(value)))
         .collect()
 }
 
@@ -961,6 +1274,13 @@ fn normalize_v1(value: &mut Value) {
     }
 }
 
+fn write_v2_body(path: &Path, entries: &Map<String, Value>) -> Result<()> {
+    #[cfg(test)]
+    note_body_write(path);
+    config::atomic_write(path, &serde_json::to_vec(&VersionedBody(entries))?)
+        .with_context(|| format!("could not write translation cache {}", path.display()))
+}
+
 fn write_cache(
     path: &Path,
     data: &Map<String, Value>,
@@ -990,10 +1310,7 @@ fn write_cache(
     if upgrading {
         write_stamp(path, PAIR_VERSION, true)?;
     }
-    let mut body = data.clone();
-    body.insert(BODY_VERSION.into(), Value::from(PAIR_VERSION));
-    config::atomic_write(path, &serde_json::to_vec(&body)?)
-        .with_context(|| format!("could not write translation cache {}", path.display()))?;
+    write_v2_body(path, data)?;
     if upgrading {
         write_stamp(path, PAIR_VERSION, false)?;
     }
@@ -1330,6 +1647,7 @@ fn edit_update_at(
         }
         write_cache(path, &disk, existing.as_ref(), Some(&mut None))?;
         retire_legacy(path, source, target)?;
+        invalidate_cached_pair(path);
     }
     Ok(())
 }
@@ -1406,6 +1724,7 @@ pub(crate) fn import_entries(
         // The full pre-import backup already preserves the previous body.
         write_cache(&path, &disk, existing.as_ref(), None)?;
         retire_legacy(&path, source, target)?;
+        invalidate_cached_pair(&path);
     }
     if override_changed {
         let file = OverrideFile {
@@ -1434,10 +1753,29 @@ impl TranslationCache {
             return Ok(HashSet::new());
         }
         let _lock = lock_pair(&self.path)?;
-        let disk = read_body(&self.path)?
-            .map(|body| body.entries)
-            .unwrap_or_default();
-        let disk = read_with_legacy(&self.path, &self.source_lang, &self.target_lang, disk)?;
+        let stamp = pair_stamp(&self.path)?.unwrap_or_default();
+        let has_legacy = has_distinct_legacy(&self.path, &self.source_lang, &self.target_lang)?;
+        let disk = if !has_legacy && stamp.version == PAIR_VERSION && !stamp.migrating {
+            file_revision(&self.path)?
+                .and_then(|rev| lookup_cached_pair(&self.path, rev))
+                .map(|cached| cached.entries)
+        } else {
+            None
+        };
+        let disk = match disk {
+            Some(entries) => entries,
+            None => {
+                let entries = read_body(&self.path)?
+                    .map(|body| body.entries)
+                    .unwrap_or_default();
+                Arc::new(read_with_legacy(
+                    &self.path,
+                    &self.source_lang,
+                    &self.target_lang,
+                    entries,
+                )?)
+            }
+        };
         let path = overrides_path(&self.path, game)?;
         let mut locations = read_overrides(&path)?;
         let mut accepted = HashSet::new();
@@ -1642,8 +1980,33 @@ pub(crate) fn started_name(game: &Path) -> String {
         .to_owned()
 }
 
+#[cfg(test)]
+static NOTE_GAME_COUNTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn note_game_count(game: &Path) -> usize {
+    let key = fs::canonicalize(game).unwrap_or_else(|_| game.to_path_buf());
+    NOTE_GAME_COUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Record a game's path identity and the old basename used on downgrade.
 pub fn note_game(source: &str, target: &str, game: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        let key = fs::canonicalize(game).unwrap_or_else(|_| game.to_path_buf());
+        *NOTE_GAME_COUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default() += 1;
+    }
     let name = started_name(game);
     anyhow::ensure!(
         !name.is_empty() && !name.contains(['\r', '\n']),
@@ -1758,6 +2121,7 @@ fn clear_game_in(
                     removed_keys.insert(k.clone());
                 }
                 write_cache(&pair, &kept, Some(&body), None)?;
+                invalidate_cached_pair(&pair);
             }
         }
         if let Some(text) = read_seen(&pair)? {
@@ -1860,6 +2224,7 @@ fn clear_pair_in(dir: &Path, source_lang: &str, target_lang: &str) -> Result<usi
     for file in distinct {
         retire(&file, "cleared")?;
     }
+    invalidate_cached_pair(&path);
     Ok(keys.len() + override_count)
 }
 
@@ -2279,13 +2644,13 @@ mod tests {
         let k_plain = text_key("aa");
         let _ = k_plain;
         // keys are sha256 of the source, so verify via the raw map instead
-        assert_eq!(c.data.len(), 2);
+        assert_eq!(c.base.len(), 2);
         assert!(matches!(
-            c.data.values().find(|v| v.as_str() == Some("plain")),
+            c.base.values().find(|v| v.as_str() == Some("plain")),
             Some(CacheVal::Meta { .. })
         ));
         assert!(matches!(
-            c.data.values().find(|v| v.as_str() == Some("meta")),
+            c.base.values().find(|v| v.as_str() == Some("meta")),
             Some(CacheVal::Meta { .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2774,5 +3139,126 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".cleared-"));
         assert!(has_cache_backup, "pair cache backup must be kept");
+    }
+
+    #[test]
+    fn unchanged_flush_and_reload_do_not_reparse_pair_file() {
+        let dir = crate::platform::tests::TestDir::new();
+        let pair = dir.0.join("japanese_english.json");
+        let seed = serde_json::json!({
+            "$version": 2,
+            text_key("seed"): {
+                "t": "Seeded",
+                "meta": {"pass": "fast", "model": null, "time": null, "reviewed": false}
+            }
+        });
+        fs::write(&pair, serde_json::to_vec(&seed).unwrap()).unwrap();
+        write_stamp(&pair, PAIR_VERSION, false).unwrap();
+
+        assert_eq!(body_parse_count(&pair), 0);
+        let mut cache = TranslationCache::at(pair.clone(), "Japanese", "English").unwrap();
+        assert_eq!(body_parse_count(&pair), 1);
+
+        for i in 0..3 {
+            cache.put(&format!("line-{i}"), &format!("Line {i}"));
+            cache.flush().unwrap();
+        }
+        assert_eq!(
+            body_parse_count(&pair),
+            1,
+            "sequential flushes on an unchanged file must not re-parse it"
+        );
+
+        let reloaded = TranslationCache::at(pair.clone(), "Japanese", "English").unwrap();
+        assert_eq!(
+            body_parse_count(&pair),
+            1,
+            "reloading an unchanged file must reuse the in-memory copy"
+        );
+        assert_eq!(reloaded.get("seed"), Some("Seeded"));
+        for i in 0..3 {
+            assert_eq!(
+                reloaded.get(&format!("line-{i}")),
+                Some(format!("Line {i}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_writer_and_external_process_entries_are_preserved_across_flushes() {
+        let dir = crate::platform::tests::TestDir::new();
+        let pair = dir.0.join("japanese_english.json");
+
+        let mut first = TranslationCache::at(pair.clone(), "Japanese", "English").unwrap();
+        first.put("from-first-1", "First 1");
+        first.flush().unwrap();
+
+        // Same-process second writer flushes between two flushes of `first`.
+        let mut second = TranslationCache::at(pair.clone(), "Japanese", "English").unwrap();
+        second.put("from-second", "Second");
+        second.flush().unwrap();
+
+        first.put("from-first-2", "First 2");
+        first.flush().unwrap();
+
+        // Simulated external process atomically replaces the file (bypassing PAIR_STORE).
+        let parses_before_external = body_parse_count(&pair);
+        let mut raw: Map<String, Value> =
+            serde_json::from_slice(&fs::read(&pair).unwrap()).unwrap();
+        raw.insert(
+            text_key("from-external"),
+            serde_json::json!({
+                "t": "External",
+                "meta": {"pass": "fast", "model": null, "time": null, "reviewed": false}
+            }),
+        );
+        config::atomic_write(&pair, &serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        first.put("from-first-3", "First 3");
+        first.flush().unwrap();
+        assert_eq!(
+            body_parse_count(&pair),
+            parses_before_external + 1,
+            "an external atomic replacement must trigger a re-read and merge"
+        );
+
+        // Verify directly on disk that every writer's entry survived.
+        let on_disk: Map<String, Value> =
+            serde_json::from_slice(&fs::read(&pair).unwrap()).unwrap();
+        assert_eq!(on_disk[&text_key("from-first-1")]["t"], "First 1");
+        assert_eq!(on_disk[&text_key("from-second")]["t"], "Second");
+        assert_eq!(on_disk[&text_key("from-first-2")]["t"], "First 2");
+        assert_eq!(on_disk[&text_key("from-external")]["t"], "External");
+        assert_eq!(on_disk[&text_key("from-first-3")]["t"], "First 3");
+    }
+
+    #[test]
+    fn each_flushed_line_reaches_disk_immediately() {
+        let dir = crate::platform::tests::TestDir::new();
+        let pair = dir.0.join("japanese_english.json");
+        let mut cache = TranslationCache::at(pair.clone(), "Japanese", "English").unwrap();
+
+        for i in 0..4 {
+            let source = format!("crash-safe-line-{i}");
+            let translated = format!("Crash safe {i}");
+            cache.put(&source, &translated);
+            cache.flush().unwrap();
+
+            // Simulate reading raw disk state after an immediate crash.
+            let on_disk: Map<String, Value> =
+                serde_json::from_slice(&fs::read(&pair).unwrap()).unwrap();
+            assert_eq!(on_disk[BODY_VERSION], Value::from(PAIR_VERSION));
+            for j in 0..=i {
+                let key = text_key(&format!("crash-safe-line-{j}"));
+                assert_eq!(
+                    on_disk
+                        .get(&key)
+                        .and_then(|v| v.get("t"))
+                        .and_then(Value::as_str),
+                    Some(format!("Crash safe {j}").as_str()),
+                    "line {j} must already be on disk immediately after flush {i}"
+                );
+            }
+        }
     }
 }

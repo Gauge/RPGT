@@ -1,6 +1,9 @@
 //! Read-only scene metadata for fields the MV/MZ scanner already approved.
 
-use super::{data::load_data_file, plugins_meta, text_codes};
+use super::{
+    data::{load_data_value_shared, SharedValue},
+    plugins_meta, text_codes,
+};
 use crate::{detect::Game, extract::Seg};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -46,8 +49,8 @@ struct Command {
 pub struct SceneIndex<'a> {
     game: &'a Game,
     file: String,
-    data: Option<Value>,
-    maps: Value,
+    data: Option<SharedValue>,
+    maps: SharedValue,
     portraits: Portraits,
     common: CommonStaging,
     lists: HashMap<String, Vec<Command>>,
@@ -55,22 +58,22 @@ pub struct SceneIndex<'a> {
     plugins: SpeakerPlugins,
 }
 
-fn optional_data(game: &Game, file: &str) -> Result<Value> {
+fn optional_data(game: &Game, file: &str) -> Result<SharedValue> {
     let path = game.path.join(&game.data_base).join(file);
-    match load_data_file(&path) {
-        Ok((value, _)) => Ok(value),
+    match load_data_value_shared(&path) {
+        Ok(value) => Ok(value),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
         {
-            Ok(Value::Null)
+            Ok(SharedValue::Null)
         }
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
 }
 
-fn optional_database(game: &Game, stem: &str) -> Result<Value> {
+fn optional_database(game: &Game, stem: &str) -> Result<SharedValue> {
     let data = optional_data(game, &format!("{stem}.json"))?;
     if data.is_null() && matches!(game.engine, crate::engine::EngineKind::Mv) {
         return optional_data(game, &format!("{stem}.js"));
@@ -173,20 +176,19 @@ impl SpeakerPlugins {
         };
         let mut getters = Vec::new();
         let mut custom_draw = false;
-        for entry in super::plugins::read(game).into_iter().flatten() {
-            let Some(name) = entry["name"]
-                .as_str()
-                .filter(|_| plugins_meta::enabled(&entry))
-            else {
+        for (entry, plugin) in super::scan::load_plugins(game).iter() {
+            if !plugins_meta::enabled(entry) {
                 continue;
-            };
-            let Some(plugin) = plugins_meta::Plugin::load(&js, name) else {
+            }
+            let Some(plugin) = plugin.as_deref() else {
                 continue;
             };
             getters.extend(plugin.portrait_getter());
             custom_draw |= plugin.changes_face_draw();
             if !plugin.meta.commands.is_empty() {
-                result.commands.push((plugin.name, plugin.meta.commands));
+                result
+                    .commands
+                    .push((plugin.name.clone(), plugin.meta.commands.clone()));
             }
         }
         if !custom_draw && getters.len() == 1 {
@@ -322,7 +324,7 @@ fn plugin_speaker<'a>(
 }
 
 struct Portraits {
-    actors: Value,
+    actors: SharedValue,
     by_face: HashMap<Face, Option<usize>>,
     face_labels: HashMap<Face, Option<String>>,
     dynamic_faces: HashSet<Face>,
@@ -370,7 +372,8 @@ fn record_label<K: Eq + std::hash::Hash>(
 }
 
 impl Portraits {
-    fn new(actors: Value) -> Self {
+    fn new(actors: impl Into<SharedValue>) -> Self {
+        let actors = actors.into();
         let picture_aliases = actors
             .as_array()
             .into_iter()
@@ -961,7 +964,7 @@ impl<'a> SceneIndex<'a> {
                     .strip_prefix("Map")
                     .is_some_and(|id| id.parse::<usize>().is_ok())
             {
-                if let Ok((data, _)) = load_data_file(&super::layout::data_path(game, &file)) {
+                if let Ok(data) = load_data_value_shared(&super::layout::data_path(game, &file)) {
                     observe(&data, file_kind);
                 }
             }

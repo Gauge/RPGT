@@ -1,4 +1,4 @@
-# Translation cache and packs
+# Translation cache
 
 ## Shared entries and game overrides
 
@@ -94,55 +94,12 @@ reader supports are preserved and reported.
 
 ## Translation packs
 
-> **Deprecated.** From 1.1 the [translation file](translation-file.md)
-> beside `Game.exe` is the translation, in both modes: to share it, copy it
-> next to the other copy's `Game.exe`, and RPGT takes it in when it scans
-> that game. The game page has no pack export or import any more.
-> `rpgt pack export` and `rpgt pack import` keep working, unchanged, for
-> one more release and are then removed.
+`.rpgmrt` packs are no longer supported, and RPGT does not read old `.rpgmrt` files (it never deletes them). To share a translation, copy the [translation file](translation-file.md) next to the other copy's `Game.exe`; RPGT takes it in when it scans that game.
 
-A `.rpgmrt` pack is UTF-8 JSON. JSON lets the tool share and inspect a single
-file using its existing serializer and requires no archive dependency.
+## Per-game resources
 
-- `manifest` has `version: 1`, `tool_version`, `source`, `target`, and a
-  `fingerprint`. The fingerprint holds the engine label, `title_hash`, and
-  `data_files`, a map from SHA-256 of each engine data filename to SHA-256 of
-  its bytes.
-- `translations` has the shared entries used by the game, keyed by source
-  hash, and `overrides` has the entries matching its locations and source
-  hashes. These carry the same provenance as the cache. In a pack, `t: null`
-  instructs the importer to keep the original at that hash or location.
-- `resources` has a hash-keyed `glossary` of translated terms, a hash-keyed
-  `character_sheet` with target names and optional character notes, and a
-  `policy` with the game's machine-readable sink rules if available. Imported
-  resources are kept under `state/` for the game and pair. Local values win
-  resource conflicts unless an imported pronoun entry has higher authority.
-  Policy rules travel for review, and the original game's locally supplied
-  policy controls injection. See [Characters and pronouns](characters.md).
-
-The local resource file uses `version: 1` and the same `resources` object.
+`state/pack-<game key>-<pair>.json` keeps each game's resources for one pair. It uses `version: 1` and a `resources` object: a hash-keyed `glossary` of translated terms, a hash-keyed `character_sheet` with target names and optional character notes, and a `policy` with the game's machine-readable sink rules if available. See [Characters and pronouns](characters.md).
 A sheet saved by the retired Quality pass may include a local `quality` object. Its `terms` map
 resolves sub-string terms by source hash, extraction location key, and UTF-8
-byte range. These anchors stay in the local file. Character notes include an
-optional `addresses_others` field. Resource merges preserve the
-previous file before replacing it.
-
-Packs carry translation answers, hashes, and translation settings. Game
-files, raw source fields, free-form policy evidence and unrelated cache
-entries stay on the originating machine.
-
-Packs are command line only:
-
-```
-rpgt pack export <game> <file.rpgmrt> [--lang <source>] [--target <target>]
-rpgt pack import <game> <file.rpgmrt> [--yes]
-```
-
-Export requires a new file outside the selected original. Import checks the
-format and asks before proceeding if the fingerprint differs. In the CLI,
-`--yes` confirms that import. Entries must match the current game's source
-hash and, for overrides, the location. Within each entry map, reviewed
-answers outrank Improved, legacy Quality and plain translations, and the local answer is kept on a tie.
-The existing pair file is backed up before the merge. The report counts covered occurrences and the number of
-entries added, replaced, kept, or skipped. Run **Translate** or **Inject** to
-apply the imported pair to the working copy.
+byte range. Character notes include an optional `addresses_others` field.
+Saving resources preserves the previous file before replacing it.

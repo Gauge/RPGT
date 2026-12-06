@@ -559,4 +559,24 @@ const expectedCsv = "\ufeffid,\"はい\"\r\nmsg,\"A long sentence.\"\r\n";
     new g.Bitmap().drawText("ポーション");
     assert.deepEqual(painted.splice(0), [["fill", "Potion"]]);
 }
+
+// ---- rpgmrt-loadtime.jsonl 1 MiB size cap ----
+{
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpgmrt-loadtime-cap-"));
+    try {
+        const log = LT.makeLog(fs, dir);
+        const pad = "x".repeat(4000);
+        for (let i = 0; i < 400; i++) {
+            log({ kind: "live", ops: i, labels: 0, skipped: 0, note: pad });
+        }
+        const file = path.join(dir, "rpgmrt-loadtime.jsonl");
+        const size = fs.statSync(file).size;
+        assert.ok(size > 0 && size <= 1024 * 1024, `expected 0 < size <= 1 MiB, got ${size}`);
+        const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+        assert.ok(lines.length < 400, "rows past 1 MiB must be dropped");
+        assert.equal(JSON.parse(lines[0]).ops, 0);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
 console.log("load-time runtime fixtures passed");

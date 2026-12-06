@@ -13,10 +13,7 @@
 
 use super::{data::dump_plugins_js, plugins::split};
 use crate::config::Settings;
-use crate::{
-    cache::TranslationCache, config::DEFAULT_TEXT_FIT_MIN_FONT_SIZE, detect::Game,
-    extract::Extraction,
-};
+use crate::{cache::TranslationCache, config::DEFAULT_TEXT_FIT_MIN_FONT_SIZE, detect::Game};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, fs, io, path::Path, sync::OnceLock};
@@ -599,7 +596,7 @@ pub(super) fn install_display(
     copy: &Path,
     cfg: &Settings,
     target: &str,
-    injected: Option<(Option<&TranslationCache>, &Extraction<'_>)>,
+    injected: Option<crate::engine::TextFitInput<'_>>,
 ) -> Result<String> {
     crate::workdir::guard_copy(copy, &game.path)?;
     let js = Path::new(&game.js_base);
@@ -613,7 +610,12 @@ pub(super) fn install_display(
     let substitute = backstop_enabled(cfg);
     let mut notes = Vec::new();
     let mut active = fit || injected.is_none();
-    if let Some((Some(cache), extraction)) = injected.filter(|_| substitute) {
+    if let Some(crate::engine::TextFitInput {
+        cache: Some(cache),
+        extraction,
+        lookahead: reused_lookahead,
+    }) = injected.as_ref().filter(|_| substitute)
+    {
         match seen_for_backstop(game, cache) {
             Ok(seen) => {
                 let extracted = extraction
@@ -622,11 +624,16 @@ pub(super) fn install_display(
                     .map(|(_, _, text)| text.as_str())
                     .chain(extraction.script_lits.iter().map(|lit| lit.value.as_str()))
                     .collect();
-                let actors =
-                    super::data::load_data_file(&super::layout::data_path(game, "Actors.json"))
-                        .ok()
-                        .and_then(|(data, _)| data.as_array().cloned())
-                        .unwrap_or_default();
+                let actors_cached = super::data::load_data_file_shared(&super::layout::data_path(
+                    game,
+                    "Actors.json",
+                ))
+                .ok();
+                let actors = actors_cached
+                    .as_ref()
+                    .and_then(|cached| cached.value.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let names = actors
                     .iter()
                     .filter_map(|actor| actor["name"].as_str())
@@ -634,19 +641,30 @@ pub(super) fn install_display(
                     .filter(|name| name.chars().filter(|ch| ch.is_alphabetic()).count() >= 2)
                     .collect();
                 // The lookahead pass's answers become rows here too.
-                let assets = game.assets();
-                let lookahead: BTreeSet<String> = super::lookahead::candidates(
-                    game,
-                    (&cache.source_lang, &cache.target_lang),
-                    &|text| extraction.seen.contains(text),
-                    assets.as_ref(),
-                )
-                .into_iter()
-                .map(|candidate| candidate.text)
-                // Names a script compares stay in the source language on
-                // disk; the backstop draws them translated.
-                .chain(extraction.backstop_names.iter().cloned())
-                .collect();
+                let lookahead: BTreeSet<String> = match reused_lookahead {
+                    Some(reused) => reused
+                        .iter()
+                        .cloned()
+                        // Names a script compares stay in the source language on
+                        // disk; the backstop draws them translated.
+                        .chain(extraction.backstop_names.iter().cloned())
+                        .collect(),
+                    None => {
+                        let assets = game.assets();
+                        super::lookahead::candidates(
+                            game,
+                            (&cache.source_lang, &cache.target_lang),
+                            &|text| extraction.seen.contains(text),
+                            assets.as_ref(),
+                        )
+                        .into_iter()
+                        .map(|candidate| candidate.text)
+                        // Names a script compares stay in the source language on
+                        // disk; the backstop draws them translated.
+                        .chain(extraction.backstop_names.iter().cloned())
+                        .collect()
+                    }
+                };
                 let mut table = backstop(&seen, &lookahead, &extracted, cache, &names);
                 let terms = engine_terms(&cache.source_lang, &cache.target_lang);
                 let engine = terms.as_ref().map_or(0, |terms| {

@@ -108,6 +108,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         self.pump(ctx);
+        crate::observe::set_compaction_paused(
+            !self.running.is_empty() || self.job.is_some() || self.auto_fix.is_some(),
+        );
         self.window.observe(ctx);
         #[cfg(any(debug_assertions, test))]
         screenshots::before_draw(self, ctx);
@@ -116,6 +119,7 @@ impl eframe::App for App {
             self.activity.poll(log, ctx);
         }
         self.draw(ctx);
+        self.update.cleanup_after_first_frame();
         #[cfg(any(debug_assertions, test))]
         screenshots::after_draw(self, ctx);
         self.frame_times.record(frame_start.elapsed());
@@ -131,6 +135,7 @@ impl eframe::App for App {
         reason = "Shutdown drains copy work after the last frame"
     )]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.update.cancel_on_exit();
         if let Some(cancel) = &self.cancel {
             cancel();
         }
@@ -220,6 +225,7 @@ impl App {
                     });
             });
         self.draw_activity(ctx, body);
+        self.draw_update_notice(ctx, body);
         self.setup_overlay(ctx);
         self.system_overlays(ctx);
         self.licence_overlay(ctx);
@@ -236,6 +242,36 @@ impl App {
                 self.refresh_models();
             }
             ctx.request_repaint();
+        }
+    }
+
+    fn draw_update_notice(&mut self, ctx: &egui::Context, body: egui::Rect) {
+        let busy = self.restart_busy();
+        let tx = self.tx.clone();
+        let mut logs = Vec::new();
+        self.update.draw(
+            ctx,
+            body,
+            busy,
+            &mut |url| {
+                let target = url.to_owned();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = reveal_path(Path::new(&target)) {
+                        let _ = tx.send(Msg::SettingsProblem(i18n::tr_args(
+                            "system-check-open-error",
+                            &[
+                                ("target", target.into()),
+                                ("error", error.to_string().into()),
+                            ],
+                        )));
+                    }
+                });
+            },
+            &mut |line| logs.push(line.to_owned()),
+        );
+        for line in logs {
+            self.push_log(&line);
         }
     }
 

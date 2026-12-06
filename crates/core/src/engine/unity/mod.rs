@@ -20,6 +20,7 @@ use anyhow::{ensure, Result};
 use rpgt_unity::{packages, Refusal};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(super) struct Unity;
 pub(super) static ENGINE: Unity = Unity;
@@ -198,17 +199,35 @@ pub(crate) fn too_little_source_text(lines: &[String]) -> bool {
 
 pub(crate) struct Scan {
     seen: Vec<(usize, String)>,
-    shipped: Option<shipped::Snapshot>,
+    shipped: Option<Arc<shipped::Snapshot>>,
     legacy_edits: std::collections::HashMap<String, usize>,
+    prechecked: bool,
 }
 
 impl Scan {
     pub(crate) fn load(game: &Game, cfg: &Settings) -> Result<Self> {
+        let shipped = shipped::read(&game.path)?;
+        Self::with_shipped(game, cfg, shipped)
+    }
+
+    pub(crate) fn from_snapshot(
+        game: &Game,
+        cfg: &Settings,
+        snapshot: Arc<shipped::Snapshot>,
+    ) -> Result<Self> {
+        Self::with_shipped(game, cfg, Some(snapshot))
+    }
+
+    fn with_shipped(
+        game: &Game,
+        cfg: &Settings,
+        shipped: Option<Arc<shipped::Snapshot>>,
+    ) -> Result<Self> {
         let seen: Vec<_> = lines::read(&game.path)?.into_iter().enumerate().collect();
         use crate::lang::selection as language;
         let source = language::effective_source_language(cfg, None, &game.path)?;
         let target = language::target_language(cfg);
-        let shipped = shipped::read(&game.path)?.filter(|record| {
+        let shipped = shipped.filter(|record| {
             language::same_language(&target, &record.target)
                 && source.as_ref().is_none_or(|source| {
                     record
@@ -245,7 +264,12 @@ impl Scan {
             seen,
             shipped,
             legacy_edits,
+            prechecked: false,
         })
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Arc<shipped::Snapshot>> {
+        self.shipped.clone()
     }
 
     /// Live requests have already been appended to the seen list. Their
@@ -260,7 +284,19 @@ impl Scan {
             seen,
             shipped: None,
             legacy_edits: Default::default(),
+            prechecked: false,
         })
+    }
+
+    /// Build a live scan from already-known `(index, raw)` pairs held in memory
+    /// by the play session worker, avoiding a second read of `lines.json`.
+    pub(crate) fn from_seen(seen: Vec<(usize, String)>) -> Self {
+        Self {
+            seen,
+            shipped: None,
+            legacy_edits: Default::default(),
+            prechecked: true,
+        }
     }
 
     pub(crate) fn shipped_source(&self) -> Option<&str> {
@@ -269,7 +305,7 @@ impl Scan {
 
     pub(crate) fn has_unselected_tables(&self) -> bool {
         self.shipped
-            .as_ref()
+            .as_deref()
             .is_some_and(shipped::Snapshot::has_unselected_tables)
     }
 }
@@ -321,6 +357,10 @@ impl ScanCfg for Scan {
     }
 
     fn finish_scan(&self, _game: &Game, _ex: &mut Extraction) {}
+
+    fn already_checked(&self) -> bool {
+        self.prechecked
+    }
 }
 
 struct NoAssets;

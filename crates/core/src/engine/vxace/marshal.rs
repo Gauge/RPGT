@@ -65,6 +65,7 @@ pub(crate) enum Node {
     },
 }
 
+#[derive(Clone)]
 pub(crate) struct Doc {
     nodes: Vec<Node>,
     /// Instance variables stored with `I`, by the node they follow.

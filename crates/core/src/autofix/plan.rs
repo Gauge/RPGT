@@ -117,6 +117,15 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Distinct candidate source lines for `items`, for scoping location
+    /// assessment to just this batch.
+    pub(crate) fn candidate_sources(&self, items: &[Item]) -> HashSet<String> {
+        items
+            .iter()
+            .filter_map(|item| self.kind_of(item).source().map(str::to_owned))
+            .collect()
+    }
+
     pub(crate) fn select<'b>(
         &self,
         items: &'b [Item],
@@ -251,10 +260,22 @@ pub(crate) fn locations<'a>(
     cache: &TranslationCache,
     (src, tgt): (&str, &str),
 ) -> HashMap<&'a str, (bool, bool)> {
-    let resources = crate::characters::keep_resources(game, (src, tgt)).ok();
+    locations_for(game, scan, cache, (src, tgt), None)
+}
+
+/// Location checks scoped to `only` when `Some`, reusing the scan's cached
+/// resource file.
+pub(crate) fn locations_for<'a>(
+    game: &crate::detect::Game,
+    scan: &'a Scan,
+    cache: &TranslationCache,
+    (src, tgt): (&str, &str),
+    only: Option<&HashSet<String>>,
+) -> HashMap<&'a str, (bool, bool)> {
+    let resources = scan.resource_file(game, (src, tgt)).ok();
     let terms = resources
         .as_ref()
-        .map(crate::characters::kept_names)
+        .map(|(_, file)| crate::characters::kept_names(file))
         .unwrap_or_default();
-    pipeline::assess_locations(cache, &scan.ex, &terms)
+    pipeline::assess_locations_for(cache, &scan.ex, &terms, only)
 }

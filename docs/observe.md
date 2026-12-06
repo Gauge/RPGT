@@ -171,8 +171,13 @@ game's hand-written policy when present. See
 ## Local files
 
 - `observe/coverage/<game-key>/<pair>/session-*.json` stores the version 1
-  measurement and diagnostic text digests for each session. Its companion
+  measurement and diagnostic text digests for each session (plus an optional
+  `compacted: 1` marker once compacted; older builds ignore it). Its companion
   JSONL holds the captured snapshots used for provenance in the report.
+  Finished sessions that have not been compacted are compacted in the
+  background at app start and when a play session ends, dropping pure liveness
+  beats and consecutive identical snapshots only after verifying identical
+  reader results.
   The game key comes from the canonical path of the original. `queue.json`
   stores version 1 pending source digests for the same game and pair.
 - The working-copy `rpgmrt-observe.jsonl`, per-session snapshot history, and

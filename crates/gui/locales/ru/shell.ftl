@@ -156,3 +156,22 @@ game-sections-short-thousands = { $value } тыс.
 game-sections-queued = в очереди: { $formatted }
 game-sections-failed = с ошибкой: { $formatted }
 game-sections-queued-and-failed = в очереди: { $queued_formatted } · с ошибкой: { $failed_formatted }
+
+# Update notice and settings
+update-available-title = Доступен RPGT { $version }
+update-available-subtitle = Установлена версия { $current }
+update-action-install = Установить
+update-action-later = Позже
+update-action-whats-new = Что нового
+update-downloading-title = Загрузка RPGT { $version }…
+update-downloading-progress = { $received } из { $total } МБ
+update-downloading-progress-unknown = { $received } МБ
+update-ready-title = RPGT { $version } готов
+update-ready-subtitle = Перезапустите для завершения. Ваши игры, настройки и переводы останутся на месте.
+update-ready-subtitle-busy = Перезапустите для завершения.
+update-action-restart-now = Перезапустить сейчас
+update-action-on-next-start = При следующем запуске
+update-busy-tooltip = Сначала завершите или остановите запущенную игру и перевод
+update-cant-self-update-subtitle = RPGT не может обновить свою папку здесь.
+update-action-open-download-page = Открыть страницу загрузки
+settings-updates-check = Проверять обновления при запуске

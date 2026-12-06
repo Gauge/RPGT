@@ -95,7 +95,7 @@ ahead of a batch whose answers its prompt uses. The log shows a line such
 as `Playing: entered map 3; 12 batches moved forward`. Text that only a
 script builds while the game runs is not affected.
 
-The plugin picks up new answers every 2.5 seconds. Text drawn after that
+The plugin picks up new answers every 0.5 seconds. Text drawn after that
 uses them. Text already on screen is redrawn after the poll that brings
 its answer, without the player pressing anything:
 - **The message window.** The page the player is on is drawn again in the
@@ -163,13 +163,22 @@ extracted line. Text that matches nothing extracted is a runtime-only line.
 - on entering a map, that map's untranslated lines, before anything is seen.
 
 **Ready before you need it.** With a Self Host translator, the model
-starts loading in the background as soon as the game launches, when this PC
+starts loading in the background as soon as you press Play, when this PC
 can run the game and the model together (the same rule as the default
 below). On the desktop RTX 5080 Index-Translate 2B is ready about 20 s after
 launch, usually before the first map.
 
-**How it translates.** One background job at a time, in batches of about two
-seconds or eight lines, with the selected model. A line is judged answered
+**How it translates.** One background job at a time, sized to the model's
+slots (from the profile's expected slot count before the server reports them)
+and request limits, taking up to four waves from a queued backlog with
+continuous slot refill so fast lines never wait behind a slow line. A seen
+line on a one-line model goes immediately without coalescing, while a
+background trickle waits two seconds (or fills a wave) and a batched seen
+trickle waits about 0.3 seconds. If the player sees a new untranslated line
+while a multi-wave background round is running, the round stops dispatching
+unstarted waves, returns them to the queue unchanged, and starts the newly
+seen line once the active wave finishes (within about one batch time). Every
+answer is published as soon as it is checked. A line is judged answered
 by the same checks Translate uses for that line; every other queued line is
 asked. Lines that failed before (a
 partial or unusable answer in the cache, or a recorded failure) are asked

@@ -32,8 +32,16 @@ human references ([experiment, November 2026](records-2026-11.md#translation-har
    each batch within a scene. Independent batches can overlap, including two
    batches in the same scene when their prompts only use source text and saved
    metadata. If a batch's speaker or terminology would use a name translated
-   by an earlier batch, it waits for that batch to publish. Results reach the
-   cache and live table in scan order, even when a later request finishes first.
+   by an earlier batch, it waits for that batch to publish; while it waits,
+   dispatch looks ahead up to 64 batches for independent work whose reads
+   conflict with neither active nor earlier undispatched batches. Results
+   reach the cache and live table in scan order, even when a later request
+   finishes first. A run reuses a bounded worker pool and a shared loopback
+   HTTP agent for Self Host calls; batch splits and per-row retries share that
+   pool up to the current dispatch width. Self Host starts at its hardware-sized
+   slot count and steps down only on errors, memory pressure, or a lower
+   managed slot limit; external endpoints probe adaptively using output
+   characters per second.
    See [managed slot sizing](local-hosting.md#server-lifecycle) and [endpoint
    overrides](configuration.md#expert-translation-overrides) for each backend.
 2. **Output length cap: adopted** (2026-11-21), narrowly:
@@ -42,7 +50,8 @@ human references ([experiment, November 2026](records-2026-11.md#translation-har
    - **Size:** 4 × the source line's tokens + 64, with a floor of 96.
    - **Hitting the cap means a loop, not a translation.** The truncated answer is
      never kept or written. The line is retried once with settings that
-     discourage repetition (e.g. a repetition penalty). If it loops again, it is
+     discourage repetition (e.g. a repetition penalty), running on the same
+     shared worker pool as other retries and splits. If it loops again, it is
      marked failed with "model repeated itself", which the activity log shows.
    - **Enabled only after the experiment's data confirms the multiplier:** no
      legitimate answer may come near 4 × + 64. If any does, raise the multiplier

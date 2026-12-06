@@ -94,6 +94,29 @@ pub(super) fn map_display(file: &str, path: &[Seg]) -> Option<bool> {
     Some(matches!(path, [Seg::Key(key)] if key == "displayName"))
 }
 
+/// Subtrees that are proven by the shipped MV/MZ data schemas never to hold
+/// display text, event command lists, or damage formulas. Skipping them in
+/// `walk_any` avoids traversing millions of numeric tile IDs in `Map*.json`
+/// `"data"` arrays and large animation/tileset tables.
+pub(super) fn skip_subtree(file: &str, path: &[Seg]) -> bool {
+    if map_display(file, &[]).is_some() {
+        return matches!(
+            path,
+            [Seg::Key(key)] if matches!(key.as_str(), "data" | "encounterList")
+        );
+    }
+    match stemify(file) {
+        "Tilesets" => matches!(path, [Seg::Idx(_), Seg::Key(key)] if key == "flags"),
+        "Animations" => {
+            matches!(path, [Seg::Idx(_), Seg::Key(key)] if matches!(key.as_str(), "frames" | "timings"))
+        }
+        "System" => {
+            matches!(path, [Seg::Key(key)] if matches!(key.as_str(), "switches" | "variables"))
+        }
+        _ => false,
+    }
+}
+
 /// Shipped database fields read as display text by Game_Actor, Window_Base
 /// and Window_BattleLog in MV/MZ. A recognized database never treats a
 /// filename, ID or metadata value as prose just because it contains letters.

@@ -588,6 +588,7 @@ fn source_locale_filters_unity_and_i2_tables() {
         report: Report::default(),
         remaining: OUTPUT_BYTES_BY_TIER,
         next_order: 0,
+        staging: None,
     };
     let file = Arc::new(FileLocation {
         file: "resources.assets".into(),
@@ -616,15 +617,20 @@ fn source_locale_filters_unity_and_i2_tables() {
     );
     assert_eq!(scan.lines.len(), 3);
     assert_eq!(
-        scan.lines["On/Off"].origins.first().unwrap().source,
+        scan.lines["On/Off"].origins.first().unwrap().1.source,
         Source::TextMeshPro
     );
     assert_eq!(
-        scan.lines["اتبعني."].origins.first().unwrap().source,
+        scan.lines["اتبعني."].origins.first().unwrap().1.source,
         Source::UnityLocalization
     );
     assert_eq!(
-        scan.lines["تفضل بالدخول."].origins.first().unwrap().source,
+        scan.lines["تفضل بالدخول."]
+            .origins
+            .first()
+            .unwrap()
+            .1
+            .source,
         Source::I2Localization
     );
 }
@@ -1170,6 +1176,7 @@ fn earlier_plain_text_cannot_exhaust_the_ordered_ui_budget() {
         report: Default::default(),
         remaining: OUTPUT_BYTES_BY_TIER,
         next_order: 0,
+        staging: None,
     };
     scan.remaining[4] = 0;
     assert_eq!(
@@ -1322,4 +1329,141 @@ fn a_locale_suffix_next_to_a_matching_stem_is_not_a_metadata_id() {
         ["Let's go.", "Gerbang lama", "Please enter.", "North gate"]
     );
     assert_eq!(scan(None), ["Gerbang lama"]);
+}
+
+#[test]
+fn staged_scan_matches_direct_locale_scan_for_all_table_kinds() {
+    use super::format::type_tree::{TypeField, TypeValue};
+    use super::strings::ObjectText;
+    use super::{read_game_staged_until, FileLocation, Scan};
+    use std::sync::Arc;
+
+    // File-based test covering CSV locale tables, JSON locale objects,
+    // JSON `"locale"` objects, paired localized fields, and overlapping
+    // non-table text.
+    let folder = tempfile::tempdir().unwrap();
+    let dialogue = r#"["扉を開けてください。","一緒に村へ帰りましょう。","共通の台詞です。"]"#;
+    let csv = "key,en,ja\na,Hidden English,あなたの出番です。\nb,Shared line.,共通の台詞です。";
+    let loc_json = r#"{"en":"English greeting.","ja":"こんにちは、旅人さん。"}"#;
+    let single_ja = r#"{"locale":"ja","lines":["古い地図を見つけた。"]}"#;
+    let single_en = r#"{"locale":"en","lines":["Found an old map."]}"#;
+    let paired = r#"{"dialogue-id":"Ayo kita berangkat.","dialogue-en":"Let's go.","dialogue-ja":"出発しましょう。","name":"Gerbang lama"}"#;
+    fs::write(
+        folder.path().join("resources.assets"),
+        serialized(
+            22,
+            "2022.3.62f1",
+            &[(49, &[])],
+            &[
+                (1, 0, asset("scene.json", dialogue)),
+                (2, 0, asset("table.csv", csv)),
+                (3, 0, asset("loc.json", loc_json)),
+                (4, 0, asset("ja.json", single_ja)),
+                (5, 0, asset("en.json", single_en)),
+                (6, 0, asset("paired.json", paired)),
+            ],
+            None,
+        ),
+    )
+    .unwrap();
+
+    for selected in ["ja", "en"] {
+        let direct = read_game(folder.path(), options(Some(selected)));
+        let staged = read_game_staged_until(folder.path(), options(None), &|| false);
+        assert!(!staged.tables_limited());
+        // Before finishing, staged.report() holds only non-table lines (matching pass 1).
+        let pass1 = read_game(folder.path(), options(None));
+        assert_eq!(staged.report().lines, pass1.lines);
+        assert_eq!(staged.report().locales, pass1.locales);
+        let finished = staged.finish(Some(selected), None, &|_| true);
+        assert_eq!(finished.lines, direct.lines, "locale={selected}");
+        assert_eq!(finished.locales, direct.locales, "locale={selected}");
+        assert_eq!(finished.issues, direct.issues, "locale={selected}");
+        assert_eq!(
+            finished.hit_limit(),
+            direct.hit_limit(),
+            "locale={selected}"
+        );
+    }
+
+    // Object-level test covering Unity StringTable and I2.Loc tables.
+    let object = |fields: Vec<(&str, TypeValue)>| {
+        TypeValue::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| TypeField {
+                    name: name.into(),
+                    value,
+                })
+                .collect(),
+        )
+    };
+    let string = |text: &str| TypeValue::String(text.to_owned());
+    let array = TypeValue::Array;
+    let table = |tag, line| {
+        object(vec![
+            ("m_LocaleId", object(vec![("m_Code", string(tag))])),
+            (
+                "m_TableData",
+                array(vec![object(vec![("m_Localized", string(line))])]),
+            ),
+        ])
+    };
+    let i2 = object(vec![(
+        "mSource",
+        object(vec![
+            (
+                "mLanguages",
+                array(vec![
+                    object(vec![("Code", string("en"))]),
+                    object(vec![("Code", string("ja"))]),
+                ]),
+            ),
+            (
+                "mTerms",
+                array(vec![object(vec![
+                    ("Term", string("greeting")),
+                    (
+                        "Languages",
+                        array(vec![string("Welcome back."), string("おかえりなさい。")]),
+                    ),
+                ])]),
+            ),
+        ]),
+    )]);
+    let file = Arc::new(FileLocation {
+        file: "resources.assets".into(),
+        entry: None,
+    });
+    let run_objects = |stage: bool, locale: Option<&str>| {
+        let mut scan = Scan::new(options(locale), &|| false, stage);
+        let mut object_text = ObjectText {
+            scan: &mut scan,
+            file: &file,
+            id: 1,
+        };
+        object_text.script(
+            &table("ja", "ここが入口です。"),
+            Some(("UnityEngine.Localization.Tables", "StringTable")),
+        );
+        object_text.script(
+            &table("en", "This is the entrance."),
+            Some(("UnityEngine.Localization.Tables", "StringTable")),
+        );
+        object_text.script(&i2, Some(("I2.Loc", "LanguageSourceAsset")));
+        let staging = scan.staging.take().unwrap_or_default();
+        let (report, line_orders) = scan.into_report();
+        super::StagedReport {
+            report,
+            line_orders,
+            staging,
+        }
+    };
+    for selected in ["ja", "en"] {
+        let direct = run_objects(false, Some(selected)).into_report();
+        let finished = run_objects(true, None).finish(Some(selected), None, &|_| true);
+        assert_eq!(finished.lines, direct.lines, "object locale={selected}");
+        assert_eq!(finished.locales, direct.locales, "object locale={selected}");
+        assert_eq!(finished.issues, direct.issues, "object locale={selected}");
+    }
 }

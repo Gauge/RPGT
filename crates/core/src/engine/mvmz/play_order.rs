@@ -7,7 +7,7 @@
 //! commands and scripts are not followed. Anything missing or unreadable
 //! returns `None`, and the caller keeps its existing order.
 
-use super::data::load_data_file;
+use super::data::{load_data_value_shared, SharedValue};
 use crate::detect::Game;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -31,7 +31,7 @@ impl PlayOrder {
             return None;
         }
         let data = game.path.join(&game.data_base);
-        let ace_files = ace.then(|| crate::engine::vxace::data_names(&game.path));
+        let ace_files = ace.then(|| crate::engine::vxace::data_names_shared(&game.path));
         let exists = |stem: &str| match ace_files.as_ref() {
             Some(files) => files
                 .iter()
@@ -40,7 +40,9 @@ impl PlayOrder {
         };
         let read = |stem: &str| {
             if ace {
-                crate::engine::vxace::json_at(&data.join(format!("{stem}.rvdata2"))).ok()
+                crate::engine::vxace::json_at_shared(&data.join(format!("{stem}.rvdata2")))
+                    .ok()
+                    .map(SharedValue::Foreign)
             } else {
                 read(&data, stem)
             }
@@ -99,7 +101,9 @@ pub(crate) fn neighbours(game: &Game, id: usize) -> Vec<usize> {
     let data = game.path.join(&game.data_base);
     let stem = format!("Map{id:03}");
     let map = if game.engine == crate::engine::EngineKind::VxAce {
-        crate::engine::vxace::json_at(&data.join(format!("{stem}.rvdata2"))).ok()
+        crate::engine::vxace::json_at_shared(&data.join(format!("{stem}.rvdata2")))
+            .ok()
+            .map(SharedValue::Foreign)
     } else {
         read(&data, &stem)
     };
@@ -119,7 +123,9 @@ pub(crate) fn map_place(game: &Game, id: usize) -> Option<String> {
     let ace = game.engine == crate::engine::EngineKind::VxAce;
     let read = |stem: &str| {
         if ace {
-            crate::engine::vxace::json_at(&data.join(format!("{stem}.rvdata2"))).ok()
+            crate::engine::vxace::json_at_shared(&data.join(format!("{stem}.rvdata2")))
+                .ok()
+                .map(SharedValue::Foreign)
         } else {
             read(&data, stem)
         }
@@ -147,14 +153,14 @@ fn exists(data: &Path, stem: &str) -> bool {
     data.join(format!("{stem}.json")).exists() || data.join(format!("{stem}.js")).exists()
 }
 
-fn read(data: &Path, stem: &str) -> Option<Value> {
+fn read(data: &Path, stem: &str) -> Option<SharedValue> {
     let json = data.join(format!("{stem}.json"));
     let path = if json.exists() {
         json
     } else {
         data.join(format!("{stem}.js"))
     };
-    load_data_file(&path).ok().map(|(value, _)| value)
+    load_data_value_shared(&path).ok()
 }
 
 /// Direct-ID Transfer Player targets in event, page and command order.

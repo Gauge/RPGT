@@ -17,7 +17,7 @@ mod observer;
 pub(crate) mod play_events;
 pub(crate) mod play_order;
 mod plugins;
-mod plugins_meta;
+pub(crate) mod plugins_meta;
 pub(crate) mod resolve;
 pub(crate) mod retired_patches;
 mod scan;
@@ -38,7 +38,6 @@ use super::{AssetIndex, DataAdapter, FileEdits, RuntimeAdapter, RuntimeTranslati
 use crate::cache::TranslationCache;
 use crate::config::Settings;
 use crate::detect::Game;
-use crate::extract::Extraction;
 use anyhow::Result;
 use std::path::{Component::Normal, Path};
 
@@ -210,10 +209,10 @@ impl RuntimeAdapter for MvMzRuntime {
         copy: &Path,
         cfg: &Settings,
         target: &str,
-        injected: Option<(Option<&TranslationCache>, &Extraction<'_>)>,
+        injected: Option<crate::engine::TextFitInput<'_>>,
     ) -> Result<String> {
-        if let Some((cache, _)) = injected {
-            boot_guard::install_diagnostic_text(game, copy, target, cache)?;
+        if let Some(input) = &injected {
+            boot_guard::install_diagnostic_text(game, copy, target, input.cache)?;
         }
         textfit::install_display(game, copy, cfg, target, injected)
     }

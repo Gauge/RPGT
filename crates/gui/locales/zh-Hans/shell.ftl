@@ -141,3 +141,22 @@ game-sections-short-thousands = { $value }k
 game-sections-queued = { $formatted } 排队中
 game-sections-failed = { $formatted } 失败
 game-sections-queued-and-failed = { $queued_formatted } 排队中 · { $failed_formatted } 失败
+
+# Update notice and settings
+update-available-title = RPGT { $version } 可用
+update-available-subtitle = 当前版本：{ $current }
+update-action-install = 安装
+update-action-later = 稍后
+update-action-whats-new = 更新内容
+update-downloading-title = 正在下载 RPGT { $version }…
+update-downloading-progress = { $received } / { $total } MB
+update-downloading-progress-unknown = { $received } MB
+update-ready-title = RPGT { $version } 已就绪
+update-ready-subtitle = 重启以完成更新。游戏、设置和翻译都会保持不变。
+update-ready-subtitle-busy = 重启以完成更新。
+update-action-restart-now = 立即重启
+update-action-on-next-start = 下次启动时
+update-busy-tooltip = 请先完成或停止正在运行的游戏和翻译
+update-cant-self-update-subtitle = RPGT 无法在此位置更新自身文件夹。
+update-action-open-download-page = 打开下载页
+settings-updates-check = 启动时检查更新

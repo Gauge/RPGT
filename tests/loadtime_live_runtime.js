@@ -201,4 +201,90 @@ for (const kind of ["MV", "MZ"]) {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
-console.log("load-time live fixtures passed");
+
+// Live poll cadence: RPGMrtLoadTime.js watches every 500 ms, picks up a new
+// answer within 600 ms, and does no file read when nothing changed.
+{
+    const vm = require("vm");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rpgt-lt-poll-"));
+    const file = path.join(dir, "rpgmrt-translation.japanese-english.json");
+    fs.writeFileSync(file, JSON.stringify(translation));
+    const { g } = makeEngine(files, "MZ");
+    g.PluginManager = {
+        parameters(name) {
+            if (name !== "RPGMrtLoadTime") return {};
+            return {
+                file,
+                name: path.basename(file),
+                ranges: JSON.stringify(sourceRanges),
+                mode: "load_time",
+            };
+        },
+    };
+    let stats = 0;
+    let reads = 0;
+    const wrappedFs = {
+        ...fs,
+        statSync(target) {
+            if (target === file) stats++;
+            return fs.statSync(target);
+        },
+        readFileSync(target, enc) {
+            if (target === file) reads++;
+            return fs.readFileSync(target, enc);
+        },
+    };
+    const timers = [];
+    g.require = (name) => {
+        if (name === "fs") return wrappedFs;
+        return require(name);
+    };
+    g.process = { cwd: () => dir };
+    g.console = console;
+    g.setInterval = (cb, ms) => {
+        assert.equal(ms, 500, "load-time live watcher must poll every 500 ms");
+        const id = setInterval(cb, ms);
+        timers.push(id);
+        return id;
+    };
+    g.clearInterval = clearInterval;
+    g.window = g;
+    const source = fs.readFileSync(path.join(__dirname, "..", "assets", "RPGMrtLoadTime.js"), "utf8");
+    vm.runInNewContext(source, g);
+    assert.equal(timers.length, 1, "load-time plugin must register its 500 ms live watcher");
+    g.DataManager.loadDataFile("$dataItems", "Items.json");
+    assert.equal(g.$dataItems[2].description, "魔力を回復する");
+
+    const started = Date.now();
+    const temp = file + ".tmp";
+    fs.writeFileSync(temp, JSON.stringify(next));
+    fs.renameSync(temp, file);
+    (async () => {
+        try {
+            let pickedUpAt = null;
+            while (Date.now() - started < 2000) {
+                if (g.$dataItems[2].description === "Restores mana.") {
+                    pickedUpAt = Date.now() - started;
+                    break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            assert.ok(
+                pickedUpAt !== null && pickedUpAt <= 600,
+                "load-time live answer must be picked up within 600 ms, took " + pickedUpAt + " ms"
+            );
+            const readsAfter = reads;
+            const statsBeforeQuiet = stats;
+            await new Promise((resolve) => setTimeout(resolve, 650));
+            assert.ok(stats > statsBeforeQuiet, "unchanged poll must still stat");
+            assert.equal(reads, readsAfter, "unchanged poll must not read the translation file");
+            console.log("load-time live fixtures passed");
+        } finally {
+            for (const id of timers) clearInterval(id);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+}

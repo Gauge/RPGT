@@ -146,3 +146,22 @@ game-sections-short-thousands = { $value }k
 game-sections-queued = { $formatted } queued
 game-sections-failed = { $formatted } failed
 game-sections-queued-and-failed = { $queued_formatted } queued · { $failed_formatted } failed
+
+# Update notice and settings
+update-available-title = RPGT { $version } is available
+update-available-subtitle = You have { $current }
+update-action-install = Install
+update-action-later = Later
+update-action-whats-new = What's new
+update-downloading-title = Downloading RPGT { $version }…
+update-downloading-progress = { $received } of { $total } MB
+update-downloading-progress-unknown = { $received } MB
+update-ready-title = RPGT { $version } is ready
+update-ready-subtitle = Restart to finish. Your games, settings and translations stay as they are.
+update-ready-subtitle-busy = Restart to finish.
+update-action-restart-now = Restart now
+update-action-on-next-start = On next start
+update-busy-tooltip = Finish or stop the running game and translation first
+update-cant-self-update-subtitle = RPGT can't update its own folder here.
+update-action-open-download-page = Open download page
+settings-updates-check = Check for updates at start-up

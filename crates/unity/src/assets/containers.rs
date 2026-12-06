@@ -111,6 +111,7 @@ pub(super) fn input_stamp(root: &Path) -> io::Result<String> {
         report: Default::default(),
         remaining: [0; 5],
         next_order: 0,
+        staging: None,
     };
     let mut dirs = HashSet::new();
     let mut discovery = Discovery {

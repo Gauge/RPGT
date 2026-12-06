@@ -3,7 +3,6 @@
 //! Ruby in Script commands) is never offered.
 
 use super::marshal::{Doc, Id};
-use super::read_data;
 use crate::detect::Game;
 use crate::extract::{Extraction, Seg};
 use std::collections::BTreeMap;
@@ -236,7 +235,7 @@ fn walk(
     ex: &mut Extraction,
     categories: Option<&mut BTreeMap<Category, usize>>,
 ) {
-    let doc = match read_data(&game.path, file).and_then(|bytes| Doc::parse(&bytes)) {
+    let doc = match super::load_doc_shared(&game.path, file) {
         Ok(doc) => doc,
         Err(error) => {
             eprintln!("  {file}: not read: {error:#}");
@@ -285,7 +284,7 @@ pub(super) fn glossary(game: &Game) -> Vec<String> {
         "Weapons.rvdata2",
         "Armors.rvdata2",
     ] {
-        let Ok(doc) = read_data(&game.path, file).and_then(|bytes| Doc::parse(&bytes)) else {
+        let Ok(doc) = super::load_doc_shared(&game.path, file) else {
             continue;
         };
         for &record in doc.items(doc.root()) {

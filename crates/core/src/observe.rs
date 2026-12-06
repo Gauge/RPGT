@@ -17,12 +17,19 @@ use crate::rpgmaker::text_key as string_key;
 use crate::workdir;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+mod compact;
+pub use compact::{
+    compact_all_in_background, compact_coverage_root, set_compaction_paused, CompactionReport,
+    GameCompactionReport,
+};
 
 /// Byte-substring search (std has no `find` on slices).
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -403,14 +410,15 @@ struct CoverageContext {
 
 impl CoverageContext {
     fn new(game: &Game, cfg: &Settings, src: &str, tgt: &str) -> Result<Self> {
-        let scan = crate::engine::scan_cfg(cfg, game)?;
+        let paired = crate::pipeline::scan_memo::paired_settings(cfg, &game.path, src, tgt);
+        let scan = crate::engine::scan_cfg(&paired, game)?;
         let assets = game.assets();
         let ex = crate::extract::extract(game, scan.as_ref(), assets.as_ref())?;
         let cache = (!src.is_empty())
             .then(|| crate::cache::TranslationCache::for_game(&game.path, src, tgt))
             .transpose()?;
         let mut context = Self {
-            backstop_enabled: crate::engine::mvmz::textfit::backstop_enabled(cfg),
+            backstop_enabled: crate::engine::mvmz::textfit::backstop_enabled(&paired),
             areas: crate::engine::mvmz::areas::Areas::new(
                 game,
                 ex.locations
@@ -420,15 +428,21 @@ impl CoverageContext {
             ..Self::default()
         };
         // The lookahead pass's candidates join the area the code ties
-        // them to, unless the cache already answers them.
-        if context.backstop_enabled && !src.is_empty() {
+        // them to, unless the cache already answers them. Keep the full list
+        // for Scan::lookahead so the first Auto fix round never recomputes it.
+        let mut lookahead_candidates = None;
+        if context.backstop_enabled
+            && !src.is_empty()
+            && game.engine.caps().text_fit == crate::engine::TextFitMode::Runtime
+        {
             let seen = &ex.seen;
-            for candidate in crate::engine::mvmz::lookahead::candidates(
+            let candidates = crate::engine::mvmz::lookahead::candidates(
                 game,
                 (src, tgt),
                 &|text| seen.contains(text),
                 assets.as_ref(),
-            ) {
+            );
+            for candidate in &candidates {
                 let answered = cache.as_ref().is_some_and(|cache| {
                     crate::engine::mvmz::textfit::assess_runtime(
                         cache.get_with_meta(&candidate.text),
@@ -436,10 +450,13 @@ impl CoverageContext {
                     )
                     .0
                 });
-                if let Some(area) = candidate.area.filter(|_| !answered) {
-                    context.areas.add_candidates(area, [candidate.text]);
+                if let Some(area) = candidate.area.as_ref().filter(|_| !answered) {
+                    context
+                        .areas
+                        .add_candidates(area.clone(), [candidate.text.clone()]);
                 }
             }
+            lookahead_candidates = Some(candidates);
         }
         let flags = if let Some(cache) = &cache {
             let resources = crate::characters::keep_resources(game, (src, tgt))?;
@@ -502,13 +519,14 @@ impl CoverageContext {
             }
         }
         context.cache = cache;
-        let mut paired = cfg.clone();
-        paired.insert("source_language".into(), src.into());
-        paired.insert("target_language".into(), tgt.into());
-        context.scan = Some(std::sync::Arc::new(crate::pipeline::scan_memo::Scan::new(
+        let scan = crate::pipeline::scan_memo::Scan::new(
             crate::pipeline::scan_memo::fingerprint(game, &paired),
             ex.detached(),
-        )));
+        );
+        if let Some(candidates) = lookahead_candidates {
+            scan.seed_lookahead(candidates);
+        }
+        context.scan = Some(std::sync::Arc::new(scan));
         Ok(context)
     }
 
@@ -909,6 +927,7 @@ type DrawSlot = (u64, String, Option<u64>, i64, i64);
 #[derive(Debug, Default)]
 pub(crate) struct DrawRuns {
     frame: u64,
+    last_tick: Option<u64>,
     scene: String,
     scene_epoch: u64,
     slots: HashMap<DrawSlot, (u64, String)>,
@@ -929,6 +948,20 @@ struct GlyphRow {
 }
 
 impl DrawRuns {
+    /// Advance the logical flush clock. When the plugin's monotonic `tick` is
+    /// present, advance by the elapsed flush count so slots age identically
+    /// whether quiet flushes were skipped or recorded. Fall back to counting
+    /// snapshots when `tick` is absent or goes backwards (legacy feeds, restarts).
+    fn advance_frame(&mut self, tick: Option<u64>) -> u64 {
+        let step = match (self.last_tick, tick) {
+            (Some(prev), Some(curr)) if curr > prev => curr - prev,
+            _ => 1,
+        };
+        self.last_tick = tick;
+        self.frame = self.frame.saturating_add(step);
+        self.frame
+    }
+
     pub(crate) fn normalize(&mut self, body: &mut Value) -> BTreeSet<String> {
         let scene = format!("{}:{}", body["scene"], body["mapId"]);
         if self.scene != scene {
@@ -938,9 +971,9 @@ impl DrawRuns {
             self.scene = scene;
             self.scene_epoch += 1;
         }
-        self.frame += 1;
-        let frame = self.frame;
-        self.slots.retain(|_, (last, _)| frame - *last <= 8);
+        let frame = self.advance_frame(body.get("tick").and_then(Value::as_u64));
+        self.slots
+            .retain(|_, (last, _)| frame.saturating_sub(*last) <= 8);
         let has_message = body["windows"].as_array().is_some_and(|windows| {
             windows.iter().any(|window| {
                 window["w"] == "Window_Message"
@@ -1145,7 +1178,8 @@ impl DrawRuns {
                 && row["x"].is_number()
                 && row["y"].is_number()
         };
-        self.message_rows.retain(|_, row| frame - row.frame <= 8);
+        self.message_rows
+            .retain(|_, row| frame.saturating_sub(row.frame) <= 8);
         let mut glyphs: Vec<_> = body["drawn"]
             .as_array()
             .into_iter()
@@ -1396,6 +1430,11 @@ pub struct Ledger {
     /// Untranslated runtime text Auto fix did not take, by window class and
     /// reason, while it is on. Counts only, for `autofix-explain`.
     fix_drops: BTreeMap<(String, &'static str), usize>,
+    /// Content digest of the last written screen snapshot (without `tick`,
+    /// `ts`, `playtime`, `drawn`, `lines`) and its last non-empty `drawn`/`lines`
+    /// digest, used by `Collector::record` to skip pure liveness beats.
+    last_screen: Option<[u8; 32]>,
+    last_drawn: Option<[u8; 32]>,
 }
 
 /// One untranslated sighting Auto fix can act on: an extracted line shown
@@ -1518,6 +1557,8 @@ impl Ledger {
             draw_runs: DrawRuns::default(),
             fixes: None,
             fix_drops: BTreeMap::new(),
+            last_screen: None,
+            last_drawn: None,
         }
     }
 
@@ -1971,7 +2012,7 @@ impl Ledger {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Measurement {
     pub distinct: usize,
     pub judged: usize,
@@ -2002,18 +2043,112 @@ impl Measurement {
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-struct SessionSummary {
-    v: u64,
-    measurement: Measurement,
-    diagnostic: BTreeSet<String>,
-    bytes: u64,
+pub(crate) const COMPACT_VERSION: u64 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct SessionSummary {
+    pub(crate) v: u64,
+    pub(crate) measurement: Measurement,
+    pub(crate) diagnostic: BTreeSet<String>,
+    pub(crate) bytes: u64,
+    /// Compaction format version once `session-*.jsonl` has been compacted
+    /// (`1` = pure liveness beats and consecutive identical snapshots removed).
+    /// Absent on uncompacted summaries; older builds ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compacted: Option<u64>,
+}
+
+static ACTIVE_SESSIONS: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+pub(crate) fn active_lease_path(feed: &Path) -> Option<PathBuf> {
+    let dir = feed.parent()?;
+    let stem = feed.file_stem()?.to_str()?;
+    Some(dir.join(format!(".active-{stem}")))
+}
+
+struct ActiveSessionLease {
+    feed: PathBuf,
+    lease_path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl ActiveSessionLease {
+    fn acquire(feed: &Path) -> Result<Self> {
+        let lease_path = active_lease_path(feed).context("coverage feed has no file stem")?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lease_path)?;
+        file.lock()?;
+        ACTIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(feed.to_path_buf());
+        Ok(Self {
+            feed: feed.to_path_buf(),
+            lease_path,
+            _file: file,
+        })
+    }
+}
+
+impl Drop for ActiveSessionLease {
+    fn drop(&mut self) {
+        ACTIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.feed);
+        let _ = std::fs::remove_file(&self.lease_path);
+    }
+}
+
+pub(crate) fn has_active_sessions() -> bool {
+    !ACTIVE_SESSIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+}
+
+pub(crate) fn is_session_active(feed: &Path) -> Result<bool> {
+    if ACTIVE_SESSIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(feed)
+    {
+        return Ok(true);
+    }
+    let Some(lease_path) = active_lease_path(feed) else {
+        return Ok(false);
+    };
+    let lease = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lease_path)
+    {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    match lease.try_lock() {
+        Ok(()) => {
+            drop(lease);
+            // Stale lease from a crashed process; remove it so compaction can proceed.
+            let _ = std::fs::remove_file(&lease_path);
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 struct CoverageSession {
     feed: PathBuf,
     summary: PathBuf,
     queue: PathBuf,
+    lease: Mutex<Option<ActiveSessionLease>>,
 }
 
 pub(crate) use crate::game_store::coverage_dir;
@@ -2034,16 +2169,22 @@ impl CoverageSession {
             let feed = dir.join(format!("{base}.jsonl"));
             match OpenOptions::new().write(true).create_new(true).open(&feed) {
                 Ok(_) => {
+                    let lease = ActiveSessionLease::acquire(&feed)?;
                     return Ok(Self {
                         feed,
                         summary: dir.join(format!("{base}.json")),
                         queue: crate::game_store::copy_path(&dir, crate::game_store::QUEUE_FILE),
-                    })
+                        lease: Mutex::new(Some(lease)),
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    fn release_active(&self) {
+        self.lease.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
     fn write(&self, ledger: &Ledger, queued: BTreeSet<String>) -> Result<()> {
@@ -2057,6 +2198,7 @@ impl CoverageSession {
                 .filter(|(_, rec)| rec.diagnostic)
                 .map(|(text, _)| string_key(&sighting_key(text)))
                 .collect(),
+            compacted: None,
         };
         // Translate reads the queue first, then replays the committed
         // evidence. A new key must never be visible before its source.
@@ -2099,10 +2241,22 @@ fn coverage_summaries(game: &Path, src: &str, tgt: &str) -> Result<Vec<PathBuf>>
     Ok(summaries)
 }
 
-fn read_summary(path: &Path) -> Result<SessionSummary> {
+pub(crate) fn read_summary_raw(path: &Path) -> Result<SessionSummary> {
     let bytes = std::fs::read(path)?;
     crate::config::parse_json_record(&bytes, "coverage session", 1)?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn read_summary(path: &Path) -> Result<SessionSummary> {
+    if let Err(error) = compact::reconcile_pending(path) {
+        eprintln!(
+            "observe compaction recovery skipped {}: {error:#}",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+    }
+    read_summary_raw(path)
 }
 
 fn last_session(game: &Path, src: &str, tgt: &str) -> Result<Option<(PathBuf, SessionSummary)>> {
@@ -2136,6 +2290,18 @@ pub(crate) fn coverage_feed(game: &Path, src: &str, tgt: &str, session: &str) ->
         .filter(|stem| stem.starts_with("session-") && !stem.contains(['/', '\\']))
         .context("A session is `latest` or a monitor session file name (session-….jsonl).")?;
     let feed = coverage_dir(game, src, tgt)?.join(format!("{name}.jsonl"));
+    let summary = feed.with_extension("json");
+    if summary.is_file() {
+        if let Err(error) = compact::reconcile_pending(&summary) {
+            eprintln!(
+                "observe compaction recovery skipped {}: {error:#}",
+                summary
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            );
+        }
+    }
     anyhow::ensure!(feed.is_file(), "No monitor session {name} for this game.");
     Ok(feed)
 }
@@ -2178,12 +2344,15 @@ pub(crate) fn replay_fixes(
 }
 
 /// How far a saved feed has been read for its diagnostic sightings, and
-/// what it held up to there. A feed only grows, so a later read of the same
-/// feed (each Auto fix re-scan, each coverage report) decodes only the rows
-/// added since.
+/// what it held up to there. A feed normally only grows, so a later read of
+/// the same feed decodes only the rows added since; if compaction replaces
+/// the file (`FileRevision` or anchor change), it resets and re-reads from 0.
 #[derive(Default)]
 struct FeedRead {
     offset: u64,
+    revision: Option<crate::platform::FileRevision>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
     runs: DrawRuns,
     /// Every measured sighting by key; the summary's diagnostic set picks
     /// from them when they are visited.
@@ -2217,53 +2386,84 @@ fn visit_diagnostic_sightings(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(feed);
-    let mut read = taken
-        .filter(|read| read.offset <= summary.bytes)
-        .unwrap_or_default();
-    let mut file = std::fs::File::open(feed)?;
-    file.seek(SeekFrom::Start(read.offset))?;
-    let mut rows = BufReader::new(file.take(summary.bytes - read.offset));
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let length = rows.read_until(b'\n', &mut line)?;
-        if length == 0 {
-            break;
+    let current_rev = crate::platform::file_revision(feed)?;
+    let mut read = taken.unwrap_or_default();
+    let unchanged = read.offset > 0
+        && read.offset == summary.bytes
+        && read.revision.is_some()
+        && read.revision == current_rev
+        && current_rev.is_some_and(crate::platform::FileRevision::is_reliable);
+    if !unchanged {
+        let mut file = std::fs::File::open(feed)?;
+        let replaced = read.revision.zip(current_rev).is_some_and(|(prev, curr)| {
+            prev.is_reliable() && curr.is_reliable() && !prev.same_file(curr)
+        });
+        if read.offset > 0
+            && (replaced
+                || summary.bytes < read.offset
+                || !matches_anchors(&mut file, read.offset, &read.head, &read.tail)?)
+        {
+            read = FeedRead::default();
         }
-        let text = std::str::from_utf8(&line)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        FEED_ROWS_DECODED.with(|rows| rows.set(rows.get() + 1));
-        let mut snapshot = decode_snapshot(text.as_bytes())?;
-        read.offset += length as u64;
-        let FeedRead {
-            runs, sightings, ..
-        } = &mut read;
-        for prefix in runs.normalize(&mut snapshot) {
-            let key = string_key(&sighting_key(&prefix));
-            if sightings.get(&key).is_some_and(|seen| {
-                seen.kind == "drawn" || (seen.kind == "window" && seen.whence == "menu")
-            }) {
-                sightings.remove(&key);
-            }
-        }
-        for seen in measured_strings(&snapshot) {
-            let key = string_key(&sighting_key(&seen.text));
-            match sightings.entry(key) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(seen);
+        if summary.bytes > read.offset {
+            let started_at = read.offset;
+            file.seek(SeekFrom::Start(started_at))?;
+            let mut rows = BufReader::new(Read::by_ref(&mut file).take(summary.bytes - started_at));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let length = rows.read_until(b'\n', &mut line)?;
+                if length == 0 {
+                    break;
                 }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let old = entry.get();
-                    if old.file_hint.is_none()
-                        && (seen.file_hint.is_some()
-                            || (old.kind == "drawn" && seen.kind != "drawn"))
-                    {
-                        entry.insert(seen);
+                let text = std::str::from_utf8(&line)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                let text = text.strip_suffix('\n').unwrap_or(text);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                FEED_ROWS_DECODED.with(|rows| rows.set(rows.get() + 1));
+                let mut snapshot = decode_snapshot(text.as_bytes())?;
+                read.offset += length as u64;
+                let FeedRead {
+                    runs, sightings, ..
+                } = &mut read;
+                for prefix in runs.normalize(&mut snapshot) {
+                    let key = string_key(&sighting_key(&prefix));
+                    if sightings.get(&key).is_some_and(|seen| {
+                        seen.kind == "drawn" || (seen.kind == "window" && seen.whence == "menu")
+                    }) {
+                        sightings.remove(&key);
+                    }
+                }
+                for seen in measured_strings(&snapshot) {
+                    let key = string_key(&sighting_key(&seen.text));
+                    match sightings.entry(key) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(seen);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let old = entry.get();
+                            if old.file_hint.is_none()
+                                && (seen.file_hint.is_some()
+                                    || (old.kind == "drawn" && seen.kind != "drawn"))
+                            {
+                                entry.insert(seen);
+                            }
+                        }
                     }
                 }
             }
+            drop(rows);
+            if read.offset > 0 {
+                let anchor_len = read.offset.min(SIGHTING_ANCHOR_BYTES as u64) as usize;
+                if started_at == 0 || read.head.len() < anchor_len {
+                    read.head = read_slice(&mut file, 0, anchor_len)?;
+                }
+                let tail_start = read.offset - anchor_len as u64;
+                read.tail = read_slice(&mut file, tail_start, anchor_len)?;
+            }
+            read.revision = crate::platform::file_revision(feed)?;
+        } else {
+            read.revision = current_rev;
         }
     }
     for (key, seen) in &read.sightings {
@@ -2358,60 +2558,272 @@ pub(crate) fn runtime_abstention_fallback(text: &str, src: &str, tgt: &str) -> b
         && crate::scriptcheck::completeness(text, src, tgt) == "untranslated"
 }
 
+const SIGHTING_ANCHOR_BYTES: usize = 64;
+
+thread_local! {
+    /// Snapshots decoded by [`SightingsMemo::read`] on this thread: tests
+    /// check a second read with no new data decodes zero snapshots.
+    static SIGHTING_ROWS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn sighting_rows_decoded() -> u64 {
+    SIGHTING_ROWS_DECODED.with(std::cell::Cell::get)
+}
+
+#[derive(Default)]
+struct SessionSightings {
+    offset: u64,
+    revision: Option<crate::platform::FileRevision>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    runs: DrawRuns,
+    draws: BTreeSet<String>,
+    removed: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct LedgerSightings {
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    texts: BTreeSet<String>,
+}
+
+/// Play-session memo for [`drawn_sightings`].
+///
+/// Auto fix calls `Scan::sources` on every batch. Re-reading the full monitor
+/// history took ~36 s per batch on a 759 MB / 114,000-snapshot history; this
+/// memo keeps each session file's `DrawRuns` state and byte offset so later
+/// batches decode only appended snapshots (and fall back to a full read if a
+/// file is truncated or replaced).
+#[derive(Default)]
+pub(crate) struct SightingsMemo {
+    pair: Option<(String, String)>,
+    sessions: HashMap<PathBuf, SessionSightings>,
+    ledger: LedgerSightings,
+}
+
+fn read_slice(file: &mut std::fs::File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn matches_anchors(
+    file: &mut std::fs::File,
+    offset: u64,
+    head: &[u8],
+    tail: &[u8],
+) -> std::io::Result<bool> {
+    if offset == 0 {
+        return Ok(true);
+    }
+    if file.metadata()?.len() < offset {
+        return Ok(false);
+    }
+    if read_slice(file, 0, head.len()).ok().as_deref() != Some(head) {
+        return Ok(false);
+    }
+    if offset > head.len() as u64 {
+        let tail_start = offset - tail.len() as u64;
+        if read_slice(file, tail_start, tail.len()).ok().as_deref() != Some(tail) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl SightingsMemo {
+    pub(crate) fn read(&mut self, game: &Game, src: &str, tgt: &str) -> Result<BTreeSet<String>> {
+        self.read_until_stop(game, src, tgt, None)
+    }
+
+    pub(crate) fn read_until_stop(
+        &mut self,
+        game: &Game,
+        src: &str,
+        tgt: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<BTreeSet<String>> {
+        if self.pair.as_ref().is_none_or(|(s, t)| s != src || t != tgt) {
+            self.sessions.clear();
+            self.ledger = LedgerSightings::default();
+            self.pair = Some((src.to_owned(), tgt.to_owned()));
+        }
+
+        let summary_paths = coverage_summaries(&game.path, src, tgt)?;
+        let present: HashSet<&Path> = summary_paths.iter().map(PathBuf::as_path).collect();
+        self.sessions
+            .retain(|path, _| present.contains(path.as_path()));
+
+        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        for path in summary_paths {
+            if stopped() {
+                break;
+            }
+            let summary = read_summary(&path)?;
+            let mut state = self.sessions.remove(&path).unwrap_or_default();
+            Self::read_session(
+                &path.with_extension("jsonl"),
+                summary.bytes,
+                &mut state,
+                stop,
+            )?;
+            self.sessions.insert(path, state);
+        }
+
+        if !stopped() {
+            self.refresh_ledger(game, src, tgt)?;
+        }
+
+        let mut sources = BTreeSet::new();
+        for state in self.sessions.values() {
+            sources.extend(state.draws.iter().cloned());
+        }
+        if !self.ledger.texts.is_empty() {
+            for text in &self.ledger.texts {
+                if !self
+                    .sessions
+                    .values()
+                    .any(|state| state.removed.contains(text))
+                {
+                    sources.insert(text.clone());
+                }
+            }
+        }
+        Ok(sources)
+    }
+
+    fn read_session(
+        feed: &Path,
+        limit: u64,
+        state: &mut SessionSightings,
+        stop: Option<&AtomicBool>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+        let current_rev = crate::platform::file_revision(feed)?;
+        if state.offset > 0
+            && state.offset == limit
+            && state.revision.is_some()
+            && state.revision == current_rev
+            && current_rev.is_some_and(crate::platform::FileRevision::is_reliable)
+        {
+            return Ok(());
+        }
+
+        let mut file = std::fs::File::open(feed)?;
+        let replaced = state.revision.zip(current_rev).is_some_and(|(prev, curr)| {
+            prev.is_reliable() && curr.is_reliable() && !prev.same_file(curr)
+        });
+        if state.offset > 0
+            && (replaced
+                || limit < state.offset
+                || !matches_anchors(&mut file, state.offset, &state.head, &state.tail)?)
+        {
+            *state = SessionSightings::default();
+        }
+
+        if limit > state.offset {
+            let started_at = state.offset;
+            file.seek(SeekFrom::Start(started_at))?;
+            let mut rows = BufReader::new(Read::by_ref(&mut file).take(limit - started_at));
+            let mut line = Vec::new();
+            loop {
+                if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    break;
+                }
+                line.clear();
+                let length = rows.read_until(b'\n', &mut line)?;
+                if length == 0 {
+                    break;
+                }
+                let text = std::str::from_utf8(&line)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                let text = text.strip_suffix('\n').unwrap_or(text);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                SIGHTING_ROWS_DECODED.with(|count| count.set(count.get() + 1));
+                let mut body = decode_snapshot(text.as_bytes())?;
+                for prefix in state.runs.normalize(&mut body) {
+                    state.draws.remove(&prefix);
+                    state.removed.insert(prefix);
+                }
+                state
+                    .draws
+                    .extend(draw_texts(&body).filter(|text| text.chars().any(char::is_alphabetic)));
+                state.offset += length as u64;
+            }
+            drop(rows);
+            if state.offset > 0 {
+                let anchor_len = state.offset.min(SIGHTING_ANCHOR_BYTES as u64) as usize;
+                if started_at == 0 || state.head.len() < anchor_len {
+                    state.head = read_slice(&mut file, 0, anchor_len)?;
+                }
+                let tail_start = state.offset - anchor_len as u64;
+                state.tail = read_slice(&mut file, tail_start, anchor_len)?;
+            }
+            state.revision = crate::platform::file_revision(feed)?;
+        } else {
+            state.revision = current_rev;
+        }
+        Ok(())
+    }
+
+    fn refresh_ledger(&mut self, game: &Game, src: &str, tgt: &str) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+
+        let ledger = crate::game_store::monitor_strings(&feed_dir(game));
+        let meta = match std::fs::metadata(&ledger) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.ledger = LedgerSightings::default();
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        if self.ledger.stamp == Some(stamp) {
+            return Ok(());
+        }
+        let file = std::fs::File::open(ledger)?;
+        let mut texts = BTreeSet::new();
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.is_empty() {
+                continue;
+            }
+            let entry = parse_string_record(line.as_bytes())?;
+            let belongs_to_pair = |field: &str, language: &str| {
+                entry[field]
+                    .as_str()
+                    .is_none_or(|value| crate::lang::selection::same_language(value, language))
+            };
+            if entry["kind"].as_str().is_some_and(display_kind)
+                && entry["where"] != "Title"
+                && belongs_to_pair("source_language", src)
+                && belongs_to_pair("target_language", tgt)
+            {
+                if let Some(text) = entry["text"]
+                    .as_str()
+                    .filter(|text| text.chars().any(char::is_alphabetic))
+                {
+                    texts.insert(text.to_owned());
+                }
+            }
+        }
+        self.ledger = LedgerSightings {
+            stamp: Some(stamp),
+            texts,
+        };
+        Ok(())
+    }
+}
+
 /// Draw arguments are separate from attribution in the coverage report. An
 /// event record can win attribution while a plugin draws the same text.
 pub(crate) fn drawn_sightings(game: &Game, src: &str, tgt: &str) -> Result<BTreeSet<String>> {
-    use std::io::{BufRead, BufReader};
-
-    let mut sources = BTreeSet::new();
-    let mut removed = BTreeSet::new();
-    for path in coverage_summaries(&game.path, src, tgt)? {
-        let summary = read_summary(&path)?;
-        let file = std::fs::File::open(path.with_extension("jsonl"))?;
-        let mut runs = DrawRuns::default();
-        let mut draws = BTreeSet::new();
-        for line in BufReader::new(file.take(summary.bytes)).lines() {
-            let mut body = decode_snapshot(line?.as_bytes())?;
-            for prefix in runs.normalize(&mut body) {
-                draws.remove(&prefix);
-                removed.insert(prefix);
-            }
-            draws.extend(draw_texts(&body).filter(|text| text.chars().any(char::is_alphabetic)));
-        }
-        sources.extend(draws);
-    }
-
-    let ledger = crate::game_store::monitor_strings(&feed_dir(game));
-    let file = match std::fs::File::open(ledger) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sources),
-        Err(error) => return Err(error.into()),
-    };
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if line.is_empty() {
-            continue;
-        }
-        let entry = parse_string_record(line.as_bytes())?;
-        let belongs_to_pair = |field: &str, language: &str| {
-            entry[field]
-                .as_str()
-                .is_none_or(|value| crate::lang::selection::same_language(value, language))
-        };
-        if entry["kind"].as_str().is_some_and(display_kind)
-            && entry["where"] != "Title"
-            && belongs_to_pair("source_language", src)
-            && belongs_to_pair("target_language", tgt)
-        {
-            if let Some(text) = entry["text"]
-                .as_str()
-                .filter(|text| !removed.contains(*text) && text.chars().any(char::is_alphabetic))
-            {
-                sources.insert(text.to_owned());
-            }
-        }
-    }
-    Ok(sources)
+    SightingsMemo::default().read(game, src, tgt)
 }
 
 pub(crate) fn enqueue_runtime(
@@ -2554,6 +2966,104 @@ pub fn save_report(path: &Path, report: &str, original: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_screen_snapshot(v: &Value) -> bool {
+    v.get("scene").is_some()
+        || v.get("windows").is_some()
+        || v.get("visible").is_some()
+        || v.get("drawn").is_some()
+}
+
+fn has_event_payload(v: &Value) -> bool {
+    for key in ["src", "scripts", "log", "overflow", "sites"] {
+        if v.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return true;
+        }
+    }
+    if let Some(comments) = v.get("comments") {
+        if !comments.is_null() && comments.as_array().is_none_or(|rows| !rows.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn hash_json_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update([0]),
+        Value::Bool(b) => hasher.update([1, u8::from(*b)]),
+        Value::Number(n) => {
+            hasher.update([2]);
+            let text = n.to_string();
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        Value::String(text) => {
+            hasher.update([3]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.update([4]);
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5]);
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            hasher.update((keys.len() as u64).to_le_bytes());
+            for key in keys {
+                hasher.update((key.len() as u64).to_le_bytes());
+                hasher.update(key.as_bytes());
+                hash_json_value(hasher, &map[key]);
+            }
+        }
+    }
+}
+
+fn snapshot_digests(v: &Value) -> ([u8; 32], Option<[u8; 32]>) {
+    let mut screen = Sha256::new();
+    if let Some(map) = v.as_object() {
+        let mut keys: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !matches!(*key, "tick" | "ts" | "playtime" | "drawn" | "lines"))
+            .collect();
+        keys.sort_unstable();
+        screen.update((keys.len() as u64).to_le_bytes());
+        for key in keys {
+            screen.update((key.len() as u64).to_le_bytes());
+            screen.update(key.as_bytes());
+            hash_json_value(&mut screen, &map[key]);
+        }
+    } else {
+        hash_json_value(&mut screen, v);
+    }
+
+    let has_drawn = v
+        .get("drawn")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    let has_lines = v
+        .get("lines")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty());
+    let drawn = if has_drawn || has_lines {
+        let mut h = Sha256::new();
+        hash_json_value(&mut h, &v["drawn"]);
+        hash_json_value(&mut h, &v["lines"]);
+        Some(h.finalize().into())
+    } else {
+        None
+    };
+    (screen.finalize().into(), drawn)
+}
+
 impl Collector {
     pub fn new(dir: PathBuf) -> Result<Self> {
         Self::with_languages(dir, "Japanese", "English")
@@ -2613,7 +3123,9 @@ impl Collector {
             });
         }
         if let Some(session) = &self.session {
-            session.write(&ledger, ledger.queued_changes())?;
+            let result = session.write(&ledger, ledger.queued_changes());
+            session.release_active();
+            result?;
         }
         Ok(measurement)
     }
@@ -2624,13 +3136,15 @@ impl Collector {
         ledger.fixes.get_or_insert_with(Vec::new);
     }
 
-    /// Hand the scan the monitor started from to an Auto fix session.
-    pub(crate) fn seed_scan(&self, memo: &crate::pipeline::scan_memo::ScanMemo) {
-        if let Some(scan) = self
-            .activity
+    pub(crate) fn scan(&self) -> Option<Arc<crate::pipeline::scan_memo::Scan>> {
+        self.activity
             .as_ref()
             .and_then(|coverage| coverage.context.scan.clone())
-        {
+    }
+
+    /// Hand the scan the monitor started from to an Auto fix session.
+    pub(crate) fn seed_scan(&self, memo: &crate::pipeline::scan_memo::ScanMemo) {
+        if let Some(scan) = self.scan() {
             memo.seed(scan);
         }
     }
@@ -2688,6 +3202,35 @@ impl Collector {
     pub fn record(&self, body: &[u8]) -> Result<Vec<String>> {
         let v = decode_snapshot(body)?;
         let mut ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        let is_screen = is_screen_snapshot(&v);
+        let (screen_digest, drawn_digest) = if is_screen {
+            let (screen, drawn) = snapshot_digests(&v);
+            (Some(screen), drawn)
+        } else {
+            (None, None)
+        };
+        // A pure liveness beat carries no new screen state, no new draws, and
+        // no event payload (`src`/`scripts`/`log`/`overflow`/`comments`/`sites`).
+        // Skipping its append and `latest.json` rewrite prevents multi-hundred-MB
+        // session histories on static screens while keeping `/status` liveness fresh.
+        let pure_beat = is_screen
+            && !has_event_payload(&v)
+            && ledger.last_screen == screen_digest
+            && (drawn_digest.is_none() || ledger.last_drawn == drawn_digest);
+        if pure_beat {
+            self.events.fetch_add(1, Ordering::Relaxed);
+            self.last_seen_ms.store(now_ms(), Ordering::Relaxed);
+            return Ok(Vec::new());
+        }
+        if is_screen {
+            let screen_changed = ledger.last_screen != screen_digest;
+            ledger.last_screen = screen_digest;
+            if drawn_digest.is_some() {
+                ledger.last_drawn = drawn_digest;
+            } else if screen_changed {
+                ledger.last_drawn = None;
+            }
+        }
         let path = self
             .session
             .as_ref()
@@ -3014,12 +3557,16 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     listener: Option<Listener>,
     tail: Option<std::thread::JoinHandle<Result<Measurement>>>,
+    warm: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Session {
     pub fn finish(&mut self) -> Result<Measurement> {
         self.listener.take();
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(warm) = self.warm.take() {
+            let _ = warm.join();
+        }
         match self.tail.take() {
             Some(tail) => tail
                 .join()
@@ -3037,6 +3584,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(warm) = self.warm.take() {
+            let _ = warm.join();
+        }
     }
 }
 
@@ -3044,25 +3594,27 @@ impl Drop for Session {
 pub fn start_session(
     feed: &Path,
     dir: &Path,
+    cfg: &Settings,
     src: &str,
     tgt: &str,
     port: u16,
     mut log: impl FnMut(&str) + Send + 'static,
 ) -> Result<Session> {
     let mut collector = Collector::with_languages(dir.to_path_buf(), src, tgt)?;
-    {
+    let game = {
         let setup = (|| {
             let root = feed.parent().context("observer feed has no parent")?;
             let source =
                 workdir::read_source(root)?.context("working copy has no source marker")?;
             let game = Game::detect(&source.original.to_string_lossy())?;
-            let cfg = crate::config::try_load_config()?;
-            collector.track_activity(&game, &cfg, src, tgt)
+            collector.track_activity(&game, cfg, src, tgt)?;
+            Ok::<_, anyhow::Error>(game)
         })();
-        if let Err(error) = setup {
-            return Err(error.context("could not prepare coverage measurement"));
+        match setup {
+            Ok(game) => game,
+            Err(error) => return Err(error.context("could not prepare coverage measurement")),
         }
-    }
+    };
     let collector = Arc::new(collector);
     collector.coverage_started();
     let listener = log_listener(&collector, port, &mut log);
@@ -3070,6 +3622,26 @@ pub fn start_session(
     let feed = feed.to_path_buf();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_tail = stop.clone();
+    // Warm the saved screen-monitor history in the background alongside model
+    // loading so the first Auto fix round finds it ready or waits only for
+    // what is left.
+    let warm = if crate::engine::mvmz::textfit::backstop_enabled(cfg) && !src.is_empty() {
+        collector.scan().and_then(|scan| {
+            let stop = stop.clone();
+            let src = src.to_owned();
+            let tgt = tgt.to_owned();
+            std::thread::Builder::new()
+                .name("sightings-warm".into())
+                .spawn(move || {
+                    // Safe to ignore: the first Auto fix round calls
+                    // drawn_sightings and logs any persistent error.
+                    let _ = scan.warm_drawn_sightings(&game, &src, &tgt, &stop);
+                })
+                .ok()
+        })
+    } else {
+        None
+    };
     let thread = std::thread::Builder::new()
         .name("observer-tail".into())
         .spawn(move || {
@@ -3086,6 +3658,7 @@ pub fn start_session(
         stop,
         listener,
         tail: Some(thread),
+        warm,
     })
 }
 
@@ -3524,6 +4097,11 @@ pub fn run(
             .context("coverage session unavailable")?;
         learn_sinks(&g, &wd, &cfg, &session.feed, log)?;
     }
+    if let Some(session) = &collector.session {
+        // Safe to ignore: compaction is best-effort and logs any mismatch
+        // without touching the original session files.
+        let _ = compact::compact_session(&session.summary);
+    }
     Ok(())
 }
 
@@ -3600,6 +4178,7 @@ mod listener_tests {
                 .into_iter()
                 .collect(),
             bytes,
+            compacted: None,
         };
         let seen = |summary: &SessionSummary| {
             let mut texts = Vec::new();
@@ -3825,6 +4404,7 @@ mod listener_tests {
             collector: collector.clone(),
             listener: Some(listener),
             tail: None,
+            warm: None,
         };
 
         drop(session);
@@ -3884,5 +4464,731 @@ mod listener_tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert_eq!(collector.events.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(&collector.dir).unwrap();
+    }
+
+    fn write_test_session(dir: &Path, name: &str, lines: &[Value]) -> (PathBuf, PathBuf) {
+        let jsonl = dir.join(format!("{name}.jsonl"));
+        let summary = dir.join(format!("{name}.json"));
+        let mut raw = String::new();
+        for line in lines {
+            raw.push_str(&line.to_string());
+            raw.push('\n');
+        }
+        std::fs::write(&jsonl, &raw).unwrap();
+        let sum = json!({
+            "v": 1,
+            "measurement": {"distinct": 0, "judged": 0, "untranslated": 0},
+            "diagnostic": [],
+            "bytes": raw.len() as u64,
+        });
+        std::fs::write(&summary, sum.to_string()).unwrap();
+        (jsonl, summary)
+    }
+
+    fn synthetic_game(root: &Path) -> Game {
+        std::fs::create_dir_all(root.join("js")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("js/rmmz_core.js"), "// synthetic MZ core").unwrap();
+        std::fs::write(root.join("data/Map001.json"), r#"{"events":[]}"#).unwrap();
+        Game::detect(root.to_str().unwrap()).unwrap()
+    }
+
+    /// Gives each test its own game title so `feed_dir(&game)` and working
+    /// copies under the shared `app_dir()` never collide across parallel tests.
+    fn isolated_synthetic_game(home: &crate::runtime::tests::TestHome) -> Game {
+        synthetic_game(&home.path().join(home.path().file_name().unwrap()))
+    }
+
+    #[test]
+    fn sightings_memo_incremental_matches_full_across_appends_truncation_and_replacement() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = isolated_synthetic_game(&home);
+        let src = "Japanese";
+        let tgt = "English";
+        let cov_dir = coverage_dir(&game.path, src, tgt).unwrap();
+        std::fs::create_dir_all(&cov_dir).unwrap();
+
+        let snap_draw = |text: &str, bitmap: u64, x: i64, y: i64| {
+            json!({
+                "v": 3,
+                "scene": "Scene_Map",
+                "mapId": 1,
+                "rendered_windows": true,
+                "windows": [],
+                "lines": [{"w": "Window_Base", "bitmap": bitmap, "x": x, "y": y, "t": text}],
+                "drawn": [{"w": "Window_Base", "b": bitmap, "x": x, "y": y, "t": text}],
+                "visible": []
+            })
+        };
+
+        // Session 1 starts with a prefix ("Alpha") that will be superseded
+        // after the first read; session 2 has two snapshots.
+        let s1_initial = vec![snap_draw("Alpha", 1, 10, 20)];
+        let s2_initial = vec![
+            snap_draw("SecondOne", 2, 10, 20),
+            snap_draw("SecondTwo", 2, 10, 50),
+        ];
+        let (s1_jsonl, s1_summary) = write_test_session(&cov_dir, "session-0001", &s1_initial);
+        let (s2_jsonl, s2_summary) = write_test_session(&cov_dir, "session-0002", &s2_initial);
+
+        // Also seed strings.jsonl with "Alpha" (should be filtered once
+        // superseded across the boundary) and "LedgerOnly" (should survive).
+        let feed = feed_dir(&game);
+        std::fs::create_dir_all(&feed).unwrap();
+        let ledger_path = crate::game_store::monitor_strings(&feed);
+        let write_ledger = |entries: &[&str]| {
+            let mut body = String::new();
+            for text in entries {
+                body.push_str(
+                    &json!({
+                        "v": STRINGS_VERSION,
+                        "text": text,
+                        "kind": "drawn",
+                        "where": "Window_Base",
+                        "source_language": src,
+                        "target_language": tgt,
+                    })
+                    .to_string(),
+                );
+                body.push('\n');
+            }
+            std::fs::write(&ledger_path, body).unwrap();
+        };
+        write_ledger(&["Alpha", "LedgerOnly"]);
+
+        let mut memo = SightingsMemo::default();
+        let first = memo.read(&game, src, tgt).unwrap();
+        assert_eq!(first, drawn_sightings(&game, src, tgt).unwrap());
+        assert!(first.contains("Alpha"));
+        assert!(first.contains("LedgerOnly"));
+
+        // Append a growing draw to session 1 whose prefix removal crosses the
+        // earlier read boundary, and add a new session 3.
+        let mut s1_appended = std::fs::read_to_string(&s1_jsonl).unwrap();
+        s1_appended.push_str(&snap_draw("Alpha Beta", 1, 10, 20).to_string());
+        s1_appended.push('\n');
+        std::fs::write(&s1_jsonl, &s1_appended).unwrap();
+        std::fs::write(
+            &s1_summary,
+            json!({
+                "v": 1,
+                "measurement": {"distinct": 0, "judged": 0, "untranslated": 0},
+                "diagnostic": [],
+                "bytes": s1_appended.len() as u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (s3_jsonl, s3_summary) = write_test_session(
+            &cov_dir,
+            "session-0003",
+            &[snap_draw("ThirdSessionA", 3, 10, 20)],
+        );
+
+        let before_decoded = sighting_rows_decoded();
+        let second = memo.read(&game, src, tgt).unwrap();
+        let decoded_on_append = sighting_rows_decoded() - before_decoded;
+        // Only the 1 appended row in session 1 and 1 new row in session 3.
+        assert_eq!(decoded_on_append, 2);
+        assert_eq!(second, drawn_sightings(&game, src, tgt).unwrap());
+        assert!(
+            !second.contains("Alpha"),
+            "prefix superseded across read boundary must be removed from draws and ledger"
+        );
+        assert!(second.contains("Alpha Beta"));
+        assert!(second.contains("ThirdSessionA"));
+        assert!(second.contains("LedgerOnly"));
+
+        // Truncate session 2 (shorter file and smaller summary.bytes).
+        let truncated = format!("{}\n", snap_draw("TruncatedLine", 2, 10, 20));
+        std::fs::write(&s2_jsonl, &truncated).unwrap();
+        std::fs::write(
+            &s2_summary,
+            json!({
+                "v": 1,
+                "measurement": {"distinct": 0, "judged": 0, "untranslated": 0},
+                "diagnostic": [],
+                "bytes": truncated.len() as u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let after_truncate = memo.read(&game, src, tgt).unwrap();
+        assert_eq!(after_truncate, drawn_sightings(&game, src, tgt).unwrap());
+        assert!(after_truncate.contains("TruncatedLine"));
+        assert!(!after_truncate.contains("SecondOne"));
+
+        // Replace session 3 with different content of the exact same byte
+        // length and summary.bytes (anchor check must trigger a full re-read).
+        let replaced = format!("{}\n", snap_draw("ThirdSessionB", 3, 10, 20));
+        assert_eq!(
+            replaced.len(),
+            std::fs::metadata(&s3_jsonl).unwrap().len() as usize
+        );
+        std::fs::write(&s3_jsonl, &replaced).unwrap();
+        std::fs::write(
+            &s3_summary,
+            json!({
+                "v": 1,
+                "measurement": {"distinct": 0, "judged": 0, "untranslated": 0},
+                "diagnostic": [],
+                "bytes": replaced.len() as u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let after_replace = memo.read(&game, src, tgt).unwrap();
+        assert_eq!(after_replace, drawn_sightings(&game, src, tgt).unwrap());
+        assert!(after_replace.contains("ThirdSessionB"));
+        assert!(!after_replace.contains("ThirdSessionA"));
+
+        // Rewrite strings.jsonl with a different entry and size.
+        write_ledger(&["LedgerRewrittenEntry"]);
+        let after_ledger = memo.read(&game, src, tgt).unwrap();
+        assert_eq!(after_ledger, drawn_sightings(&game, src, tgt).unwrap());
+        assert!(after_ledger.contains("LedgerRewrittenEntry"));
+        assert!(!after_ledger.contains("LedgerOnly"));
+    }
+
+    #[test]
+    fn sightings_memo_second_read_without_new_data_decodes_zero_snapshots() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = isolated_synthetic_game(&home);
+        let src = "Japanese";
+        let tgt = "English";
+        let cov_dir = coverage_dir(&game.path, src, tgt).unwrap();
+        std::fs::create_dir_all(&cov_dir).unwrap();
+
+        let row = json!({
+            "v": 3,
+            "scene": "Scene_Map",
+            "mapId": 1,
+            "rendered_windows": true,
+            "windows": [],
+            "lines": [{"w": "Window_Base", "bitmap": 1, "x": 10, "y": 20, "t": "StableText"}],
+            "drawn": [{"w": "Window_Base", "b": 1, "x": 10, "y": 20, "t": "StableText"}],
+            "visible": []
+        });
+        write_test_session(&cov_dir, "session-0001", &[row.clone(), row]);
+
+        let mut memo = SightingsMemo::default();
+        let before1 = sighting_rows_decoded();
+        let first = memo.read(&game, src, tgt).unwrap();
+        let decoded1 = sighting_rows_decoded() - before1;
+        assert_eq!(decoded1, 2);
+
+        let before2 = sighting_rows_decoded();
+        let second = memo.read(&game, src, tgt).unwrap();
+        let decoded2 = sighting_rows_decoded() - before2;
+        assert_eq!(
+            decoded2, 0,
+            "second read with no new data must decode 0 snapshots"
+        );
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn collector_deduplicates_240_identical_snapshots_and_skips_latest_rewrite() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = synthetic_game(&home.path().join("w299-240-identical"));
+        let src = "Japanese";
+        let tgt = "English";
+        let dir = home.path().join("observe-dir");
+        let mut collector = Collector::with_languages(dir.clone(), src, tgt).unwrap();
+        let cfg = Settings::default();
+        collector.track_activity(&game, &cfg, src, tgt).unwrap();
+
+        let make_snap = |tick: u64, with_drawn: bool| -> Vec<u8> {
+            let drawn = if with_drawn {
+                json!([{"b": 0, "bitmap": 1, "w": "Window_Base", "t": "勇者の剣", "x": 10, "y": 20, "s": 24, "route": "bitmap"}])
+            } else {
+                json!([])
+            };
+            let lines = if with_drawn {
+                json!([{"bitmap": 1, "w": "Window_Base", "t": "勇者の剣", "x": 10, "y": 20, "s": 24, "route": "bitmap"}])
+            } else {
+                json!([])
+            };
+            json!({
+                "v": 3,
+                "tick": tick,
+                "ts": 1_700_000_000_000u64 + tick * 250,
+                "playtime": tick / 4,
+                "engine": "MZ",
+                "rendered_windows": true,
+                "scene": "Scene_Map",
+                "mapId": 1,
+                "window_title": {"t": "テストゲーム", "route": "window-title"},
+                "windows": [{"w": "Window_Base", "r": [0, 0, 400, 100], "text": "勇者の剣", "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": "勇者の剣", "window": "menu", "cls": "Window_Base", "raster": true, "route": "bitmap"}],
+                "drawn": drawn,
+                "lines": lines,
+                "src": [],
+                "scripts": [],
+                "log": [],
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        // 240 snapshots of an unchanged screen: first carries the initial draw,
+        // subsequent 239 carry either identical draws or empty draws (liveness beats).
+        for tick in 1..=120 {
+            collector.record(&make_snap(tick, true)).unwrap();
+        }
+        for tick in 121..=240 {
+            collector.record(&make_snap(tick, false)).unwrap();
+        }
+
+        assert_eq!(collector.events.load(Ordering::Relaxed), 240);
+        assert!(collector.last_seen_ms.load(Ordering::Relaxed) > 0);
+        let feed_path = collector.session.as_ref().unwrap().feed.clone();
+        let feed_lines: Vec<String> = std::fs::read_to_string(&feed_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            feed_lines.len(),
+            1,
+            "240 identical snapshots must produce 1 history line, got {}",
+            feed_lines.len()
+        );
+        // latest.json was written once (tick 1) and not rewritten on pure beats.
+        let latest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("latest.json")).unwrap())
+                .unwrap();
+        assert_eq!(latest["tick"], 1);
+    }
+
+    #[test]
+    fn deduplicated_collector_matches_unfiltered_drawn_sightings_and_coverage_report() {
+        // Build a synthetic recorded stream exercising DrawRuns prefix
+        // superseding, transitory single-frame draws, src provenance, window
+        // title, scene changes, and repeated static frames.
+        let mut stream: Vec<Value> = Vec::new();
+        let mut tick = 0u64;
+        let mut push = |mut snap: Value| {
+            tick += 1;
+            snap["v"] = json!(3);
+            snap["tick"] = json!(tick);
+            snap["ts"] = json!(1_700_000_000_000u64 + tick * 250);
+            snap["playtime"] = json!(tick / 4);
+            snap["engine"] = json!("MZ");
+            snap["rendered_windows"] = json!(true);
+            stream.push(snap);
+        };
+
+        // 1. Typewriter growing prefix draw on Scene_Map map 1, followed by 10 unchanged frames.
+        for partial in ["勇", "勇者", "勇者の冒険"] {
+            push(json!({
+                "scene": "Scene_Map", "mapId": 1,
+                "window_title": {"t": "物語の始まり", "route": "window-title"},
+                "windows": [{"w": "Window_Custom", "r": [0, 0, 400, 120], "text": partial, "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": partial, "window": "menu", "cls": "Window_Custom", "raster": true, "route": "bitmap"}],
+                "drawn": [{"b": 0, "bitmap": 1, "w": "Window_Custom", "t": partial, "x": 12, "y": 16, "s": 24, "route": "bitmap"}],
+                "lines": [{"bitmap": 1, "w": "Window_Custom", "t": partial, "x": 12, "y": 16, "s": 24, "route": "bitmap"}],
+                "src": [], "scripts": [], "log": [],
+            }));
+        }
+        for _ in 0..10 {
+            push(json!({
+                "scene": "Scene_Map", "mapId": 1,
+                "window_title": {"t": "物語の始まり", "route": "window-title"},
+                "windows": [{"w": "Window_Custom", "r": [0, 0, 400, 120], "text": "勇者の冒険", "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": "勇者の冒険", "window": "menu", "cls": "Window_Custom", "raster": true, "route": "bitmap"}],
+                "drawn": [], "lines": [],
+                "src": [], "scripts": [], "log": [],
+            }));
+        }
+
+        // 2. Transitory single-frame draw on same screen (drawn non-empty, visible unchanged), then 5 unchanged frames.
+        push(json!({
+            "scene": "Scene_Map", "mapId": 1,
+            "window_title": {"t": "物語の始まり", "route": "window-title"},
+            "windows": [{"w": "Window_Custom", "r": [0, 0, 400, 120], "text": "勇者の冒険", "items": [], "index": -1, "open": true, "message_state": false}],
+            "visible": [{"t": "勇者の冒険", "window": "menu", "cls": "Window_Custom", "raster": true, "route": "bitmap"}],
+            "drawn": [{"b": 1, "bitmap": 2, "w": "Sprite_Popup", "t": "一瞬の警告メッセージ", "x": 40, "y": 80, "s": 20, "route": "bitmap"}],
+            "lines": [{"bitmap": 2, "w": "Sprite_Popup", "t": "一瞬の警告メッセージ", "x": 40, "y": 80, "s": 20, "route": "bitmap"}],
+            "src": [], "scripts": [], "log": [],
+        }));
+        for _ in 0..5 {
+            push(json!({
+                "scene": "Scene_Map", "mapId": 1,
+                "window_title": {"t": "物語の始まり", "route": "window-title"},
+                "windows": [{"w": "Window_Custom", "r": [0, 0, 400, 120], "text": "勇者の冒険", "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": "勇者の冒険", "window": "menu", "cls": "Window_Custom", "raster": true, "route": "bitmap"}],
+                "drawn": [], "lines": [],
+                "src": [], "scripts": [], "log": [],
+            }));
+        }
+
+        // 3. Scene change with src provenance + battle log + plugin attribution, then 10 unchanged frames.
+        push(json!({
+            "scene": "Scene_Battle", "mapId": 2,
+            "window_title": {"t": "物語の始まり", "route": "window-title"},
+            "windows": [{"w": "Window_BattleLog", "r": [0, 0, 600, 80], "text": "スライムが現れた", "items": [], "index": -1, "open": true, "message_state": false}],
+            "visible": [{"t": "スライムが現れた", "window": "battle log", "cls": "Window_BattleLog", "plugin": "CustomHud.js", "raster": true, "route": "bitmap"}],
+            "drawn": [{"b": 0, "bitmap": 3, "w": "Window_BattleLog", "t": "スライムが現れた", "x": 8, "y": 8, "s": 24, "route": "bitmap"}],
+            "lines": [{"bitmap": 3, "w": "Window_BattleLog", "t": "スライムが現れた", "x": 8, "y": 8, "s": 24, "route": "bitmap"}],
+            "src": [{"t": "スライムが現れた", "w": "map 2, event 3, command 401"}],
+            "scripts": [],
+            "log": ["スライムが現れた"],
+        }));
+        for _ in 0..10 {
+            push(json!({
+                "scene": "Scene_Battle", "mapId": 2,
+                "window_title": {"t": "物語の始まり", "route": "window-title"},
+                "windows": [{"w": "Window_BattleLog", "r": [0, 0, 600, 80], "text": "スライムが現れた", "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": "スライムが現れた", "window": "battle log", "cls": "Window_BattleLog", "plugin": "CustomHud.js", "raster": true, "route": "bitmap"}],
+                "drawn": [], "lines": [],
+                "src": [], "scripts": [], "log": [],
+            }));
+        }
+
+        let src = "Japanese";
+        let tgt = "English";
+        let cfg = Settings::default();
+
+        // Run through OLD (unfiltered) path in home_old.
+        let (old_sightings, old_report, old_lines) = {
+            let home_old = crate::runtime::tests::TestHome::new();
+            let game = synthetic_game(&home_old.path().join("w299-dedup-old"));
+            let cov = CoverageActivity {
+                game: GameRef::from(&game),
+                active: AtomicBool::new(false),
+                context: CoverageContext::new(&game, &cfg, src, tgt).unwrap(),
+            };
+            let session = CoverageSession::new(&game.path, src, tgt).unwrap();
+            let mut ledger = Ledger::new(src, tgt);
+            for snap in &stream {
+                let mut line = serde_json::to_string(snap).unwrap();
+                line.push('\n');
+                crate::game_store::append_jsonl(&session.feed, line.as_bytes()).unwrap();
+                ledger.note_with_activity(snap, Some(&cov));
+            }
+            session.write(&ledger, ledger.queued_changes()).unwrap();
+            let lines = std::fs::read_to_string(&session.feed)
+                .unwrap()
+                .lines()
+                .count();
+            let sightings = drawn_sightings(&game, src, tgt).unwrap();
+            let report = coverage_report(&game.path, src, tgt).unwrap().unwrap();
+            (sightings, report, lines)
+        };
+
+        // Run through NEW (deduplicated) Collector::record path in home_new.
+        let (new_sightings, new_report, new_lines) = {
+            let home_new = crate::runtime::tests::TestHome::new();
+            let game = synthetic_game(&home_new.path().join("w299-dedup-new"));
+            let mut collector =
+                Collector::with_languages(home_new.path().join("observe"), src, tgt).unwrap();
+            collector.track_activity(&game, &cfg, src, tgt).unwrap();
+            for snap in &stream {
+                let bytes = serde_json::to_vec(snap).unwrap();
+                collector.record(&bytes).unwrap();
+            }
+            collector.coverage_stopped().unwrap();
+            let feed_path = collector.session.as_ref().unwrap().feed.clone();
+            let lines = std::fs::read_to_string(&feed_path).unwrap().lines().count();
+            let sightings = drawn_sightings(&game, src, tgt).unwrap();
+            let report = coverage_report(&game.path, src, tgt).unwrap().unwrap();
+            (sightings, report, lines)
+        };
+
+        assert_eq!(old_lines, stream.len());
+        assert!(
+            new_lines < old_lines / 2,
+            "new path should drop pure beats: old={old_lines}, new={new_lines}"
+        );
+        assert_eq!(
+            old_sightings, new_sightings,
+            "drawn_sightings must be identical between old and new paths"
+        );
+        assert_eq!(
+            old_report, new_report,
+            "coverage_report must be identical between old and new paths"
+        );
+        // Verify prefix superseding worked and transitory draw was kept.
+        assert!(!new_sightings.contains("勇"));
+        assert!(!new_sightings.contains("勇者"));
+        assert!(new_sightings.contains("勇者の冒険"));
+        assert!(new_sightings.contains("一瞬の警告メッセージ"));
+        assert!(new_sightings.contains("スライムが現れた"));
+    }
+
+    #[test]
+    fn draw_runs_ages_slots_by_tick_across_skipped_flushes() {
+        // "AB" drawn in a slot at tick 1, 12 quiet flushes (ticks 2..=13),
+        // then "ABCD" drawn in the same slot at tick 14. Both the old path
+        // (with all 12 quiet snapshots present) and the new path (with quiet
+        // flushes skipped by the plugin or dropped as pure beats by Collector)
+        // must age the slot past 8 flushes and keep both "AB" and "ABCD".
+        let snap = |tick: u64, text: &str, with_draw: bool| -> Value {
+            let drawn = if with_draw {
+                json!([{"b": 0, "bitmap": 1, "w": "Window_Custom", "t": text, "x": 12, "y": 16, "s": 24, "route": "bitmap"}])
+            } else {
+                json!([])
+            };
+            let lines = if with_draw {
+                json!([{"bitmap": 1, "w": "Window_Custom", "t": text, "x": 12, "y": 16, "s": 24, "route": "bitmap"}])
+            } else {
+                json!([])
+            };
+            json!({
+                "v": 3,
+                "tick": tick,
+                "ts": 1_700_000_000_000u64 + tick * 250,
+                "playtime": tick / 4,
+                "engine": "MZ",
+                "rendered_windows": true,
+                "scene": "Scene_Map",
+                "mapId": 1,
+                "windows": [{"w": "Window_Custom", "r": [0, 0, 400, 100], "text": text, "items": [], "index": -1, "open": true, "message_state": false}],
+                "visible": [{"t": text, "window": "menu", "cls": "Window_Custom", "raster": true, "route": "bitmap"}],
+                "drawn": drawn,
+                "lines": lines,
+                "src": [], "scripts": [], "log": [],
+            })
+        };
+
+        let mut full_stream = vec![snap(1, "AB", true)];
+        for tick in 2..=13 {
+            full_stream.push(snap(tick, "AB", false));
+        }
+        full_stream.push(snap(14, "ABCD", true));
+        let skipped_stream = vec![snap(1, "AB", true), snap(14, "ABCD", true)];
+
+        let src = "English";
+        let tgt = "Japanese";
+        let cfg = Settings::default();
+
+        // Old path: all 14 snapshots recorded unfiltered.
+        let (old_sightings, old_report) = {
+            let home = crate::runtime::tests::TestHome::new();
+            let game = synthetic_game(&home.path().join("w299-tick-old"));
+            let cov = CoverageActivity {
+                game: GameRef::from(&game),
+                active: AtomicBool::new(false),
+                context: CoverageContext::new(&game, &cfg, src, tgt).unwrap(),
+            };
+            let session = CoverageSession::new(&game.path, src, tgt).unwrap();
+            let mut ledger = Ledger::new(src, tgt);
+            for s in &full_stream {
+                let mut line = serde_json::to_string(s).unwrap();
+                line.push('\n');
+                crate::game_store::append_jsonl(&session.feed, line.as_bytes()).unwrap();
+                ledger.note_with_activity(s, Some(&cov));
+            }
+            session.write(&ledger, ledger.queued_changes()).unwrap();
+            (
+                drawn_sightings(&game, src, tgt).unwrap(),
+                coverage_report(&game.path, src, tgt).unwrap().unwrap(),
+            )
+        };
+
+        // New path A: Collector receives the full stream and drops the 12 pure beats.
+        let (dedup_sightings, dedup_report) = {
+            let home = crate::runtime::tests::TestHome::new();
+            let game = synthetic_game(&home.path().join("w299-tick-dedup"));
+            let mut collector =
+                Collector::with_languages(home.path().join("observe"), src, tgt).unwrap();
+            collector.track_activity(&game, &cfg, src, tgt).unwrap();
+            for s in &full_stream {
+                collector.record(&serde_json::to_vec(s).unwrap()).unwrap();
+            }
+            collector.coverage_stopped().unwrap();
+            (
+                drawn_sightings(&game, src, tgt).unwrap(),
+                coverage_report(&game.path, src, tgt).unwrap().unwrap(),
+            )
+        };
+
+        // New path B: plugin skipped the 12 quiet flushes; Collector sees only tick 1 and tick 14.
+        let (skipped_sightings, skipped_report) = {
+            let home = crate::runtime::tests::TestHome::new();
+            let game = synthetic_game(&home.path().join("w299-tick-skipped"));
+            let mut collector =
+                Collector::with_languages(home.path().join("observe"), src, tgt).unwrap();
+            collector.track_activity(&game, &cfg, src, tgt).unwrap();
+            for s in &skipped_stream {
+                collector.record(&serde_json::to_vec(s).unwrap()).unwrap();
+            }
+            collector.coverage_stopped().unwrap();
+            (
+                drawn_sightings(&game, src, tgt).unwrap(),
+                coverage_report(&game.path, src, tgt).unwrap().unwrap(),
+            )
+        };
+
+        assert!(old_sightings.contains("AB") && old_sightings.contains("ABCD"));
+        assert_eq!(dedup_sightings, old_sightings);
+        assert_eq!(skipped_sightings, old_sightings);
+        assert_eq!(dedup_report, old_report);
+        assert_eq!(skipped_report, old_report);
+
+        // Fallback: missing or backwards tick falls back to counting snapshots.
+        let mut runs = DrawRuns::default();
+        let mut first = snap(50, "AB", true);
+        assert!(runs.normalize(&mut first).is_empty());
+        let mut restart = snap(1, "ABCD", true);
+        let superseded = runs.normalize(&mut restart);
+        assert!(
+            superseded.contains("AB"),
+            "backwards tick must fall back to +1 frame and supersede prefix"
+        );
+
+        let mut no_tick_runs = DrawRuns::default();
+        let mut a = snap(1, "AB", true);
+        a.as_object_mut().unwrap().remove("tick");
+        let mut b = snap(2, "ABCD", true);
+        b.as_object_mut().unwrap().remove("tick");
+        assert!(no_tick_runs.normalize(&mut a).is_empty());
+        assert!(no_tick_runs.normalize(&mut b).contains("AB"));
+    }
+
+    #[test]
+    fn session_lookahead_does_not_recompute_after_session_scan_seeded_it() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = isolated_synthetic_game(&home);
+        std::fs::create_dir_all(game.path.join("js/plugins")).unwrap();
+        std::fs::write(
+            game.path.join("js/plugins.js"),
+            r#"var $plugins = [{"name":"LookaheadPlugin","status":true,"parameters":{"label":"探索開始"}}];"#,
+        )
+        .unwrap();
+        std::fs::write(
+            game.path.join("js/plugins/LookaheadPlugin.js"),
+            "Window_Base.prototype.testLabel = function() { this.drawText('プラグイン表示', 0, 0); };",
+        )
+        .unwrap();
+        let copy = crate::workdir::prepare_with_mode(
+            &game,
+            "Japanese",
+            "English",
+            crate::workdir::CopyMode::Reuse,
+            &mut |_| {},
+        )
+        .unwrap();
+        let cfg = Settings::default();
+        let feed = crate::game_store::copy_path(copy.as_ref(), FEED_FILE);
+        let dir = feed_dir(&game);
+        let mut session =
+            start_session(&feed, &dir, &cfg, "Japanese", "English", 0, |_| {}).unwrap();
+        let memo = crate::pipeline::scan_memo::ScanMemo::default();
+        session.collector.seed_scan(&memo);
+        let scan = memo.current().expect("session scan must be seeded");
+        let found = crate::pipeline::session_lookahead(&game, &cfg, &scan, ("Japanese", "English"));
+        assert!(
+            !found.is_empty(),
+            "fixture plugin must produce lookahead candidates"
+        );
+        assert_eq!(
+            scan.lookahead_runs(),
+            0,
+            "session_lookahead must reuse the candidates seeded by CoverageContext::new"
+        );
+        let _ = session.finish();
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn first_autofix_round_reuses_session_scan_with_same_settings() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = isolated_synthetic_game(&home);
+        let copy = crate::workdir::prepare_with_mode(
+            &game,
+            "Japanese",
+            "English",
+            crate::workdir::CopyMode::Reuse,
+            &mut |_| {},
+        )
+        .unwrap();
+        // Use non-default scan settings that are NOT on disk (try_load_config
+        // would disagree) and a per-game pinned source.
+        let mut cfg = Settings::from_iter([
+            ("translate_plugin_sources".into(), json!(false)),
+            ("translate_script_literals".into(), json!(false)),
+            ("source_language".into(), json!("Japanese")),
+            ("target_language".into(), json!("English")),
+        ]);
+        crate::lang::selection::pin_game_source(&mut cfg, &game.path, "Japanese");
+        let feed = crate::game_store::copy_path(copy.as_ref(), FEED_FILE);
+        let dir = feed_dir(&game);
+        let mut session =
+            start_session(&feed, &dir, &cfg, "Japanese", "English", 0, |_| {}).unwrap();
+        let memo = crate::pipeline::scan_memo::ScanMemo::default();
+        session.collector.seed_scan(&memo);
+
+        // Simulate Round 1 of autofix::run_batch with the same per-game config.
+        let chosen =
+            crate::pipeline::scan_memo::paired_settings(&cfg, &game.path, "Japanese", "English");
+        let ctl = crate::pipeline::Ctl::default();
+        let (_, reused) = crate::pipeline::session_scan(&game, &chosen, &ctl, &memo).unwrap();
+        assert!(
+            reused,
+            "first Auto fix round must reuse the session scan seeded by start_session"
+        );
+        assert_eq!(
+            memo.extractions(),
+            0,
+            "no second extraction may run when settings match"
+        );
+        let _ = session.finish();
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn start_session_warms_drawn_sightings_in_background_with_identical_results() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = isolated_synthetic_game(&home);
+        let copy = crate::workdir::prepare_with_mode(
+            &game,
+            "Japanese",
+            "English",
+            crate::workdir::CopyMode::Reuse,
+            &mut |_| {},
+        )
+        .unwrap();
+        let src = "Japanese";
+        let tgt = "English";
+        let cov_dir = coverage_dir(&game.path, src, tgt).unwrap();
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        let row = json!({
+            "v": 3,
+            "scene": "Scene_Map",
+            "mapId": 1,
+            "rendered_windows": true,
+            "windows": [],
+            "lines": [{"w": "Window_Base", "bitmap": 1, "x": 10, "y": 20, "t": "WarmHistoryLine"}],
+            "drawn": [{"w": "Window_Base", "b": 1, "x": 10, "y": 20, "t": "WarmHistoryLine"}],
+            "visible": []
+        });
+        write_test_session(&cov_dir, "session-0001", &[row]);
+
+        let expected = drawn_sightings(&game, src, tgt).unwrap();
+        assert!(expected.contains("WarmHistoryLine"));
+
+        let cfg = Settings::default();
+        let feed = crate::game_store::copy_path(copy.as_ref(), FEED_FILE);
+        let dir = feed_dir(&game);
+        let mut session = start_session(&feed, &dir, &cfg, src, tgt, 0, |_| {}).unwrap();
+        // Wait for the background warm thread to finish, then verify the first
+        // drawn_sightings call on this thread decodes 0 rows and returns the
+        // exact same set.
+        if let Some(warm) = session.warm.take() {
+            warm.join().unwrap();
+        }
+        let scan = session.collector.scan().expect("session scan");
+        let before = sighting_rows_decoded();
+        let actual = scan.drawn_sightings(&game, src, tgt).unwrap();
+        assert_eq!(
+            sighting_rows_decoded() - before,
+            0,
+            "first round must find the warmed sightings already decoded"
+        );
+        assert_eq!(actual, expected);
+        let _ = session.finish();
+        let _ = std::fs::remove_dir_all(&copy);
     }
 }

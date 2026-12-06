@@ -40,15 +40,14 @@ unicode-script = "0.5"
 # Glyph advances for wrapping VX Ace text at inject time (already in the tree via egui).
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 ureq = { version = "3.5.1", default-features = false, features = ["json", "rustls"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 libc = "0.2"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }

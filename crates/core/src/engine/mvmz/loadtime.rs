@@ -196,12 +196,19 @@ impl Op {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The operations that turn `original` into `translated`. A same-length
 /// array or same-keyed object is compared member by member; a list whose
 /// length changed (a message block that gained or lost `401` lines) becomes
 /// one splice over the span between its first and last differing command,
 /// guarded by the hash of the whole original list.
 pub(crate) fn diff(original: &Value, translated: &Value) -> Vec<Op> {
+    #[cfg(test)]
+    DIFF_CALLS.with(|c| c.set(c.get() + 1));
     let mut ops = Vec::new();
     walk(original, translated, &mut Vec::new(), &mut ops);
     ops
@@ -403,6 +410,7 @@ fn value_at<'a>(root: &'a Value, at: &[String]) -> Option<&'a Value> {
 }
 
 /// The operations for one file and the labels moved out of them.
+#[cfg(test)]
 pub(crate) fn file_ops(
     file: &str,
     original: &Value,
@@ -442,11 +450,15 @@ pub(crate) fn compared_names(
     let mut files = DATABASE_NAMES.to_vec();
     files.push("System.json");
     for file in files {
-        let Ok((data, None)) = data::load_data_file(&layout::data_path(game, file)) else {
+        let Ok(cached) = data::load_data_file_shared(&layout::data_path(game, file)) else {
             continue;
         };
+        if cached.var_name.is_some() {
+            continue;
+        }
+        let data = &cached.value;
         let mut found = Vec::new();
-        find_strings(&data, &mut Vec::new(), &mut |at, text| {
+        find_strings(data, &mut Vec::new(), &mut |at, text| {
             if ex.backstop_names.contains(text) {
                 found.push((at.to_vec(), text.to_owned()));
             }
@@ -562,26 +574,48 @@ pub(crate) fn file_entry(
     file: &str,
     translated: &Value,
     labels: &mut Labels,
-) -> Result<(Value, Vec<Op>)> {
-    let (original, _) = data::load_data_file(&layout::data_path(game, file))
+) -> Result<(
+    std::sync::Arc<crate::engine::snapshot::CachedDataFile>,
+    Vec<Op>,
+)> {
+    let original = data::load_data_file_shared(&layout::data_path(game, file))
         .with_context(|| format!("reading the original {file}"))?;
-    let ops = file_ops(file, &original, translated, labels);
-    let mut expected = translated.clone();
-    for op in diff(&original, translated) {
-        if let Op::Set { at, .. } = &op {
+    let all_ops = diff(&original.value, translated);
+    let mut ops = Vec::with_capacity(all_ops.len());
+    let mut label_paths: Vec<Vec<String>> = Vec::new();
+    for op in all_ops {
+        if let Op::Set { at, to, .. } = &op {
             if is_label_field(file, at) {
-                if let (Some(target), Some(source)) =
-                    (resolve_mut(&mut expected, at), value_at(&original, at))
+                if let (Some(Value::String(source)), Value::String(answer)) =
+                    (value_at(&original.value, at), to)
                 {
-                    *target = source.clone();
+                    labels.add(source, answer, format!("{file}:{}", pointer(at)));
                 }
+                label_paths.push(at.clone());
+                continue;
             }
         }
+        ops.push(op);
     }
-    let mut replayed = original.clone();
+    let mut expected_owned;
+    let expected: &Value = if label_paths.is_empty() {
+        translated
+    } else {
+        expected_owned = translated.clone();
+        for at in &label_paths {
+            if let (Some(target), Some(source)) = (
+                resolve_mut(&mut expected_owned, at),
+                value_at(&original.value, at),
+            ) {
+                *target = source.clone();
+            }
+        }
+        &expected_owned
+    };
+    let mut replayed = original.value.clone();
     let (_, skipped) = apply_ops(&mut replayed, &ops);
     anyhow::ensure!(
-        skipped.is_empty() && replayed == expected,
+        skipped.is_empty() && replayed == *expected,
         "the operations for {file} do not reproduce the injected file"
     );
     Ok((original, ops))
@@ -589,10 +623,17 @@ pub(crate) fn file_entry(
 
 /// The first 16 hex digits of the SHA-256 of the original `System.json`.
 pub(crate) fn fingerprint(game: &Game) -> String {
-    data::read_data_bytes(&layout::data_path(game, "System.json"))
-        .map(|bytes| {
-            use sha2::Digest;
-            let digest = sha2::Sha256::digest(&bytes);
+    let path = layout::data_path(game, "System.json");
+    let digest = crate::engine::snapshot::for_path(&path)
+        .and_then(|snap| snap.data_file_sha256(&path))
+        .or_else(|| {
+            data::read_data_bytes(&path).ok().map(|bytes| {
+                use sha2::Digest;
+                sha2::Sha256::digest(&bytes).into()
+            })
+        });
+    digest
+        .map(|digest| {
             digest[..8]
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -615,7 +656,7 @@ pub(crate) fn build(
     let mut choice_notes_all = Vec::new();
     for (file, translated) in &captured.data {
         let (original, ops) = file_entry(game, file, translated, &mut labels)?;
-        choice_notes_all.extend(choice_notes(file, &original, ex, &labels));
+        choice_notes_all.extend(choice_notes(file, &original.value, ex, &labels));
         if !ops.is_empty() {
             operations += ops.len();
             files.insert(
@@ -625,7 +666,7 @@ pub(crate) fn build(
         }
     }
     if let Some(translated) = &captured.plugins {
-        let original = plugins::read(game).context("reading the original plugin list")?;
+        let original = plugins::read_shared(game).context("reading the original plugin list")?;
         let ops = loadtime_plugins::param_ops(&original, translated, &mut labels)?;
         if !ops.is_empty() {
             operations += ops.len();
@@ -970,8 +1011,20 @@ pub(crate) fn restore_data_files(game: &Game, copy: &Path) -> Result<usize> {
             continue;
         }
         let relative = format!("{}/{name}", game.data_base);
-        let original = data::read_data_bytes(&entry.path())?;
+        let orig_path = entry.path();
         let target = copy.join(&relative);
+        if let Some(orig_sha) = crate::engine::snapshot::for_path(&orig_path)
+            .and_then(|s| s.data_file_sha256(&orig_path))
+        {
+            if let Ok(copy_bytes) = data::read_data_bytes(&target) {
+                use sha2::Digest;
+                let copy_sha: [u8; 32] = sha2::Sha256::digest(&copy_bytes).into();
+                if copy_sha == orig_sha {
+                    continue;
+                }
+            }
+        }
+        let original = data::read_data_bytes(&orig_path)?;
         if data::read_data_bytes(&target).ok().as_deref() != Some(original.as_slice()) {
             data::write_bytes(copy, &relative, &original)?;
             restored += 1;
@@ -1252,6 +1305,64 @@ mod tests {
         assert_eq!(
             take_mismatches(dir.path()),
             [json!({"where": "data/Map001.json:/events/1", "state": "queued", "tries": 1})]
+        );
+    }
+
+    #[test]
+    fn file_entry_computes_diff_once_per_file() {
+        let dir = Scratch::new("diff-once");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let original = json!({
+            "displayName": "古い城",
+            "events": [
+                null,
+                {
+                    "id": 1,
+                    "pages": [{
+                        "list": [
+                            {"code": 401, "indent": 0, "parameters": ["こんにちは。"]},
+                            {"code": 0, "indent": 0, "parameters": []}
+                        ]
+                    }]
+                }
+            ]
+        });
+        let translated = json!({
+            "displayName": "Old Castle",
+            "events": [
+                null,
+                {
+                    "id": 1,
+                    "pages": [{
+                        "list": [
+                            {"code": 401, "indent": 0, "parameters": ["Hello."]},
+                            {"code": 0, "indent": 0, "parameters": []}
+                        ]
+                    }]
+                }
+            ]
+        });
+        std::fs::write(data_dir.join("Map001.json"), original.to_string()).unwrap();
+        let game = Game {
+            path: dir.path().to_path_buf(),
+            engine: crate::engine::EngineKind::Mz,
+            exe: None,
+            title: String::new(),
+            js_base: "js".into(),
+            data_base: "data".into(),
+        };
+        let mut labels = Labels::default();
+        DIFF_CALLS.with(|c| c.set(0));
+        let (cached_orig, ops) =
+            file_entry(&game, "Map001.json", &translated, &mut labels).unwrap();
+        let calls = DIFF_CALLS.with(|c| c.get());
+        assert_eq!(calls, 1, "file_entry must compute diff() once, not twice");
+        assert_eq!(cached_orig.value, original);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            labels.rows.get("古い城").map(|(to, _)| to.as_str()),
+            Some("Old Castle")
         );
     }
 }

@@ -92,26 +92,55 @@ fn loose_path(root: &Path, name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_file())
 }
 
-/// A data file of the game at `root`: loose first, then from its archive.
-/// Missing everywhere is a `NotFound` I/O error.
-pub(crate) fn read_data(root: &Path, name: &str) -> Result<Vec<u8>> {
+fn read_data_disk(root: &Path, name: &str) -> Result<Vec<u8>> {
     if let Some(path) = loose_path(root, name) {
         anyhow::ensure!(
             path.metadata()?.len() <= MAX_RECORD,
             "oversize VX Ace record {name}"
         );
+        crate::engine::snapshot::record_disk_read(&path);
         return Ok(std::fs::read(path)?);
     }
     if let Some(archive) = open_archive(root)? {
         if let Some(bytes) = archive.data_file(name)? {
+            crate::engine::snapshot::record_disk_read(&root.join(DATA_DIR).join(name));
             return Ok(bytes);
         }
     }
     Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
 }
 
-/// The names of the game's data files, loose and archived.
-pub(crate) fn data_names(root: &Path) -> Vec<String> {
+/// A data file of the game at `root`: loose first, then from its archive.
+/// Missing everywhere is a `NotFound` I/O error.
+pub(crate) fn read_data(root: &Path, name: &str) -> Result<Vec<u8>> {
+    if let Some(snap) = crate::engine::snapshot::for_root(root) {
+        return Ok((*snap.vxace_entry(name, || read_data_disk(root, name))?.bytes).clone());
+    }
+    read_data_disk(root, name)
+}
+
+/// Shared raw bytes and parsed Marshal document for a VX Ace data file.
+fn load_bytes_and_doc(
+    root: &Path,
+    name: &str,
+) -> Result<(std::sync::Arc<Vec<u8>>, std::sync::Arc<Doc>)> {
+    if let Some(snap) = crate::engine::snapshot::for_root(root) {
+        let entry = snap.vxace_entry(name, || read_data_disk(root, name))?;
+        let doc = snap.vxace_doc(&entry)?;
+        return Ok((std::sync::Arc::clone(&entry.bytes), doc));
+    }
+    let bytes = std::sync::Arc::new(read_data_disk(root, name)?);
+    let doc = std::sync::Arc::new(Doc::parse(&bytes)?);
+    Ok((bytes, doc))
+}
+
+/// Shared parsed Marshal document for a VX Ace data file, cached in the active
+/// run snapshot when present.
+pub(crate) fn load_doc_shared(root: &Path, name: &str) -> Result<std::sync::Arc<Doc>> {
+    Ok(load_bytes_and_doc(root, name)?.1)
+}
+
+fn data_names_uncached(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root.join(DATA_DIR))
         .into_iter()
         .flatten()
@@ -135,10 +164,21 @@ pub(crate) fn data_names(root: &Path) -> Vec<String> {
     names
 }
 
-/// An `.rvdata2` path as the JSON MV/MZ readers expect, so shared code that
-/// reads a data file by path (scene context, speakers) sees VX Ace data too.
-/// The file may live in the archive beside its `Data/` folder.
-pub(crate) fn json_at(path: &Path) -> Result<Value> {
+/// Shared list of VX Ace data file names, cached in the active run snapshot.
+pub(crate) fn data_names_shared(root: &Path) -> std::sync::Arc<Vec<String>> {
+    if let Some(snap) = crate::engine::snapshot::for_root(root) {
+        return snap.vxace_data_names(|| data_names_uncached(root));
+    }
+    std::sync::Arc::new(data_names_uncached(root))
+}
+
+/// The names of the game's data files, loose and archived.
+pub(crate) fn data_names(root: &Path) -> Vec<String> {
+    (*data_names_shared(root)).clone()
+}
+
+/// Shared JSON view of an `.rvdata2` path, cached in the active run snapshot.
+pub(crate) fn json_at_shared(path: &Path) -> Result<std::sync::Arc<Value>> {
     let name = path
         .file_name()
         .context("data path without a file name")?
@@ -147,7 +187,18 @@ pub(crate) fn json_at(path: &Path) -> Result<Value> {
         .parent()
         .and_then(Path::parent)
         .context("data path without a game folder")?;
-    Doc::parse(&read_data(root, &name)?)?.to_json()
+    if let Some(snap) = crate::engine::snapshot::for_root(root) {
+        let entry = snap.vxace_entry(&name, || read_data_disk(root, &name))?;
+        return snap.vxace_json(&entry);
+    }
+    Ok(std::sync::Arc::new(
+        Doc::parse(&read_data_disk(root, &name)?)?.to_json()?,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn json_at(path: &Path) -> Result<Value> {
+    Ok((*json_at_shared(path)?).clone())
 }
 
 /// Whether an error is a missing file, through any added context.
@@ -175,7 +226,7 @@ fn is_save_name(name: &str) -> bool {
 
 /// Script sources from `Scripts.rvdata2`: [id, name, zlib-compressed code].
 pub(crate) fn scripts(root: &Path) -> Result<Vec<String>> {
-    let doc = Doc::parse(&read_data(root, "Scripts.rvdata2")?)?;
+    let doc = load_doc_shared(root, "Scripts.rvdata2")?;
     let mut out = Vec::new();
     for &entry in doc.items(doc.root()) {
         let Some(&code) = doc.items(entry).get(2) else {
@@ -430,12 +481,12 @@ fn apply_file(
     cache: &TranslationCache,
     log: &mut dyn FnMut(&str),
 ) -> Result<(usize, usize, usize)> {
-    let original = match read_data(&game.path, file) {
-        Ok(bytes) => bytes,
+    let (original, cached_doc) = match load_bytes_and_doc(&game.path, file) {
+        Ok(pair) => pair,
         Err(error) if is_not_found(&error) => return Ok((0, 0, 0)),
         Err(error) => return Err(error.context(format!("reading {file}"))),
     };
-    let mut doc = Doc::parse(&original).with_context(|| format!("reading {file}"))?;
+    let mut doc = (*cached_doc).clone();
     let metrics = metrics(&game.path);
     let mut applied = 0;
     let mut refused = 0;
@@ -470,7 +521,7 @@ fn apply_file(
         }
     }
     let bytes = if applied == 0 {
-        original
+        (*original).clone()
     } else {
         doc.to_bytes().with_context(|| format!("writing {file}"))?
     };
@@ -611,10 +662,6 @@ impl DataAdapter for VxAce {
             "text fit: wrapped as written, measured with {}",
             metrics(&game.path).source
         ))
-    }
-
-    fn foreign_data_json(&self, path: &Path) -> Option<Result<Value>> {
-        is_data_path(path).then(|| json_at(path))
     }
 
     fn prepare_copy(&self, copy: &Path, log: &mut dyn FnMut(&str)) -> Result<()> {

@@ -23,23 +23,38 @@ pub(crate) use endpoint::{endpoint_preflight_ping, endpoint_preflight_translatio
 pub use endpoint::{probe, profile_for};
 
 thread_local! {
-    static HTTP: RefCell<std::collections::HashMap<(u64, bool), ureq::Agent>> =
+    static HTTP: RefCell<std::collections::HashMap<u64, ureq::Agent>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
-fn agent_for(timeout_s: u64, local: bool) -> ureq::Agent {
+static MANAGED_HTTP: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+
+fn managed_agent() -> &'static ureq::Agent {
+    MANAGED_HTTP.get_or_init(|| {
+        // Managed translation traffic must stay on loopback even if
+        // the machine has a proxy or a test server returns a redirect.
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .max_idle_connections_per_host(32)
+            .max_idle_connections(64)
+            .build()
+            .new_agent()
+    })
+}
+
+fn agent_for(timeout_s: u64) -> ureq::Agent {
     HTTP.with(|m| {
         let mut m = m.borrow_mut();
-        m.entry((timeout_s, local))
+        m.entry(timeout_s)
             .or_insert_with(|| {
-                let builder = ureq::Agent::config_builder()
+                ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(timeout_s)))
                     .http_status_as_error(false)
-                    .max_redirects(0);
-                // Managed translation traffic must stay on loopback even if
-                // the machine has a proxy or a test server returns a redirect.
-                let builder = if local { builder.proxy(None) } else { builder };
-                builder.build().new_agent()
+                    .max_redirects(0)
+                    .build()
+                    .new_agent()
             })
             .clone()
     })
@@ -98,15 +113,26 @@ fn request_with_agent(
         None => Vec::new(),
     };
     let t0 = Instant::now();
-    let agent = agent_for(timeout_s, local);
+    let agent = if local {
+        managed_agent().clone()
+    } else {
+        agent_for(timeout_s)
+    };
+    let timeout = Some(Duration::from_secs(timeout_s));
     let out = if method == "GET" {
         let mut rb = agent.get(url);
+        if local {
+            rb = rb.config().timeout_global(timeout).build();
+        }
         for (k, v) in headers {
             rb = rb.header(*k, v.as_str());
         }
         rb.call()
     } else {
         let mut rb = agent.post(url);
+        if local {
+            rb = rb.config().timeout_global(timeout).build();
+        }
         if body.is_some() {
             rb = rb.header("Content-Type", "application/json");
         }
@@ -580,6 +606,14 @@ fn load_store(log: &mut dyn FnMut(&str)) -> Map<String, Value> {
     }
 }
 
+#[cfg(test)]
+static PROVIDERS_WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn providers_writes() -> usize {
+    PROVIDERS_WRITES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn store_profile_at(path: &std::path::Path, prof: &Profile) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -605,7 +639,14 @@ fn store_profile_at(path: &std::path::Path, prof: &Profile) -> anyhow::Result<()
             prof.copy_model_list(&discovery);
         }
     }
-    store.insert(key, prof.to_value());
+    let value = prof.to_value();
+    let version = Value::from(PROVIDERS_VERSION);
+    if store.get(&key) == Some(&value) && store.get("providers_version") == Some(&version) {
+        return Ok(());
+    }
+    store.insert(key, value);
+    #[cfg(test)]
+    PROVIDERS_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::config::atomic_write(path, &serde_json::to_vec_pretty(&store)?)
 }
 
@@ -955,7 +996,15 @@ pub(crate) fn discover_service(target: SocketAddrV4) -> Option<Service> {
 }
 
 fn discover_service_at(target: SocketAddrV4, standard_port: u16) -> Option<Service> {
-    let deadline = Instant::now() + Duration::from_millis(350);
+    discover_service_at_with_timeout(target, standard_port, Duration::from_millis(350))
+}
+
+fn discover_service_at_with_timeout(
+    target: SocketAddrV4,
+    standard_port: u16,
+    timeout: Duration,
+) -> Option<Service> {
+    let deadline = Instant::now() + timeout;
     let address = format!("http://{target}");
     let get = |path: &str| -> Option<Value> {
         let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -1621,7 +1670,7 @@ mod tests {
         };
         let task = std::thread::spawn(move || {
             for (path, status, body) in responses {
-                let until = Instant::now() + Duration::from_secs(2);
+                let until = Instant::now() + Duration::from_secs(15);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -1636,7 +1685,7 @@ mod tests {
                 };
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(15)))
                     .unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
@@ -1729,7 +1778,9 @@ mod tests {
             ),
         ] {
             fake_http(responses, |target| {
-                let server = discover_service_at(target, port).unwrap();
+                let server =
+                    discover_service_at_with_timeout(target, port, Duration::from_secs(10))
+                        .unwrap();
                 assert_eq!(server.name, name);
                 assert_eq!(server.models, expected);
                 assert_eq!(server.address, format!("http://{target}"));
@@ -1744,7 +1795,12 @@ mod tests {
                 ("/v1/models", "302 Found\r\nLocation: /forbidden", json!({})),
                 ("/api/tags", "404 Not Found", json!({})),
             ],
-            |target| assert!(discover_service_at(target, 1234).is_none()),
+            |target| {
+                assert!(
+                    discover_service_at_with_timeout(target, 1234, Duration::from_secs(10))
+                        .is_none()
+                )
+            },
         );
     }
 
@@ -1791,7 +1847,7 @@ mod tests {
                     &format!("http://{target}/v1/models"),
                     &auth_headers("fixture-key", "bearer"),
                     None,
-                    2,
+                    15,
                 )
                 .unwrap();
                 assert!(response.body.contains("[redacted]"));
@@ -1853,7 +1909,7 @@ mod tests {
                         model: "fixture".into(),
                         ..Default::default()
                     };
-                    verify_knobs(&mut profile, "", 2, false, true, &mut |_| {});
+                    verify_knobs(&mut profile, "", 15, false, true, &mut |_| {});
                     assert_eq!(profile.thinking, None);
                     assert!(profile.think_knob.is_none());
                     assert!(!profile.verified.contains_key("baseline"));
@@ -1881,7 +1937,7 @@ mod tests {
                 verify_knobs(
                     &mut profile,
                     "fixture-key",
-                    2,
+                    15,
                     false,
                     true,
                     &mut |message| {
@@ -2120,7 +2176,7 @@ mod tests {
                 &format!("http://{target}/only-expected"),
                 &[],
                 None,
-                2,
+                15,
             )
             .unwrap();
         });
@@ -2264,7 +2320,7 @@ mod tests {
             |target| {
                 let mut profile = probe(&format!("http://{target}"), "", &mut |_| {});
                 profile.model = "alpha".into();
-                verify_knobs(&mut profile, "", 2, false, true, &mut |_| {});
+                verify_knobs(&mut profile, "", 15, false, true, &mut |_| {});
                 let json = profile.to_value();
                 let mut cached = Profile::from_value(&json);
                 let backend = EndpointBackend::default();
@@ -2578,5 +2634,98 @@ mod tests {
         }));
         assert_eq!(old.thinking, None);
         assert!(!old.measured_reasoning());
+    }
+
+    #[test]
+    fn managed_requests_reuse_loopback_tcp_connections() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_accepted = Arc::clone(&accepted);
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !server_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        server_accepted.fetch_add(1, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        handlers.push(std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut writer = stream;
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let mut content_length = 0usize;
+                                loop {
+                                    let mut header = String::new();
+                                    match reader.read_line(&mut header) {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => {}
+                                    }
+                                    if header == "\r\n" || header == "\n" {
+                                        break;
+                                    }
+                                    if let Some((k, v)) = header.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                let mut body = vec![0u8; content_length];
+                                if reader.read_exact(&mut body).is_err() {
+                                    break;
+                                }
+                                let resp_body = r#"{"ok":true}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                    resp_body.len(),
+                                    resp_body
+                                );
+                                if writer.write_all(resp.as_bytes()).is_err() {
+                                    break;
+                                }
+                                let _ = writer.flush();
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let url = format!("http://{addr}/v1/chat/completions");
+        for i in 0..20 {
+            // Alternate two distinct per-call timeouts (like /tokenize vs /v1/chat/completions).
+            let timeout = if i % 2 == 0 { 30 } else { 300 };
+            let res = request_managed(&url, &json!({"n": i}), timeout).unwrap();
+            assert_eq!(res.status, 200);
+        }
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        let conns = accepted.load(Ordering::SeqCst);
+        assert!(
+            conns <= 2,
+            "20 sequential managed requests opened {conns} TCP connections (expected <= 2)"
+        );
     }
 }

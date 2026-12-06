@@ -9,6 +9,7 @@ const DEFAULT_RAM_PER_SLOT: u64 = 256 << 20;
 
 /// Resource snapshot for an existing model server. Unknown resource levels
 /// leave the caller at one request at a time.
+#[derive(Clone, Copy, Debug)]
 pub struct SlotHardware {
     pub self_host: bool,
     pub on_gpu: bool,
@@ -96,6 +97,15 @@ impl RamPressure {
     }
 }
 
+#[derive(Default)]
+struct WindowTotals {
+    rows: f64,
+    output_chars: f64,
+    failures: f64,
+    elapsed: f64,
+    request_seconds: f64,
+}
+
 /// Compare consecutive groups at the same load to avoid reacting to one short
 /// batch or to a cache dependency that temporarily leaves slots idle.
 pub(crate) struct DispatchWidth {
@@ -103,15 +113,17 @@ pub(crate) struct DispatchWidth {
     allowed: Vec<usize>,
     previous: Option<(f64, f64, f64)>,
     samples: usize,
-    totals: [f64; 4],
+    totals: WindowTotals,
     settle: usize,
     slow_windows: usize,
     check_latency: bool,
+    adaptive_throughput: bool,
 }
 
 pub(crate) struct DispatchSample {
     pub width: usize,
     pub rows: usize,
+    pub output_chars: usize,
     pub failures: usize,
     pub elapsed: f64,
     pub request_seconds: f64,
@@ -125,15 +137,39 @@ impl DispatchWidth {
             allowed,
             previous: None,
             samples: 0,
-            totals: [0.0; 4],
+            totals: WindowTotals::default(),
             settle: 0,
             slow_windows: 0,
             check_latency,
+            adaptive_throughput: true,
         }
+    }
+
+    /// Self Host starts at its hardware-sized slot count and only steps down on
+    /// real signals (errors, memory pressure, or the managed slot limit
+    /// dropping), not when lines get longer.
+    pub(crate) fn managed(allowed: Vec<usize>) -> Self {
+        let mut controller = Self {
+            current: 0,
+            allowed,
+            previous: None,
+            samples: 0,
+            totals: WindowTotals::default(),
+            settle: 0,
+            slow_windows: 0,
+            check_latency: false,
+            adaptive_throughput: false,
+        };
+        controller.start_wide();
+        controller
     }
 
     pub(crate) fn width(&self) -> usize {
         self.allowed[self.current]
+    }
+
+    pub(crate) fn max_width(&self) -> usize {
+        self.allowed.iter().copied().max().unwrap_or(1)
     }
 
     /// Start at the widest allowed width: a short run (an Auto fix batch)
@@ -156,7 +192,7 @@ impl DispatchWidth {
         }
         self.previous = None;
         self.samples = 0;
-        self.totals = [0.0; 4];
+        self.totals = WindowTotals::default();
         self.settle = 4;
         self.slow_windows = 0;
     }
@@ -170,20 +206,38 @@ impl DispatchWidth {
             return;
         }
         self.samples += 1;
-        self.totals[0] += sample.rows as f64;
-        self.totals[1] += sample.failures as f64;
-        self.totals[2] += sample.elapsed;
-        self.totals[3] += sample.request_seconds;
+        self.totals.rows += sample.rows as f64;
+        self.totals.output_chars += sample.output_chars as f64;
+        self.totals.failures += sample.failures as f64;
+        self.totals.elapsed += sample.elapsed;
+        self.totals.request_seconds += sample.request_seconds;
         if self.samples < 3 {
             return;
         }
-        let [rows, failures, elapsed, latency] = std::mem::take(&mut self.totals);
+        let totals = std::mem::take(&mut self.totals);
         self.samples = 0;
         let measured = (
-            (rows - failures) / elapsed.max(f64::EPSILON),
-            latency / rows.max(1.0),
-            failures / rows.max(1.0),
+            totals.output_chars / totals.elapsed.max(f64::EPSILON),
+            totals.request_seconds / totals.rows.max(1.0),
+            totals.failures / totals.rows.max(1.0),
         );
+        if !self.adaptive_throughput {
+            let baseline_failures = self.previous.map_or(0.0, |(_, _, failures)| failures);
+            if measured.2 > baseline_failures + 0.02 {
+                self.current = self.current.saturating_sub(1);
+                self.previous = None;
+                self.settle = 2;
+                self.slow_windows = 0;
+                return;
+            }
+            if self.settle > 0 {
+                self.settle -= 1;
+            } else if self.current + 1 < self.allowed.len() {
+                self.current += 1;
+                self.previous = Some(measured);
+            }
+            return;
+        }
         if let Some((throughput, latency, failures)) = self.previous {
             let latency_rising = self.check_latency && measured.1 > latency * 1.5;
             let error_rate_rising = measured.2 > failures + 0.02;
@@ -364,6 +418,7 @@ mod tests {
                 dispatch.observe(DispatchSample {
                     width,
                     rows: 30,
+                    output_chars: 30 * 20,
                     failures: 0,
                     elapsed: 1800.0 / lines_per_minute,
                     request_seconds: 15.0,
@@ -385,6 +440,7 @@ mod tests {
         let sample = |width, elapsed, request_seconds, pressure| DispatchSample {
             width,
             rows: width * 10,
+            output_chars: width * 10 * 20,
             failures: 0,
             elapsed,
             request_seconds,
@@ -404,5 +460,105 @@ mod tests {
         assert_eq!(dispatch.width(), 2);
         dispatch.observe(sample(2, 0.5, 0.5, true));
         assert_eq!(dispatch.width(), 1);
+    }
+
+    #[test]
+    fn self_host_starts_wide_holds_across_longer_text_and_steps_down_on_errors_or_pressure() {
+        let mut dispatch = DispatchWidth::managed(vec![1, 2, 4, 8]);
+        assert_eq!(
+            dispatch.width(),
+            8,
+            "Self Host must start at its sized slot count"
+        );
+        // 12 short-line samples (fast lines/sec).
+        for _ in 0..12 {
+            dispatch.observe(DispatchSample {
+                width: 8,
+                rows: 8,
+                output_chars: 80,
+                failures: 0,
+                elapsed: 0.2,
+                request_seconds: 1.6,
+                pressure: false,
+            });
+            assert_eq!(dispatch.width(), 8);
+        }
+        // 24 long-line samples (10x slower in lines/sec, 0 errors, 0 pressure).
+        for _ in 0..24 {
+            dispatch.observe(DispatchSample {
+                width: 8,
+                rows: 8,
+                output_chars: 800,
+                failures: 0,
+                elapsed: 2.0,
+                request_seconds: 16.0,
+                pressure: false,
+            });
+            assert_eq!(
+                dispatch.width(),
+                8,
+                "longer lines with no errors or pressure must not shrink Self Host width"
+            );
+        }
+        // An error spike steps Self Host down.
+        for _ in 0..3 {
+            dispatch.observe(DispatchSample {
+                width: 8,
+                rows: 8,
+                output_chars: 400,
+                failures: 2,
+                elapsed: 1.0,
+                request_seconds: 8.0,
+                pressure: false,
+            });
+        }
+        assert_eq!(dispatch.width(), 4);
+        // A pressure signal backs off immediately.
+        dispatch.observe(DispatchSample {
+            width: 4,
+            rows: 4,
+            output_chars: 200,
+            failures: 0,
+            elapsed: 0.5,
+            request_seconds: 2.0,
+            pressure: true,
+        });
+        assert_eq!(dispatch.width(), 2);
+    }
+
+    #[test]
+    fn external_width_measures_output_chars_per_second_not_lines() {
+        let mut dispatch = DispatchWidth::new(vec![1, 2, 4], false);
+        // Width 1: 10 short lines (100 chars) in 1.0s => 100 chars/s, 10 lines/s.
+        for _ in 0..3 {
+            dispatch.observe(DispatchSample {
+                width: 1,
+                rows: 10,
+                output_chars: 100,
+                failures: 0,
+                elapsed: 1.0,
+                request_seconds: 1.0,
+                pressure: false,
+            });
+        }
+        assert_eq!(dispatch.width(), 2);
+        // Width 2: 2 long lines (200 chars) in 1.0s => 200 chars/s (2x faster),
+        // even though lines/s dropped from 10 to 2.
+        for _ in 0..3 {
+            dispatch.observe(DispatchSample {
+                width: 2,
+                rows: 2,
+                output_chars: 200,
+                failures: 0,
+                elapsed: 1.0,
+                request_seconds: 2.0,
+                pressure: false,
+            });
+        }
+        assert_eq!(
+            dispatch.width(),
+            4,
+            "external probing must follow output chars/sec, not lines/sec"
+        );
     }
 }

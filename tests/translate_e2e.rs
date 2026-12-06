@@ -308,6 +308,36 @@ fn cli_translate_injects_and_resumes_from_cache() {
 }
 
 #[test]
+fn cache_lookups_write_no_per_lookup_telemetry_lines() {
+    let mut script = standard_script();
+    script.chat(Reply::chat(&json!([TARGET]).to_string()));
+    let server = script.start();
+    let fixture = Fixture::new(&server, "Japanese", false);
+    let game = fixture.game("CacheTelemetry", &[SOURCE]);
+    let (ok, out) = fixture.translate(&game);
+    assert!(ok, "{out}");
+    let (ok, out) = fixture.translate(&game);
+    assert!(ok && out.contains("1 cached, 0 pending"), "{out}");
+    assert!(
+        out.contains("hits / 0 misses") && !out.contains("cache 0 hits"),
+        "expected in-process cache hit metrics in summary: {out}"
+    );
+    let cache_events = fixture.events("cache_events.jsonl");
+    assert!(
+        cache_events.iter().any(|e| e["action"] == "load")
+            && cache_events.iter().any(|e| e["action"] == "flush"),
+        "expected load/flush lifecycle events: {cache_events:?}"
+    );
+    assert!(
+        !cache_events
+            .iter()
+            .any(|e| e["action"] == "hit" || e["action"] == "miss"),
+        "per-lookup hit/miss events should not be written: {cache_events:?}"
+    );
+    server.finish();
+}
+
+#[test]
 fn structural_garbage_retries_and_replaces_an_old_cached_answer() {
     const STALE: &str = "Open the cellar.]  #1";
     const BATCH: &str = "The cellar is locked.]\u{200b}";

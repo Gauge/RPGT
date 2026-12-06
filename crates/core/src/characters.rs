@@ -13,8 +13,8 @@ use crate::{
     engine::mvmz::scenes,
     extract,
     llm::Llm,
-    pack::{self, Character, ResourceFile},
     pipeline::scene::{self, Scene},
+    resources::{self, Character, ResourceFile},
     rpgmaker::text_key,
 };
 
@@ -61,66 +61,16 @@ struct Candidate {
     mentioned_examples: Vec<(Option<String>, String)>,
 }
 
-pub(crate) struct Index {
+/// Character candidates and per-line mentions derived from the game's scan.
+/// Depends only on the game files, not on the per-pair resource file, so a
+/// play session builds it once and shares it across Auto fix rounds.
+pub(crate) struct Scanned {
     candidates: BTreeMap<String, Candidate>,
     names_by_line: HashMap<String, Vec<String>>,
-    file: ResourceFile,
-    path: std::path::PathBuf,
 }
 
-fn explicit_pronouns(profile: &str) -> Option<&'static str> {
-    // A written pronoun set is an explicit statement. A lone pronoun may refer
-    // to somebody else, so regular profile prose is evidence for the judge.
-    let profile = profile.to_lowercase();
-    let matches: Vec<_> = [("he/him", "he"), ("she/her", "she"), ("they/them", "they")]
-        .into_iter()
-        .filter(|(set, _)| {
-            profile
-                .split(|ch: char| !ch.is_alphabetic() && ch != '/')
-                .any(|part| part == *set)
-        })
-        .map(|(_, value)| value)
-        .collect();
-    matches.first().copied().filter(|_| matches.len() == 1)
-}
-
-pub fn keep_resources(game: &Game, pair: (&str, &str)) -> Result<ResourceFile> {
-    pack::read_resource_file(&pack::resource_path(game, pair.0, pair.1)?)
-}
-
-pub fn kept_names(file: &ResourceFile) -> Vec<&str> {
-    let glossary = file
-        .resources
-        .glossary
-        .iter()
-        .map(|(key, target)| (key, target.as_str()));
-    let sheet = file
-        .resources
-        .character_sheet
-        .iter()
-        .filter(|(_, entry)| {
-            entry
-                .pronouns
-                .as_ref()
-                .is_none_or(|p| p.authority == Authority::User)
-        })
-        .map(|(key, entry)| (key, entry.target_name.as_str()));
-    glossary
-        .chain(sheet)
-        .filter(|(key, target)| !target.is_empty() && **key == text_key(target))
-        .map(|(_, target)| target)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-impl Index {
-    pub(crate) fn new(
-        game: &Game,
-        pair: (&str, &str),
-        scenes: &[Scene<'_>],
-        labels: &BTreeSet<String>,
-    ) -> Result<Self> {
+impl Scanned {
+    pub(crate) fn new(game: &Game, scenes: &[Scene], labels: &BTreeSet<String>) -> Result<Self> {
         let mut candidates = BTreeMap::<String, Candidate>::new();
         let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
         let mut actors_by_id = HashMap::new();
@@ -175,12 +125,12 @@ impl Index {
                 .as_ref()
                 .and_then(|speaker| speaker.name.as_ref());
             let mentioned: BTreeSet<_> = matcher
-                .matches(line.source)
+                .matches(&line.source)
                 .iter()
                 .flat_map(|index| &aliases[index].1)
                 .chain(
                     actor_codes
-                        .captures_iter(line.source)
+                        .captures_iter(&line.source)
                         .filter_map(|capture| actors_by_id.get(&capture[1].parse::<usize>().ok()?)),
                 )
                 .collect();
@@ -212,14 +162,88 @@ impl Index {
                 names_by_line.insert(line.key.clone(), people.into_iter().cloned().collect());
             }
         }
-        let path = pack::resource_path(game, pair.0, pair.1)?;
-        let file = pack::read_resource_file(&path)?;
         Ok(Self {
             candidates,
             names_by_line,
+        })
+    }
+}
+
+pub(crate) struct Index {
+    scanned: std::sync::Arc<Scanned>,
+    file: ResourceFile,
+    path: std::path::PathBuf,
+}
+
+fn explicit_pronouns(profile: &str) -> Option<&'static str> {
+    // A written pronoun set is an explicit statement. A lone pronoun may refer
+    // to somebody else, so regular profile prose is evidence for the judge.
+    let profile = profile.to_lowercase();
+    let matches: Vec<_> = [("he/him", "he"), ("she/her", "she"), ("they/them", "they")]
+        .into_iter()
+        .filter(|(set, _)| {
+            profile
+                .split(|ch: char| !ch.is_alphabetic() && ch != '/')
+                .any(|part| part == *set)
+        })
+        .map(|(_, value)| value)
+        .collect();
+    matches.first().copied().filter(|_| matches.len() == 1)
+}
+
+pub fn keep_resources(game: &Game, pair: (&str, &str)) -> Result<ResourceFile> {
+    resources::read_resource_file(&resources::resource_path(game, pair.0, pair.1)?)
+}
+
+pub fn kept_names(file: &ResourceFile) -> Vec<&str> {
+    let glossary = file
+        .resources
+        .glossary
+        .iter()
+        .map(|(key, target)| (key, target.as_str()));
+    let sheet = file
+        .resources
+        .character_sheet
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .pronouns
+                .as_ref()
+                .is_none_or(|p| p.authority == Authority::User)
+        })
+        .map(|(key, entry)| (key, entry.target_name.as_str()));
+    glossary
+        .chain(sheet)
+        .filter(|(key, target)| !target.is_empty() && **key == text_key(target))
+        .map(|(_, target)| target)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+impl Index {
+    pub(crate) fn from_scanned(
+        scanned: std::sync::Arc<Scanned>,
+        path: std::path::PathBuf,
+        file: ResourceFile,
+    ) -> Self {
+        Self {
+            scanned,
             file,
             path,
-        })
+        }
+    }
+
+    pub(crate) fn new(
+        game: &Game,
+        pair: (&str, &str),
+        scenes: &[Scene],
+        labels: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let scanned = std::sync::Arc::new(Scanned::new(game, scenes, labels)?);
+        let path = resources::resource_path(game, pair.0, pair.1)?;
+        let file = resources::read_resource_file(&path)?;
+        Ok(Self::from_scanned(scanned, path, file))
     }
 
     fn saved(&self, name: &str) -> Option<&Character> {
@@ -227,7 +251,7 @@ impl Index {
     }
 
     fn data_pronouns(&self, name: &str) -> Option<&'static str> {
-        explicit_pronouns(&self.candidates.get(name)?.profile)
+        explicit_pronouns(&self.scanned.candidates.get(name)?.profile)
     }
 
     fn value(&self, name: &str) -> &str {
@@ -256,7 +280,10 @@ impl Index {
     }
 
     pub(crate) fn names(&self, key: &str) -> &[String] {
-        self.names_by_line.get(key).map_or(&[], Vec::as_slice)
+        self.scanned
+            .names_by_line
+            .get(key)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn target_name<'a>(&'a self, name: &'a str, cache: &'a TranslationCache) -> &'a str {
@@ -304,7 +331,7 @@ impl Index {
 
     pub(crate) fn needs_inference(&self) -> bool {
         self.inferred_count() < MAX_INFERRED
-            && self.candidates.iter().any(|(name, entry)| {
+            && self.scanned.candidates.iter().any(|(name, entry)| {
                 (entry.spoken >= MIN_LINES || entry.mentioned >= MIN_LINES)
                     && explicit_pronouns(&entry.profile).is_none()
                     && self.needs_model(name)
@@ -340,6 +367,7 @@ impl Index {
     ) -> Result<()> {
         let mut next = self.file.clone();
         let mut names: Vec<_> = self
+            .scanned
             .candidates
             .iter()
             .filter(|(_, entry)| entry.spoken >= MIN_LINES || entry.mentioned >= MIN_LINES)
@@ -381,13 +409,14 @@ impl Index {
                 changed_at: None,
             });
         }
-        pack::save_character_resources(&self.path, &self.file, &next)?;
+        resources::save_character_resources(&self.path, &self.file, &next)?;
         self.file = next;
         Ok(())
     }
 
     fn rows(&self, cache: &TranslationCache) -> Vec<Row> {
-        self.candidates
+        self.scanned
+            .candidates
             .iter()
             .map(|(name, candidate)| Row {
                 name: name.clone(),
@@ -405,7 +434,7 @@ impl Index {
 }
 
 fn explicit_name<'a>(
-    resources: &'a pack::Resources,
+    resources: &'a resources::Resources,
     name: &'a str,
     cache: &TranslationCache,
 ) -> Option<&'a str> {
@@ -444,7 +473,7 @@ pub(crate) fn name_box_translations(
     if ex.name_box_names.is_empty() {
         return Ok(HashMap::new());
     }
-    let resource = pack::read_resource_file(&pack::resource_path(
+    let resource = resources::read_resource_file(&resources::resource_path(
         game,
         &cache.source_lang,
         &cache.target_lang,
@@ -566,8 +595,8 @@ pub fn set(
             "Pronouns must be one line of 1–60 characters"
         );
     }
-    let path = pack::resource_path(game, pair.0, pair.1)?;
-    let old = pack::read_resource_file(&path)?;
+    let path = resources::resource_path(game, pair.0, pair.1)?;
+    let old = resources::read_resource_file(&path)?;
     let mut next = old.clone();
     let entry = character(&mut next, name);
     let previous = entry.pronouns.take();
@@ -601,7 +630,7 @@ pub fn set(
         confidence: previous.and_then(|entry| entry.confidence),
         changed_at,
     });
-    pack::save_character_resources(&path, &old, &next)
+    resources::save_character_resources(&path, &old, &next)
 }
 
 #[cfg(test)]
@@ -625,7 +654,7 @@ mod tests {
         .unwrap();
         let source = "エミ";
         let key = text_key(source);
-        let mut resources = pack::Resources::default();
+        let mut resources = resources::Resources::default();
         resources.glossary.insert(key.clone(), "Emmy".into());
         cache.put(source, "Emi");
         assert_eq!(explicit_name(&resources, source, &cache), Some("Emmy"));

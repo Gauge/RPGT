@@ -17,7 +17,6 @@ use crate::workdir;
 use serde_json::Value;
 
 pub use crate::engine::scan_cfg;
-pub(crate) use crate::lang::selection::save_detected_source;
 pub use crate::lang::selection::PICK_SOURCE;
 pub const TRANSLATE_DURING_PLAY: &str = "The game's text will be translated during play.";
 pub use crate::lang::selection::{
@@ -103,6 +102,7 @@ pub struct PendingInjection {
     pub cfg: Settings,
     source: String,
     target: String,
+    unity_shipped: Option<std::sync::Arc<crate::engine::unity::shipped::Snapshot>>,
 }
 
 impl PendingInjection {
@@ -112,7 +112,9 @@ impl PendingInjection {
         stats: &crate::pipeline::Stats,
     ) -> anyhow::Result<Self> {
         let (source, target) = injection_pair(g, &cfg, stats)?;
-        Ok(Self::for_pair(cfg, source, target))
+        let mut pending = Self::for_pair(cfg, source, target);
+        pending.unity_shipped = stats.unity_shipped.clone();
+        Ok(pending)
     }
 
     /// A monitored game has a fixed pair even if selection moves to another
@@ -126,6 +128,7 @@ impl PendingInjection {
             cfg,
             source,
             target,
+            unity_shipped: None,
         }
     }
 
@@ -139,7 +142,17 @@ impl PendingInjection {
         if running_or_launching {
             return Ok(None);
         }
-        let report = inject_game(game, &self.cfg, &self.source, &self.target, false, log, ctl)?;
+        let report = crate::pipeline::publish::inject_game_with_reuse(
+            game,
+            &self.cfg,
+            &self.source,
+            &self.target,
+            workdir::CopyMode::Reuse,
+            self.unity_shipped.clone(),
+            None,
+            log,
+            ctl,
+        )?;
         // The accepted answers are already durable in the cache. Retire the
         // derived feed after injection so stale rows cannot override later edits.
         let table = std::path::Path::new(crate::game_store::LIVE_TABLE);
@@ -305,7 +318,17 @@ pub fn translate_with_session(
     } else {
         workdir::CopyMode::Reuse
     };
-    let injected = inject_game_with_mode(g, cfg, &src, &tgt, mode, log, ctl)?;
+    let injected = crate::pipeline::publish::inject_game_with_reuse(
+        g,
+        cfg,
+        &src,
+        &tgt,
+        mode,
+        stats.unity_shipped.take(),
+        stats.reusable.as_ref(),
+        log,
+        ctl,
+    )?;
     if let Some(summary) = &mut stats.summary {
         summary.seconds = started.elapsed().as_secs_f64();
         summary.injection_seconds = Some(injected.seconds);
@@ -472,6 +495,12 @@ fn absorb(total: &mut Option<crate::pipeline::Stats>, part: crate::pipeline::Sta
     total.failed.extend(part.failed);
     total.refused.extend(part.refused);
     total.partial.extend(part.partial);
+    if part.unity_shipped.is_some() {
+        total.unity_shipped = part.unity_shipped;
+    }
+    if part.reusable.is_some() {
+        total.reusable = part.reusable;
+    }
     match (&mut total.summary, part.summary) {
         (Some(sum), Some(part)) => {
             sum.lines += part.lines;
@@ -559,7 +588,8 @@ pub(crate) fn translator_name(cfg: &Settings) -> String {
 
 /// Translate only `only` with the selected model (Auto fix). Lines that
 /// failed before are retried with it too: there is no other model.
-pub(crate) fn translate_set(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn translate_set_with_cache(
     g: &Game,
     cfg: &Settings,
     (source, target): (&str, &str),
@@ -567,6 +597,32 @@ pub(crate) fn translate_set(
     log: &mut dyn FnMut(&str),
     ctl: &crate::pipeline::Ctl,
     session: Option<TranslationSession<'_>>,
+    shared_cache: Option<&mut crate::cache::TranslationCache>,
+) -> anyhow::Result<crate::pipeline::Stats> {
+    translate_set_with_scan(
+        g,
+        cfg,
+        (source, target),
+        only,
+        None,
+        log,
+        ctl,
+        session,
+        shared_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn translate_set_with_scan(
+    g: &Game,
+    cfg: &Settings,
+    (source, target): (&str, &str),
+    only: &std::collections::HashSet<String>,
+    prebuilt_scan: Option<&dyn crate::engine::ScanCfg>,
+    log: &mut dyn FnMut(&str),
+    ctl: &crate::pipeline::Ctl,
+    session: Option<TranslationSession<'_>>,
+    shared_cache: Option<&mut crate::cache::TranslationCache>,
 ) -> anyhow::Result<crate::pipeline::Stats> {
     use crate::{pipeline, runtime};
     let mut chosen = cfg.clone();
@@ -575,20 +631,33 @@ pub(crate) fn translate_set(
     chosen.insert("target_language".into(), target.into());
     // Auto fix holds the play session's scan; only a run without one reads
     // the game, and only that run needs the scan settings.
-    let scfg: Box<dyn crate::engine::ScanCfg> = if g.engine == crate::engine::EngineKind::Unity {
-        Box::new(crate::engine::unity::Scan::live(g, only)?)
+    let owned_scfg: Option<Box<dyn crate::engine::ScanCfg>> = if prebuilt_scan.is_some() {
+        None
+    } else if g.engine == crate::engine::EngineKind::Unity {
+        Some(Box::new(crate::engine::unity::Scan::live(g, only)?))
     } else if ctl
         .scan
         .as_ref()
         .is_some_and(|memo| memo.current().is_some())
     {
-        Box::new(crate::pipeline::scan_memo::Reused)
+        Some(Box::new(crate::pipeline::scan_memo::Reused))
     } else {
-        scan_cfg(&chosen, g)?
+        Some(scan_cfg(&chosen, g)?)
     };
+    let scfg: &dyn crate::engine::ScanCfg =
+        prebuilt_scan.unwrap_or_else(|| owned_scfg.as_deref().expect("scan cfg built"));
     let id = match config::translator(cfg)? {
         config::Translator::Endpoint => {
-            return pipeline::translate_only(g, &mut chosen, scfg.as_ref(), only, log, ctl, None);
+            return pipeline::translate_only(
+                g,
+                &mut chosen,
+                scfg,
+                only,
+                log,
+                ctl,
+                None,
+                shared_cache,
+            );
         }
         config::Translator::Managed(id) => id.to_owned(),
     };
@@ -615,11 +684,12 @@ pub(crate) fn translate_set(
     pipeline::translate_only(
         g,
         &mut chosen,
-        scfg.as_ref(),
+        scfg,
         only,
         log,
         ctl,
         Some((profile, &mut connect)),
+        shared_cache,
     )
 }
 
@@ -634,6 +704,7 @@ fn translate_main(
     session: Option<TranslationSession<'_>>,
 ) -> anyhow::Result<crate::pipeline::Stats> {
     use crate::{pipeline, runtime};
+    let _snapshot = crate::engine::snapshot::enter_for_game(g);
     let scfg = if g.engine == crate::engine::EngineKind::Unity {
         // The Unity pipeline prepares and then opens the shipped snapshot.
         Box::new(crate::pipeline::scan_memo::Reused) as Box<dyn crate::engine::ScanCfg>

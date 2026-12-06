@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "boa_ast",
@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-core"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-gui"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-unity"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "clrmeta",

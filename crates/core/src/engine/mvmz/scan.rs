@@ -13,7 +13,7 @@ use serde_json::Value;
 pub(super) struct ScanCfg {
     pub translate_plugin_params: bool,
     translate_plugin_sources: bool,
-    pub(super) plugins: Vec<(Value, Option<Plugin>)>,
+    pub(super) plugins: std::sync::Arc<Vec<(Value, Option<std::sync::Arc<Plugin>>)>>,
     data_languages: Option<(String, String)>,
     dispatch: Dispatch,
     name_boxes: bool,
@@ -33,7 +33,7 @@ impl Default for ScanCfg {
         ScanCfg {
             translate_plugin_params: true,
             translate_plugin_sources: false,
-            plugins: Vec::new(),
+            plugins: std::sync::Arc::new(Vec::new()),
             data_languages: None,
             dispatch: Dispatch::default(),
             name_boxes: false,
@@ -55,7 +55,7 @@ impl ScanCfg {
         let sinks = sinks::Sinks::load(cfg, &game.path)?;
         let variables = variables::Evidence::load(game, &plugins, &sinks)?;
         let display_headers = super::comment_blocks::display_headers(
-            plugins.iter().filter_map(|(_, plugin)| plugin.as_ref()),
+            plugins.iter().filter_map(|(_, plugin)| plugin.as_deref()),
             &sinks,
         );
         Ok(Self {
@@ -148,21 +148,29 @@ fn comment_continuations_require_a_proven_display_header() {
     );
 }
 
-pub(super) fn load_plugins(game: &Game) -> Vec<(Value, Option<Plugin>)> {
-    let js = layout::js_path(game, "");
-    super::plugins::read(game)
-        .into_iter()
-        .flatten()
-        .map(|entry| {
-            let plugin = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|_| plugins_meta::enabled(&entry))
-                .and_then(|name| Plugin::load(&js, name))
-                .map(|plugin| plugin.with_parameter_names(&entry));
-            (entry, plugin)
-        })
-        .collect()
+pub(super) fn load_plugins(
+    game: &Game,
+) -> std::sync::Arc<Vec<(Value, Option<std::sync::Arc<Plugin>>)>> {
+    let build = || {
+        let js = layout::js_path(game, "");
+        super::plugins::read_shared(game)
+            .into_iter()
+            .flat_map(|entries| (*entries).clone())
+            .map(|entry| {
+                let plugin = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|_| plugins_meta::enabled(&entry))
+                    .and_then(|name| Plugin::load(&js, name))
+                    .map(|plugin| std::sync::Arc::new(plugin.with_parameter_names(&entry)));
+                (entry, plugin)
+            })
+            .collect()
+    };
+    if let Some(snap) = crate::engine::snapshot::for_root(&game.path) {
+        return snap.loaded_plugins(build);
+    }
+    std::sync::Arc::new(build())
 }
 
 /// Reuse the same parameter walk when Play must repair a reused copy even
@@ -206,10 +214,10 @@ impl crate::engine::ScanCfg for ScanCfg {
             return;
         }
         self.prime_fonts(ex);
-        if let Ok((value, _)) = data::load_data_file(&layout::data_path(game, file)) {
+        if let Ok(cached) = data::load_data_file_shared(&layout::data_path(game, file)) {
             walk_any(
                 ex,
-                &value,
+                &cached.value,
                 &mut Vec::new(),
                 file,
                 game.engine.as_str(),
@@ -835,6 +843,11 @@ pub(crate) fn is_prose_with_quotes(text: &str) -> bool {
         || serde_json::from_str::<String>(text).is_ok_and(|quoted| is_translatable(&quoted))
 }
 
+#[cfg(test)]
+thread_local! {
+    static WALK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Walk a data file: text anywhere except editor paths; command lists are
 /// left to `walk_commands`, the only function allowed to touch parameters.
 fn walk_any(
@@ -845,6 +858,8 @@ fn walk_any(
     engine: &str,
     cfg: &ScanCfg,
 ) {
+    #[cfg(test)]
+    WALK_VISITS.with(|c| c.set(c.get() + 1));
     match obj {
         Value::String(s) => {
             if formatspec::is_editor(relfile, path) {
@@ -873,6 +888,10 @@ fn walk_any(
                     continue;
                 }
                 path.push(Seg::Key(k.clone()));
+                if formatspec::skip_subtree(relfile, path) {
+                    path.pop();
+                    continue;
+                }
                 if k == "list" && is_command_list(v) {
                     walk_commands(ex, v, path, relfile, engine, cfg);
                 } else {
@@ -1253,7 +1272,7 @@ fn font_family_value(key: &str, value: &str, known: &std::collections::HashSet<S
 /// System font files, and the values of its font-named plugin parameters.
 fn game_font_names(
     game: &Game,
-    plugins: &[(Value, Option<Plugin>)],
+    plugins: &[(Value, Option<std::sync::Arc<Plugin>>)],
 ) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     let js = layout::js_path(game, "");
@@ -1295,8 +1314,8 @@ fn game_font_names(
             }
         }
     }
-    if let Ok((system, _)) = data::load_data_file(&layout::data_path(game, "System.json")) {
-        let advanced = &system["advanced"];
+    if let Ok(cached) = data::load_data_file_shared(&layout::data_path(game, "System.json")) {
+        let advanced = &cached.value["advanced"];
         for key in ["mainFontFilename", "numberFontFilename"] {
             if let Some(file) = advanced[key].as_str() {
                 let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -1698,7 +1717,7 @@ impl ScanCfg {
         let mut visit = |plugin: &Plugin| {
             self.scan_one_plugin_source(ex, plugin);
         };
-        for (_, plugin) in &self.plugins {
+        for (_, plugin) in self.plugins.iter() {
             if let Some(plugin) = plugin.as_ref().filter(|p| p.name.contains('/')) {
                 visit(plugin);
             }
@@ -1716,7 +1735,7 @@ impl ScanCfg {
             if let Some(plugin) = self
                 .plugins
                 .iter()
-                .filter_map(|(_, p)| p.as_ref())
+                .filter_map(|(_, p)| p.as_deref())
                 .find(|p| p.name == name)
             {
                 visit(plugin);
@@ -2228,7 +2247,7 @@ function lookup(row) { return byName.get(row.Lookup); }
         });
         let plugin = Plugin::fixture(source).with_parameter_names(&entry);
         let mut cfg = cfg();
-        cfg.plugins = vec![(entry, Some(plugin))];
+        cfg.plugins = std::sync::Arc::new(vec![(entry, Some(std::sync::Arc::new(plugin)))]);
         let assets = AssetIndex::build(std::path::Path::new("/nonexistent-game"), "");
         let mut ex = Extraction::new(&assets);
         extract_plugins(&mut ex, &cfg);
@@ -2803,7 +2822,7 @@ function lookup(row) { return byName.get(row.Lookup); }
         let entry = serde_json::json!({"name":"Fixture","status":true,"parameters":parameters});
         let plugin = Plugin::fixture(plugin_source).with_parameter_names(&entry);
         let cfg = ScanCfg {
-            plugins: vec![(entry, Some(plugin))],
+            plugins: std::sync::Arc::new(vec![(entry, Some(std::sync::Arc::new(plugin)))]),
             dispatch: plugins_meta::Dispatch {
                 named: true,
                 ..Default::default()
@@ -2890,5 +2909,85 @@ function lookup(row) { return byName.get(row.Lookup); }
             &assets,
             "숲길에 바람이 분다."
         ));
+    }
+
+    #[test]
+    fn walk_any_skips_50k_map_tile_data_array_without_changing_extraction() {
+        let mut tiles: Vec<Value> = (0..50_000).map(|i| Value::from(i % 4096)).collect();
+        // A stray string inside "data" must also never be visited.
+        tiles[12_345] = Value::String("tile_should_never_be_visited".into());
+        let events = serde_json::json!([
+            null,
+            {
+                "id": 1,
+                "name": "EV001",
+                "pages": [{
+                    "list": [
+                        {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "村人"]},
+                        {"code": 401, "indent": 0, "parameters": ["森の奥へ進みますか？"]},
+                        {"code": 102, "indent": 0, "parameters": [["進む", "戻る"], 1, 0, 2, 0]},
+                        {"code": 355, "indent": 0, "parameters": ["$gameMessage.add(\"扉が開いた！\");"]},
+                        {"code": 0, "indent": 0, "parameters": []}
+                    ]
+                }]
+            }
+        ]);
+        let map_with_tiles = serde_json::json!({
+            "displayName": "静かな森",
+            "width": 100,
+            "height": 84,
+            "data": tiles,
+            "events": events,
+        });
+        let map_without_tiles = serde_json::json!({
+            "displayName": "静かな森",
+            "width": 100,
+            "height": 84,
+            "data": [],
+            "events": events,
+        });
+        let assets = AssetIndex::build(std::path::Path::new("/nonexistent-game"), "");
+        let cfg = ScanCfg::default();
+
+        WALK_VISITS.with(|c| c.set(0));
+        let mut ex_tiles = Extraction::new(&assets);
+        walk_any(
+            &mut ex_tiles,
+            &map_with_tiles,
+            &mut Vec::new(),
+            "Map001.json",
+            "MZ",
+            &cfg,
+        );
+        let visits_with_tiles = WALK_VISITS.with(|c| c.get());
+
+        let mut ex_empty = Extraction::new(&assets);
+        walk_any(
+            &mut ex_empty,
+            &map_without_tiles,
+            &mut Vec::new(),
+            "Map001.json",
+            "MZ",
+            &cfg,
+        );
+
+        assert!(
+            visits_with_tiles < 200,
+            "walk_any must visit 0 elements of Map*.json data (visited {visits_with_tiles})"
+        );
+        assert_eq!(ex_tiles.unique, ex_empty.unique);
+        assert_eq!(ex_tiles.locations, ex_empty.locations);
+        assert_eq!(ex_tiles.script_lits.len(), ex_empty.script_lits.len());
+        assert_eq!(
+            ex_tiles.unique,
+            [
+                "静かな森",
+                "村人",
+                "森の奥へ進みますか？",
+                "進む",
+                "戻る",
+                "扉が開いた！"
+            ]
+        );
     }
 }

@@ -713,7 +713,7 @@
                 } catch (e) { stop(); }
             }
             poll();
-            if (!failed) { timer = setInterval(poll, 2500); }
+            if (!failed) { timer = setInterval(poll, 500); }
         } catch (e) { stop(); }
     }
 

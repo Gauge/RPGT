@@ -13,7 +13,57 @@ use rpgt_unity::assets::{self, Options, Report};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+std::thread_local! {
+    static ACTIVE_SNAPSHOT: std::cell::RefCell<Option<(PathBuf, Arc<Snapshot>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Share a freshly prepared snapshot on this thread for the duration of `f`
+/// (e.g. injection and Unity translation publishing) so readers do not
+/// re-parse the snapshot JSON file within the same run.
+pub(crate) fn with_in_memory_snapshot<R>(
+    game: &Path,
+    snapshot: &Arc<Snapshot>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<(PathBuf, Arc<Snapshot>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = ACTIVE_SNAPSHOT.with(|slot| {
+        slot.borrow_mut()
+            .replace((game.to_path_buf(), Arc::clone(snapshot)))
+    });
+    let _restore = Restore(previous);
+    f()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCAN_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_READ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_counters() {
+    TEST_SCAN_RUNS.with(|c| c.set(0));
+    TEST_READ_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_scan_runs() -> usize {
+    TEST_SCAN_RUNS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_read_calls() -> usize {
+    TEST_READ_CALLS.with(|c| c.get())
+}
 
 const VERSION: u32 = 2;
 // More than the reader's total output budget, which includes JSON escapes.
@@ -22,7 +72,7 @@ const SCAN_LIMIT: &str =
     "The game's text reached a safety limit. Play can translate more as you see it.";
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     version: u32,
     stamp: String,
     locales: Vec<String>,
@@ -44,7 +94,15 @@ impl Snapshot {
     }
 }
 
-pub(super) fn read(game: &Path) -> Result<Option<Snapshot>> {
+pub(super) fn read(game: &Path) -> Result<Option<Arc<Snapshot>>> {
+    if let Some(cached) = ACTIVE_SNAPSHOT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(path, _)| path == game)
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+    }) {
+        return Ok(Some(cached));
+    }
     let path = crate::game_store::unity_shipped(game)?;
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -62,7 +120,11 @@ pub(super) fn read(game: &Path) -> Result<Option<Snapshot>> {
         return Ok(None);
     }
     let parsed = serde_json::from_slice::<Snapshot>(&bytes).ok();
-    Ok(parsed.filter(|record| record.version == VERSION))
+    #[cfg(test)]
+    TEST_READ_CALLS.with(|c| c.set(c.get() + 1));
+    Ok(parsed
+        .filter(|record| record.version == VERSION)
+        .map(Arc::new))
 }
 
 fn locale_key(label: &str) -> Option<String> {
@@ -87,6 +149,8 @@ fn scan(
     pair: Option<(&str, &str)>,
     ctl: &Ctl,
 ) -> Result<Report> {
+    #[cfg(test)]
+    TEST_SCAN_RUNS.with(|c| c.set(c.get() + 1));
     let report = assets::read_game_until(
         &game.path,
         Options {
@@ -104,6 +168,28 @@ fn scan(
     );
     ensure!(!ctl.cancelled(), "scan cancelled");
     Ok(report)
+}
+
+fn scan_staged(game: &Game, pair: Option<(&str, &str)>, ctl: &Ctl) -> Result<assets::StagedReport> {
+    #[cfg(test)]
+    TEST_SCAN_RUNS.with(|c| c.set(c.get() + 1));
+    let staged = assets::read_game_staged_until(
+        &game.path,
+        Options {
+            source_locale: None,
+            locale_key: Some(&locale_key),
+            is_translatable: &|text| {
+                let text = Coded::new(text).text;
+                crate::engine::is_translatable(&text)
+                    && pair.is_none_or(|(source, target)| {
+                        crate::scriptcheck::may_be_source(&text, source, target)
+                    })
+            },
+        },
+        &|| ctl.cancelled(),
+    );
+    ensure!(!ctl.cancelled(), "scan cancelled");
+    Ok(staged)
 }
 
 fn table_locale<'a>(locales: &'a [String], source: &str) -> Option<&'a str> {
@@ -206,11 +292,11 @@ pub(crate) fn sample_lines(game: &Game, limit: usize, ctl: &Ctl) -> Result<Vec<S
         }
     }
     if let Some(record) = read(&game.path)? {
-        for line in record.lines {
+        for line in &record.lines {
             if lines.len() >= limit {
                 return Ok(lines);
             }
-            let text = Coded::new(&super::lines::display(&line)).text;
+            let text = Coded::new(&super::lines::display(line)).text;
             if crate::engine::is_translatable(&text) {
                 lines.push(text);
             }
@@ -272,7 +358,7 @@ pub(crate) fn prepare(
     cfg: &Settings,
     ctl: &Ctl,
     log: &mut dyn FnMut(&str),
-) -> Result<()> {
+) -> Result<Arc<Snapshot>> {
     let path = crate::game_store::unity_shipped(&game.path)?;
     fs::create_dir_all(path.parent().context("missing Unity state folder")?)?;
     let _lock = config::lock_file(&path.with_extension("lock"))?;
@@ -294,7 +380,7 @@ pub(crate) fn prepare(
         };
         if same_source && language::same_language(&record.target, &target) {
             warn_if_limited(game, &record, log);
-            return Ok(());
+            return Ok(record);
         }
     }
 
@@ -302,10 +388,10 @@ pub(crate) fn prepare(
     log("Reading the game's text");
     let explicit_pair = (!chosen.is_empty() && !language::same_language(&chosen, &target))
         .then_some((chosen.as_str(), target.as_str()));
-    let mut report = scan(game, None, explicit_pair, ctl)?;
-    let locales: Vec<_> = std::mem::take(&mut report.locales).into_iter().collect();
+    let staged = scan_staged(game, explicit_pair, ctl)?;
+    let locales: Vec<_> = staged.report().locales.iter().cloned().collect();
     let source = if chosen.is_empty() {
-        detect_source(game, &report, &locales, saved, &target)?
+        detect_source(game, staged.report(), &locales, saved, &target)?
     } else {
         Some(chosen.clone())
     };
@@ -316,21 +402,36 @@ pub(crate) fn prepare(
         .as_deref()
         .filter(|source| !language::same_language(source, &target))
         .map(|source| (source, target.as_str()));
-    if locale.is_some() || report.output_limited && explicit_pair.is_none() && pair.is_some() {
+    let needs_rescan = (staged.tables_limited() && locale.is_some())
+        || (staged.report().output_limited
+            && (locale.is_some() || explicit_pair.is_none() && pair.is_some()));
+    let report = if needs_rescan {
         // Filter before retaining text so a large set in another language
         // cannot fill the budget ahead of the selected source.
-        drop(report);
-        report = scan(game, locale, pair, ctl)?;
-    } else if let Some((source, target)) = pair.filter(|_| explicit_pair.is_none()) {
-        report.lines.retain(|line| {
+        drop(staged);
+        scan(game, locale, pair, ctl)?
+    } else if locale.is_some() {
+        let filter_pair = pair.filter(|_| explicit_pair.is_none());
+        staged.finish(locale, Some(&locale_key), &|text| {
             !ctl.cancelled()
-                && crate::scriptcheck::may_be_source(
-                    &Coded::new(&line.display_text()).text,
-                    source,
-                    target,
-                )
-        });
-    }
+                && filter_pair.is_none_or(|(source, target)| {
+                    crate::scriptcheck::may_be_source(&Coded::new(text).text, source, target)
+                })
+        })
+    } else {
+        let mut report = staged.into_report();
+        if let Some((source, target)) = pair.filter(|_| explicit_pair.is_none()) {
+            report.lines.retain(|line| {
+                !ctl.cancelled()
+                    && crate::scriptcheck::may_be_source(
+                        &Coded::new(&line.display_text()).text,
+                        source,
+                        target,
+                    )
+            });
+        }
+        report
+    };
     ensure!(!ctl.cancelled(), "scan cancelled");
     ensure!(
         stamp == assets::input_stamp(&game.path)?,
@@ -365,7 +466,7 @@ pub(crate) fn prepare(
         "{} lines found in the game's files",
         record.lines.len()
     ));
-    Ok(())
+    Ok(Arc::new(record))
 }
 
 #[cfg(test)]

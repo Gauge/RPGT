@@ -27,6 +27,7 @@ pub use shell::run;
 pub(crate) mod test_server;
 mod theme;
 mod translator;
+mod update_notice;
 mod widgets;
 mod window_state;
 
@@ -284,8 +285,14 @@ pub struct App {
     confirm_switch: Option<(PathBuf, Vec<String>)>,
     retry_injections: std::collections::HashMap<PathBuf, flow::PendingInjection>,
     game_errors: std::collections::HashMap<PathBuf, (String, JobKind)>,
-    translate_turn: std::sync::Arc<std::sync::Mutex<()>>,
-    /// Running games that Translate lends the translator to.
+    /// True while a background Self Host prewarm thread is running, so Play
+    /// and Auto fix start never launch a duplicate prewarm.
+    prewarm_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    prewarm_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    scan_gate: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Coordinates exclusive translator turns and lending to running games.
     translate_guests: std::sync::Arc<crate::pipeline::Guests>,
 
     job: Option<JobKind>,
@@ -349,6 +356,7 @@ pub struct App {
     data_size: Option<Result<u64, String>>,
     first_run: Option<first_run::Step>,
     system: system_check::SystemCheck,
+    update: update_notice::UpdateController,
     translator: translator::TranslatorPage,
     confirm_rebuild: bool,
     /// A download waiting for its model's licence to be accepted.
@@ -424,7 +432,11 @@ impl Default for App {
             confirm_switch: None,
             retry_injections: Default::default(),
             game_errors: Default::default(),
-            translate_turn: Default::default(),
+            prewarm_active: Default::default(),
+            #[cfg(test)]
+            prewarm_hook: None,
+            #[cfg(test)]
+            scan_gate: None,
             translate_guests: Default::default(),
             job: None,
             phase: JobKind::Scan,
@@ -470,6 +482,7 @@ impl Default for App {
             data_size: None,
             first_run: None,
             system: Default::default(),
+            update: Default::default(),
             translator: translator::TranslatorPage::default(),
             confirm_rebuild: false,
             licence_prompt: None,
@@ -556,6 +569,8 @@ impl App {
             app.discover_translators(&cc.egui_ctx);
             app.probe_picker(&cc.egui_ctx);
             app.run_system_check();
+            app.update.start_check(&app.cfg, &cc.egui_ctx);
+            observe::compact_all_in_background();
         }
         app.read_data_size(&cc.egui_ctx);
         app
@@ -636,6 +651,10 @@ impl App {
             || !self.pending_injections.is_empty()
             || !self.copy_work.is_empty()
             || self.editor_working()
+    }
+
+    pub(super) fn restart_busy(&self) -> bool {
+        self.busy() || !self.running.is_empty() || self.auto_fix.is_some()
     }
 
     fn editor_working(&self) -> bool {

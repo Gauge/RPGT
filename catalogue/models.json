@@ -1452,12 +1452,12 @@
       "recommended_vram_bytes": 2147483648,
       "context_length": 32768,
       "prompt_profile": "plamo-3-translate-0-8b",
-      "speed": {"gpu_lines_per_minute": 1206.0, "gpu_bandwidth_gb_per_second": 448.0, "gpu_slots": 8, "vram_mib_per_slot": 25, "model_bytes": 573126848, "one_slot_vram_mib": 692, "cpu": {"lines_per_minute": 81.0, "threads": 4, "memory_channels": 2}},
+      "speed": {"gpu_lines_per_minute": 1862.0, "gpu_bandwidth_gb_per_second": 448.0, "gpu_slots": 24, "vram_mib_per_slot": 10, "model_bytes": 573126848, "one_slot_vram_mib": 692, "cpu": {"lines_per_minute": 81.0, "threads": 4, "memory_channels": 2}},
       "pair_evidence": [
         {"source": "japanese", "target": "english", "host": "RTX 3070 Laptop GPU, CUDA (upper-mid tier)", "synthetic": {"strings": 34, "accepted": 34, "complete": 34, "code_checks": 34, "code_failures": 0, "chrf": 48.3, "lines_per_minute": 1293.0, "reference_complete": 34}, "quality_score": 85.9}
       ],
       "benchmarks": [
-        {"source": "japanese", "target": "english", "format_pass_rate": 0.996, "chrf": null, "seconds_per_string": 0.048, "host": "RTX 3070 Laptop GPU, CUDA, 8 slots, quick bench tuning split, quiet machine (upper-mid tier)"}
+        {"source": "japanese", "target": "english", "format_pass_rate": 0.996, "chrf": null, "seconds_per_string": 0.032, "host": "RTX 3070 Laptop GPU, CUDA, 24 slots, unified KV, quick bench tuning split, quiet machine (upper-mid tier)"}
       ]
     },
     {

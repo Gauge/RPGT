@@ -6,7 +6,9 @@ use std::sync::Arc;
 use super::format::type_tree::TypeValue;
 use serde_json::Value;
 
-use super::{FileLocation, IssueKind, LocaleKey, PlainArtifact, Scan, Source};
+use super::{
+    FileLocation, IssueKind, LocaleGroup, LocaleGuard, LocaleKey, PlainArtifact, Scan, Source,
+};
 
 pub(super) fn candidate(text: &str, source: Source) -> bool {
     let text = text.trim();
@@ -323,6 +325,54 @@ fn locale_index<'a>(
     exact.or(if ambiguous { None } else { related })
 }
 
+fn unity_string_table_matches(
+    source: Option<&str>,
+    tag: &str,
+    locale_key: Option<LocaleKey<'_>>,
+) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    // Match explicit variants exactly when multiple separate tables
+    // could exist. A base table also serves an explicitly regional source.
+    let tag_key = tag.replace('_', "-");
+    let source_key = source.replace('_', "-");
+    let known_alias = locale_tag(source).is_none()
+        && locale_key.is_some_and(|key| {
+            key(source).is_some_and(|source| key(tag).as_ref() == Some(&source))
+        });
+    known_alias
+        || source_key.eq_ignore_ascii_case(&tag_key)
+        || !tag_key.contains('-')
+            && source_key
+                .split('-')
+                .next()
+                .is_some_and(|base| base.eq_ignore_ascii_case(&tag_key))
+}
+
+pub(super) fn match_locale_group(
+    group: &LocaleGroup,
+    source_locale: Option<&str>,
+    locale_key: Option<LocaleKey<'_>>,
+) -> Option<usize> {
+    match group {
+        LocaleGroup::Table { tags, .. } => {
+            locale_index(source_locale, tags.iter().map(String::as_str), locale_key)
+        }
+        LocaleGroup::Single { tag, .. } => locale_index(source_locale, [tag.as_str()], locale_key),
+        LocaleGroup::UnityStringTable { tag, .. } => {
+            unity_string_table_matches(source_locale, tag, locale_key).then_some(0)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldChoice {
+    Keep,
+    Skip,
+    Guard(LocaleGuard),
+}
+
 pub(super) struct ObjectText<'a, 'b> {
     pub scan: &'a mut Scan<'b>,
     pub file: &'a Arc<FileLocation>,
@@ -385,7 +435,7 @@ impl ObjectText<'_, '_> {
     fn localized_fields<'a>(
         &mut self,
         fields: impl IntoIterator<Item = &'a str>,
-    ) -> BTreeMap<&'a str, bool> {
+    ) -> BTreeMap<&'a str, FieldChoice> {
         let key = self.scan.options.locale_key;
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for field in fields {
@@ -410,6 +460,24 @@ impl ObjectText<'_, '_> {
             for (_, tag) in &group {
                 self.record_locale(tag);
             }
+            if self.scan.can_stage() {
+                let tags = group.iter().map(|(_, tag)| tag.clone()).collect();
+                if let Some(group_id) = self.scan.register_group(LocaleGroup::Table {
+                    file: self.file.clone(),
+                    tags,
+                }) {
+                    selected.extend(group.into_iter().enumerate().map(|(i, (name, _))| {
+                        (
+                            name,
+                            FieldChoice::Guard(LocaleGuard {
+                                group: group_id,
+                                index: i,
+                            }),
+                        )
+                    }));
+                    continue;
+                }
+            }
             let column = locale_index(
                 self.scan.options.source_locale,
                 group.iter().map(|(_, tag)| tag.as_str()),
@@ -418,12 +486,16 @@ impl ObjectText<'_, '_> {
             if column.is_none() {
                 self.issue(IssueKind::SourceLocaleUnavailable);
             }
-            selected.extend(
-                group
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (name, _))| (name, column == Some(i))),
-            );
+            selected.extend(group.into_iter().enumerate().map(|(i, (name, _))| {
+                (
+                    name,
+                    if column == Some(i) {
+                        FieldChoice::Keep
+                    } else {
+                        FieldChoice::Skip
+                    },
+                )
+            }));
         }
         selected
     }
@@ -579,20 +651,36 @@ impl ObjectText<'_, '_> {
             .count();
         let localized = language_table(locale_count, others)
             && (locale_count > 1 || columns().any(|(label, _)| technical_field(label)));
+        let mut staged_csv_group = None;
         let selected = if localized {
             for tag in tags.iter().flatten() {
                 self.record_locale(tag);
             }
-            let selected = locale_index(
-                self.scan.options.source_locale,
-                tags.iter().map(|tag| tag.as_deref().unwrap_or("")),
-                self.scan.options.locale_key,
-            );
-            if selected.is_none() {
-                self.issue(IssueKind::SourceLocaleUnavailable);
-                return;
+            if self.scan.can_stage() {
+                let table_tags = tags
+                    .iter()
+                    .map(|tag| tag.clone().unwrap_or_default())
+                    .collect();
+                staged_csv_group = self.scan.register_group(LocaleGroup::Table {
+                    file: self.file.clone(),
+                    tags: table_tags,
+                });
+                if staged_csv_group.is_none() {
+                    return;
+                }
+                None
+            } else {
+                let selected = locale_index(
+                    self.scan.options.source_locale,
+                    tags.iter().map(|tag| tag.as_deref().unwrap_or("")),
+                    self.scan.options.locale_key,
+                );
+                if selected.is_none() {
+                    self.issue(IssueKind::SourceLocaleUnavailable);
+                    return;
+                }
+                selected
             }
-            selected
         } else {
             None
         };
@@ -612,16 +700,46 @@ impl ObjectText<'_, '_> {
             };
             for (column, value) in record.iter().enumerate() {
                 let label = header.get(column);
-                let skip = label.and_then(|label| paired.get(label)).map_or_else(
-                    || {
-                        numeric_keys && column == 0 && decimal_key(value)
-                            || selected.is_some_and(|selected| selected != column)
-                            || selected.is_none() && named && label.is_some_and(technical_field)
-                    },
-                    |keep| !keep,
-                );
-                if skip {
-                    continue;
+                let choice = label.and_then(|label| paired.get(label).copied());
+                let (guard, source) = match choice {
+                    Some(FieldChoice::Keep) => (None, Source::TextAssetLocale),
+                    Some(FieldChoice::Skip) => continue,
+                    Some(FieldChoice::Guard(guard)) => (Some(guard), Source::TextAssetLocale),
+                    None => {
+                        if let Some(group) = staged_csv_group {
+                            if tags.get(column).and_then(Option::as_ref).is_some() {
+                                (
+                                    Some(LocaleGuard {
+                                        group,
+                                        index: column,
+                                    }),
+                                    Source::TextAssetLocale,
+                                )
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            let skip = (numeric_keys && column == 0 && decimal_key(value))
+                                || selected.is_some_and(|selected| selected != column)
+                                || (selected.is_none()
+                                    && named
+                                    && label.is_some_and(technical_field));
+                            if skip {
+                                continue;
+                            }
+                            (
+                                None,
+                                if localized {
+                                    Source::TextAssetLocale
+                                } else {
+                                    Source::TextAssetCsv
+                                },
+                            )
+                        }
+                    }
+                };
+                if let Some(guard) = guard {
+                    self.scan.push_guard(guard);
                 }
                 self.add(
                     &format!(
@@ -629,13 +747,12 @@ impl ObjectText<'_, '_> {
                         row + 1 + usize::from(named),
                         column + 1
                     ),
-                    if localized || label.is_some_and(|label| paired.contains_key(label)) {
-                        Source::TextAssetLocale
-                    } else {
-                        Source::TextAssetCsv
-                    },
+                    source,
                     value,
                 );
+                if guard.is_some() {
+                    self.scan.pop_guard();
+                }
             }
         }
     }
@@ -653,6 +770,7 @@ impl ObjectText<'_, '_> {
                 }
             }
             Value::Object(fields) => {
+                let mut pushed_object_guard = false;
                 if let Some(tag) = fields
                     .get("locale")
                     .or_else(|| fields.get("language"))
@@ -660,19 +778,32 @@ impl ObjectText<'_, '_> {
                     .and_then(|label| header_locale(label, self.scan.options.locale_key))
                 {
                     self.record_locale(&tag);
-                    if self.scan.options.source_locale.is_none() {
-                        self.issue(IssueKind::SourceLocaleUnavailable);
+                    if self.scan.can_stage() {
+                        if let Some(group) = self.scan.register_group(LocaleGroup::Single {
+                            file: self.file.clone(),
+                            tag,
+                        }) {
+                            self.scan.push_guard(LocaleGuard { group, index: 0 });
+                            pushed_object_guard = true;
+                            source = Source::TextAssetLocale;
+                        } else {
+                            return;
+                        }
+                    } else {
+                        if self.scan.options.source_locale.is_none() {
+                            self.issue(IssueKind::SourceLocaleUnavailable);
+                        }
+                        if locale_index(
+                            self.scan.options.source_locale,
+                            [tag.as_str()],
+                            self.scan.options.locale_key,
+                        )
+                        .is_none()
+                        {
+                            return;
+                        }
+                        source = Source::TextAssetLocale;
                     }
-                    if locale_index(
-                        self.scan.options.source_locale,
-                        [tag.as_str()],
-                        self.scan.options.locale_key,
-                    )
-                    .is_none()
-                    {
-                        return;
-                    }
-                    source = Source::TextAssetLocale;
                 }
                 let paired = self.localized_fields(fields.iter().filter_map(|(key, value)| {
                     matches!(value, Value::String(_) | Value::Array(_) | Value::Object(_))
@@ -691,38 +822,68 @@ impl ObjectText<'_, '_> {
                     .count()
                     - tags.len();
                 let localized = tags.len() > 1 && language_table(tags.len(), others);
+                let mut staged_obj_group = None;
                 let selected = if localized {
                     for (_, tag) in &tags {
                         self.record_locale(tag);
                     }
-                    let index = locale_index(
-                        self.scan.options.source_locale,
-                        tags.iter().map(|(_, tag)| tag.as_str()),
-                        self.scan.options.locale_key,
-                    );
-                    if index.is_none() {
-                        self.issue(IssueKind::SourceLocaleUnavailable);
+                    if self.scan.can_stage() {
+                        let table_tags = tags.iter().map(|(_, tag)| tag.clone()).collect();
+                        staged_obj_group = self.scan.register_group(LocaleGroup::Table {
+                            file: self.file.clone(),
+                            tags: table_tags,
+                        });
+                        None
+                    } else {
+                        let index = locale_index(
+                            self.scan.options.source_locale,
+                            tags.iter().map(|(_, tag)| tag.as_str()),
+                            self.scan.options.locale_key,
+                        );
+                        if index.is_none() {
+                            self.issue(IssueKind::SourceLocaleUnavailable);
+                        }
+                        index.map(|index| tags[index].0)
                     }
-                    index.map(|index| tags[index].0)
                 } else {
                     None
                 };
                 for (key, value) in fields {
-                    let use_field = paired.get(key.as_str()).copied().unwrap_or_else(|| {
-                        if localized {
-                            selected == Some(key)
-                        } else {
-                            !technical_field(key)
+                    let choice = paired.get(key.as_str()).copied();
+                    let (guard, child_source) = match choice {
+                        Some(FieldChoice::Keep) => (None, Source::TextAssetLocale),
+                        Some(FieldChoice::Skip) => continue,
+                        Some(FieldChoice::Guard(guard)) => (Some(guard), Source::TextAssetLocale),
+                        None if localized => {
+                            if let Some(group) = staged_obj_group {
+                                if let Some(index) = tags.iter().position(|(k, _)| *k == key) {
+                                    (Some(LocaleGuard { group, index }), Source::TextAssetLocale)
+                                } else {
+                                    continue;
+                                }
+                            } else if selected == Some(key) {
+                                (None, Source::TextAssetLocale)
+                            } else {
+                                continue;
+                            }
                         }
-                    });
-                    if use_field {
-                        let source = if localized || paired.contains_key(key.as_str()) {
-                            Source::TextAssetLocale
-                        } else {
-                            source
-                        };
-                        self.json(value, &pointer(path, key), depth + 1, source);
+                        None => {
+                            if technical_field(key) {
+                                continue;
+                            }
+                            (None, source)
+                        }
+                    };
+                    if let Some(guard) = guard {
+                        self.scan.push_guard(guard);
                     }
+                    self.json(value, &pointer(path, key), depth + 1, child_source);
+                    if guard.is_some() {
+                        self.scan.pop_guard();
+                    }
+                }
+                if pushed_object_guard {
+                    self.scan.pop_guard();
                 }
             }
             _ => {}
@@ -795,26 +956,35 @@ impl ObjectText<'_, '_> {
             return;
         };
         self.record_locale(tag);
-        let Some(source) = self.scan.options.source_locale else {
+        if self.scan.can_stage() {
+            let Some(group) = self.scan.register_group(LocaleGroup::UnityStringTable {
+                file: self.file.clone(),
+                tag: tag.to_owned(),
+            }) else {
+                return;
+            };
+            self.scan.push_guard(LocaleGuard { group, index: 0 });
+            for (index, entry) in array_member(value, "m_TableData").iter().enumerate() {
+                if let Some(text) = str_member(entry, "m_Localized") {
+                    self.add(
+                        &format!("m_TableData[{index}].m_Localized"),
+                        Source::UnityLocalization,
+                        text,
+                    );
+                }
+            }
+            self.scan.pop_guard();
+            return;
+        }
+        if self.scan.options.source_locale.is_none() {
             self.issue(IssueKind::SourceLocaleUnavailable);
             return;
-        };
-        // Match explicit variants exactly when multiple separate tables
-        // could exist. A base table also serves an explicitly regional source.
-        let tag_key = tag.replace('_', "-");
-        let source_key = source.replace('_', "-");
-        let known_alias = locale_tag(source).is_none()
-            && self.scan.options.locale_key.is_some_and(|key| {
-                key(source).is_some_and(|source| key(tag).as_ref() == Some(&source))
-            });
-        if !(known_alias
-            || source_key.eq_ignore_ascii_case(&tag_key)
-            || !tag_key.contains('-')
-                && source_key
-                    .split('-')
-                    .next()
-                    .is_some_and(|base| base.eq_ignore_ascii_case(&tag_key)))
-        {
+        }
+        if !unity_string_table_matches(
+            self.scan.options.source_locale,
+            tag,
+            self.scan.options.locale_key,
+        ) {
             return;
         }
         for (index, entry) in array_member(value, "m_TableData").iter().enumerate() {
@@ -832,6 +1002,47 @@ impl ObjectText<'_, '_> {
         let languages = array_member(value, "mLanguages");
         for tag in languages.iter().filter_map(|lang| str_member(lang, "Code")) {
             self.record_locale(tag);
+        }
+        if self.scan.can_stage() {
+            let tags: Vec<String> = languages
+                .iter()
+                .map(|lang| str_member(lang, "Code").unwrap_or("").to_owned())
+                .collect();
+            let Some(group) = self.scan.register_group(LocaleGroup::Table {
+                file: self.file.clone(),
+                tags: tags.clone(),
+            }) else {
+                return;
+            };
+            for (index, term) in array_member(value, "mTerms").iter().enumerate() {
+                if !matches!(
+                    member(term, "TermType"),
+                    None | Some(TypeValue::Signed(0) | TypeValue::Unsigned(0))
+                ) {
+                    continue;
+                }
+                for (column, code) in tags.iter().enumerate() {
+                    if code.is_empty() {
+                        continue;
+                    }
+                    self.scan.push_guard(LocaleGuard {
+                        group,
+                        index: column,
+                    });
+                    for field in ["Languages", "Languages_Touch"] {
+                        if let Some(TypeValue::String(text)) = array_member(term, field).get(column)
+                        {
+                            self.add(
+                                &format!("mTerms[{index}].{field}[{column}]"),
+                                Source::I2Localization,
+                                text,
+                            );
+                        }
+                    }
+                    self.scan.pop_guard();
+                }
+            }
+            return;
         }
         let Some(column) = locale_index(
             self.scan.options.source_locale,
@@ -875,14 +1086,24 @@ impl ObjectText<'_, '_> {
                     can_hold_text(&field.value).then_some(field.name.as_str())
                 }));
                 for field in fields {
-                    let use_field = paired
-                        .get(field.name.as_str())
-                        .copied()
-                        .unwrap_or_else(|| !technical_field(&field.name));
-                    if can_hold_text(&field.value) && use_field {
-                        push_pointer(path, &field.name);
-                        self.script_fields(&field.value, path, depth + 1);
-                        path.truncate(parent);
+                    if !can_hold_text(&field.value) {
+                        continue;
+                    }
+                    let guard = match paired.get(field.name.as_str()).copied() {
+                        Some(FieldChoice::Keep) => None,
+                        Some(FieldChoice::Skip) => continue,
+                        Some(FieldChoice::Guard(guard)) => Some(guard),
+                        None if technical_field(&field.name) => continue,
+                        None => None,
+                    };
+                    if let Some(guard) = guard {
+                        self.scan.push_guard(guard);
+                    }
+                    push_pointer(path, &field.name);
+                    self.script_fields(&field.value, path, depth + 1);
+                    path.truncate(parent);
+                    if guard.is_some() {
+                        self.scan.pop_guard();
                     }
                 }
             }

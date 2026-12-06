@@ -70,7 +70,7 @@ pub fn game_source_language(
 
 /// Like [`game_source_language`], falling back to the legacy global
 /// `source_language` key when a game has neither a per-game choice nor a saved
-/// detection. Used by scans, estimates, translation, packs, Improve, and CLI
+/// detection. Used by scans, estimates, translation, Improve, and CLI
 /// commands; Library display and the game page pair use [`game_source_language`].
 pub fn effective_source_language(
     cfg: &Settings,

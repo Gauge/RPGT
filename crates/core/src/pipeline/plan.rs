@@ -1,7 +1,7 @@
 //! Select sources, separate prompt context from text, and schedule batches.
 
 use super::scene::{Line, Scene};
-use super::verify::{assess_locations, assess_with};
+use super::verify::assess_with;
 use super::{assess, Ctl};
 use crate::cache::TranslationCache;
 use crate::characters;
@@ -184,19 +184,20 @@ pub(super) fn select_pending(usable: &[bool], reviewed: &[bool], again: bool) ->
 
 pub(super) fn needs_character_refresh(
     cache: &TranslationCache,
-    line: &Line<'_>,
+    line: &Line,
     changed: Option<chrono::DateTime<chrono::FixedOffset>>,
     different_speaker: bool,
     terms: &[&str],
 ) -> bool {
+    let source = line.source.as_str();
     let local = cache
         .has_overrides()
-        .then(|| cache.override_at(&line.key, line.source))
+        .then(|| cache.override_at(&line.key, source))
         .flatten();
     let pair = (cache.source_lang.as_str(), cache.target_lang.as_str());
     let invalid_local_keep = local.is_some_and(|(answer, meta)| {
         meta.get("kept").and_then(Value::as_bool) == Some(true)
-            && (answer != line.source || !can_keep_unchanged(line.source, pair.0, pair.1, terms))
+            && (answer != source || !can_keep_unchanged(source, pair.0, pair.1, terms))
     });
     if !invalid_local_keep && changed.is_none() && !different_speaker {
         return false;
@@ -206,14 +207,14 @@ pub(super) fn needs_character_refresh(
             || meta.get("manual").and_then(Value::as_bool) == Some(true)
             || meta.get("pass").and_then(Value::as_str) == Some("manual")
     };
-    if local.is_some_and(protected) || cache.get_with_meta(line.source).is_some_and(protected) {
+    if local.is_some_and(protected) || cache.get_with_meta(source).is_some_and(protected) {
         return false;
     }
     invalid_local_keep
         || !local.is_some_and(|(answer, meta)| {
             assess_with(
                 Some((answer, meta)),
-                line.source,
+                source,
                 &crate::codes::EscapeBoundaries::default(),
                 pair,
                 terms,
@@ -229,7 +230,7 @@ pub(super) fn needs_character_refresh(
 
 pub(super) struct SceneBatch<'a> {
     pub(super) texts: Vec<String>,
-    pub(super) lines: Vec<Option<&'a Line<'a>>>,
+    pub(super) lines: Vec<Option<&'a Line>>,
     pub(super) local: Vec<bool>,
     pub(super) contexts: Vec<String>,
     pub(super) priority: bool,
@@ -448,7 +449,7 @@ pub(super) fn join_group(kind: &str) -> &str {
 }
 
 pub(super) fn scene_batches<'a>(
-    scenes: &'a [Scene<'a>],
+    scenes: &'a [Scene],
     pending: &[String],
     stale: &HashSet<&str>,
     ordinary: &HashSet<&str>,
@@ -466,35 +467,32 @@ pub(super) fn scene_batches<'a>(
     let mut local_sources = HashSet::new();
     for (scene_index, scene) in ordered {
         let names = scene.lines.iter().all(|line| line.name);
-        let file = scene.lines.first().map(|line| line.file);
+        let file = scene.lines.first().map(|line| line.file.as_str());
         let rows: Vec<_> = scene
             .lines
             .iter()
             .enumerate()
             .filter_map(|(index, line)| {
-                let local = stale.contains(line.key.as_str()) && eligible.contains(line.source);
+                let source = line.source.as_str();
+                let local = stale.contains(line.key.as_str()) && eligible.contains(source);
                 if local {
-                    local_sources.insert(line.source);
+                    local_sources.insert(source);
                 }
-                (local || shared.remove(line.source)).then_some((index, line, local))
+                (local || shared.remove(source)).then_some((index, line, local))
             })
             .collect();
         let adjacent: Vec<_> = if with_adjacency && !rows.is_empty() {
-            scene
-                .lines
-                .iter()
-                .map(|line| line.source.to_owned())
-                .collect()
+            scene.lines.iter().map(|line| line.source.clone()).collect()
         } else {
             Vec::new()
         };
         let (first, rest): (Vec<_>, Vec<_>) = rows
             .into_iter()
-            .partition(|(_, line, _)| priority.contains(line.source));
+            .partition(|(_, line, _)| priority.contains(line.source.as_str()));
         for (rows, priority) in [(first, true), (rest, false)] {
             let text: Vec<_> = rows
                 .iter()
-                .map(|(_, line, _)| line.source.to_owned())
+                .map(|(_, line, _)| line.source.clone())
                 .collect();
             let mut offset = 0;
             for texts in make_batches(&text, limits.0, limits.1) {
@@ -533,6 +531,67 @@ pub(super) fn scene_batches<'a>(
     batches
 }
 
+/// Pre-built Aho-Corasick automaton over the run's glossary terms so both
+/// `fill_batches` and `BatchDependencies::new` match every overlapping and
+/// nested term in O(line_len) instead of O(lines * glossary).
+pub(super) struct GlossaryMatcher<'a> {
+    terms: &'a [String],
+    automaton: Option<aho_corasick::AhoCorasick>,
+}
+
+impl<'a> GlossaryMatcher<'a> {
+    pub(super) fn new(terms: &'a [String]) -> Self {
+        let automaton = (!terms.is_empty())
+            .then(|| aho_corasick::AhoCorasick::new(terms).ok())
+            .flatten();
+        Self { terms, automaton }
+    }
+
+    /// Return all glossary terms that are proper substrings of `source`,
+    /// preserving the original `terms` slice order (including overlapping and
+    /// nested terms).
+    pub(super) fn match_line(&self, source: &str) -> Vec<&'a str> {
+        let mut indices = Vec::new();
+        self.collect_line(source, &mut indices);
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|i| self.terms[i].as_str())
+            .collect()
+    }
+
+    fn collect_line(&self, source: &str, out: &mut Vec<usize>) {
+        if let Some(ac) = &self.automaton {
+            for m in ac.find_overlapping_iter(source) {
+                let idx = m.pattern().as_usize();
+                if source != self.terms[idx] {
+                    out.push(idx);
+                }
+            }
+        } else {
+            for (idx, term) in self.terms.iter().enumerate() {
+                if source != term && source.contains(term.as_str()) {
+                    out.push(idx);
+                }
+            }
+        }
+    }
+
+    fn match_batch(&self, texts: &[String]) -> Vec<&'a str> {
+        let mut indices = Vec::new();
+        for source in texts {
+            self.collect_line(source, &mut indices);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|i| self.terms[i].as_str())
+            .collect()
+    }
+}
+
 pub(super) struct BatchDependencies<'a> {
     pub(super) writes: HashSet<&'a str>,
     pub(super) reads: HashSet<&'a str>,
@@ -543,18 +602,9 @@ impl<'a> BatchDependencies<'a> {
     pub(super) fn new(
         batch: &'a SceneBatch<'_>,
         characters: &'a characters::Index,
-        glossary: &'a [String],
+        glossary: &GlossaryMatcher<'a>,
     ) -> Self {
-        let terms: Vec<_> = glossary
-            .iter()
-            .filter(|term| {
-                batch
-                    .texts
-                    .iter()
-                    .any(|source| source != *term && source.contains(term.as_str()))
-            })
-            .map(String::as_str)
-            .collect();
+        let terms = glossary.match_batch(&batch.texts);
         let mut reads: HashSet<_> = terms.iter().copied().collect();
         for idx in 0..batch.texts.len() {
             reads.extend(Self::line_names(batch, idx, characters));
@@ -576,13 +626,12 @@ impl<'a> BatchDependencies<'a> {
         batch: &'a SceneBatch<'_>,
         idx: usize,
         characters: &'a characters::Index,
-        glossary: &'a [String],
+        glossary: &GlossaryMatcher<'a>,
     ) -> HashSet<&'a str> {
         let source = &batch.texts[idx];
         glossary
-            .iter()
-            .filter(|term| source != *term && source.contains(term.as_str()))
-            .map(String::as_str)
+            .match_line(source)
+            .into_iter()
             .chain(Self::line_names(batch, idx, characters))
             .collect()
     }
@@ -740,13 +789,14 @@ pub(super) struct BatchPlan<'a> {
 
 pub(super) struct BatchInput<'a, 'scene> {
     pub game: &'a Game,
-    pub scenes: &'scene [Scene<'scene>],
+    pub scenes: &'scene [Scene],
     pub pending: &'a [String],
     pub stale: &'a HashSet<&'a str>,
     pub ordinary: &'a HashSet<&'a str>,
     pub lookahead_files: &'scene HashMap<String, String>,
     pub characters: &'a characters::Index,
-    pub glossary_terms: &'a [String],
+    pub glossary: &'a GlossaryMatcher<'a>,
+    pub play_order: Option<&'a crate::engine::mvmz::play_order::PlayOrder>,
     pub title: Option<&'a str>,
     pub limits: (usize, usize),
     pub with_context: bool,
@@ -780,7 +830,8 @@ impl BatchPlanner<'_> {
             ordinary,
             lookahead_files,
             characters,
-            glossary_terms,
+            glossary,
+            play_order,
             title,
             limits,
             with_context,
@@ -836,20 +887,14 @@ impl BatchPlanner<'_> {
         // Offer standalone labels before dialogue whose prompt can use them, then
         // queued and name batches as before; rough play order breaks the ties so a
         // player can start early. Only the order changes, never a batch's content.
-        let play_order = game
-            .engine
-            .is_mv_mz()
-            .then(|| crate::engine::mvmz::play_order::PlayOrder::load(game))
-            .flatten();
+        let _ = game;
         batches.sort_by_key(|batch| {
             (
                 !labels(batch),
                 !batch.priority,
                 !batch.names,
                 self.lookahead_batch(batch),
-                play_order
-                    .as_ref()
-                    .map(|order| batch.file().map_or((u8::MAX, 0), |file| order.rank(file))),
+                play_order.map(|order| batch.file().map_or((u8::MAX, 0), |file| order.rank(file))),
             )
         });
         let pieces = batches.len();
@@ -872,7 +917,7 @@ impl BatchPlanner<'_> {
                 )
             },
             |batch, idx| {
-                BatchDependencies::line_reads(batch, idx, characters, glossary_terms)
+                BatchDependencies::line_reads(batch, idx, characters, glossary)
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
@@ -895,7 +940,7 @@ impl BatchPlanner<'_> {
                     priority: true,
                     names: false,
                     group: None,
-                    files: vec![line.map(|(_, line)| line.file)],
+                    files: vec![line.map(|(_, line)| line.file.as_str())],
                     scenes: vec![line.map(|(index, _)| index)],
                 },
             );
@@ -929,14 +974,16 @@ pub(super) struct CachePlan<'a> {
 }
 
 impl<'a> CachePlan<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read(
         cache: &TranslationCache,
         ex: &'a Extraction<'_>,
         unique: &[&String],
-        scenes: &'a [Scene<'_>],
+        scenes: &'a [Scene],
         characters: &characters::Index,
         display_only: &BTreeSet<String>,
         resume: Option<&Resume>,
+        only: Option<&HashSet<String>>,
     ) -> Self {
         let initial_keep_terms = characters.kept_names();
         let mut first_speakers = HashMap::new();
@@ -944,19 +991,22 @@ impl<'a> CachePlan<'a> {
             .iter()
             .flat_map(|scene| &scene.lines)
             .filter(|line| {
+                if only.is_some_and(|wanted| !wanted.contains(line.source.as_str())) {
+                    return false;
+                }
                 let speaker = line
                     .speaker
                     .as_ref()
                     .and_then(|speaker| speaker.name.as_deref());
                 let different_speaker = !line.name
                     && speaker.is_some_and(|name| {
-                        *first_speakers.entry(line.source).or_insert(name) != name
+                        *first_speakers.entry(line.source.as_str()).or_insert(name) != name
                     });
                 if resume.is_some_and(|resume| {
                     resume
                         .scenes
                         .get(&line.key)
-                        .is_none_or(|source| source != line.source)
+                        .is_none_or(|source| source != &line.source)
                 }) {
                     return false;
                 }
@@ -974,14 +1024,18 @@ impl<'a> CachePlan<'a> {
             .iter()
             .flat_map(|scene| &scene.lines)
             .filter(|line| stale.contains(line.key.as_str()))
-            .map(|line| line.source)
+            .map(|line| line.source.as_str())
             .collect();
 
         let pair = cache.pair_label();
-        let location_flags = assess_locations(cache, ex, &initial_keep_terms);
+        let location_flags =
+            super::verify::assess_locations_for(cache, ex, &initial_keep_terms, only);
         let flags: Vec<(bool, bool)> = unique
             .iter()
             .map(|s| {
+                if only.is_some_and(|wanted| !wanted.contains(s.as_str())) {
+                    return (false, false);
+                }
                 let flags = if ex.name_box_names.contains(s.as_str())
                     && characters
                         .explicit_name(s, cache)
@@ -1021,8 +1075,9 @@ impl<'a> Priority<'a> {
         runtime: &BTreeSet<String>,
         queued: &BTreeSet<String>,
         replayed_draws: bool,
+        only: Option<&HashSet<String>>,
     ) -> Self {
-        let mut resolved = if replayed_draws {
+        let mut resolved = if replayed_draws && only.is_none() {
             queued.clone()
         } else {
             BTreeSet::new()
@@ -1030,6 +1085,9 @@ impl<'a> Priority<'a> {
         let mut runtime_pending = BTreeSet::new();
         let mut priority = HashSet::new();
         for (text, &(usable, reviewed)) in unique.iter().zip(flags) {
+            if only.is_some_and(|wanted| !wanted.contains(text.as_str())) {
+                continue;
+            }
             let runtime_only = runtime.contains(text.as_str());
             if !runtime_only && queued.is_empty() {
                 continue;
@@ -1207,9 +1265,9 @@ mod tests {
         let source = "見つけた。".to_owned();
         cache.put(&source, "I found it.");
         let line = |key: &str| Line {
-            source: &source,
-            file: "Map001.json",
-            path: &[],
+            source: source.clone(),
+            file: "Map001.json".into(),
+            path: Vec::new(),
             offset: None,
             key: key.into(),
             command: None,
@@ -1264,5 +1322,66 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].lines[0].unwrap().key, "scene");
         assert_eq!(resumed[0].local, [true]);
+    }
+
+    #[test]
+    fn aho_corasick_matches_naive_contains_on_2000_terms_by_5000_lines() {
+        let mut terms: Vec<String> = vec![
+            "魔".into(),
+            "魔剣".into(),
+            "魔剣士".into(),
+            "剣".into(),
+            "剣士".into(),
+            "fire".into(),
+            "ball".into(),
+            "fireball".into(),
+            "sword".into(),
+            "longsword".into(),
+            "blade".into(),
+            "starblade".into(),
+        ];
+        while terms.len() < 2_000 {
+            let i = terms.len();
+            if i.is_multiple_of(5) {
+                terms.push(format!("属性{i}"));
+            } else if i % 5 == 1 {
+                terms.push(format!("属性{}の指輪", i - 1));
+            } else {
+                terms.push(format!("用語_{i:04}"));
+            }
+        }
+        let lines: Vec<String> = (0..5_000)
+            .map(|i| match i % 6 {
+                // Exact match with a term must be excluded (source != term).
+                0 => terms[i % terms.len()].clone(),
+                1 => format!(
+                    "伝説の魔剣士が{}とfireballを放った。",
+                    terms[i % terms.len()]
+                ),
+                2 => format!(
+                    "longsword and starblade plus {} and {}",
+                    terms[(i * 7) % terms.len()],
+                    terms[(i * 13) % terms.len()]
+                ),
+                3 => format!("装備：属性{}の指輪を装備した。", ((i % 390) * 5) + 15),
+                4 => "ここは用語を含まない普通のセリフです。".into(),
+                _ => format!(
+                    "{}を使う前に{}を確認しよう。",
+                    terms[(i * 3) % terms.len()],
+                    terms[(i * 11) % terms.len()]
+                ),
+            })
+            .collect();
+
+        let matcher = GlossaryMatcher::new(&terms);
+        for (idx, line) in lines.iter().enumerate() {
+            let expected: Vec<&str> = terms
+                .iter()
+                .filter(|term| line != *term && line.contains(term.as_str()))
+                .map(String::as_str)
+                .collect();
+            let actual = matcher.match_line(line);
+            assert_eq!(actual, expected, "mismatch on line {idx}: {line}");
+        }
     }
 }

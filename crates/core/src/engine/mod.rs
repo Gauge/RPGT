@@ -7,6 +7,8 @@
 mod kind;
 #[doc(hidden)]
 pub mod mvmz;
+#[doc(hidden)]
+pub mod snapshot;
 pub mod unity;
 pub(crate) mod vxace;
 
@@ -45,6 +47,11 @@ pub trait ScanCfg {
     fn classify_script_literals(&mut self);
     fn scan_file(&self, game: &Game, file: &str, ex: &mut Extraction);
     fn finish_scan(&self, game: &Game, ex: &mut Extraction);
+    /// True when the caller already verified scan prerequisites (e.g. a Unity
+    /// live worker that holds the validated seen-lines list in memory).
+    fn already_checked(&self) -> bool {
+        false
+    }
 }
 
 /// The extraction switches, read from the shared config and the game folder.
@@ -123,9 +130,6 @@ pub(crate) trait DataAdapter: Sync {
     fn prepare_copy(&self, _copy: &Path, _log: &mut dyn FnMut(&str)) -> Result<()> {
         Ok(())
     }
-    fn foreign_data_json(&self, _path: &Path) -> Option<Result<Value>> {
-        None
-    }
     fn inject_wrap_note(&self, _game: &Game) -> Option<String> {
         None
     }
@@ -137,6 +141,12 @@ pub(crate) struct RuntimeTranslation<'a> {
     pub captured: &'a mvmz::data::Captured,
 }
 
+pub(crate) struct TextFitInput<'a> {
+    pub cache: Option<&'a TranslationCache>,
+    pub extraction: &'a Extraction<'a>,
+    pub lookahead: Option<&'a std::collections::BTreeSet<String>>,
+}
+
 pub(crate) trait RuntimeAdapter: Sync {
     fn verify_inject_paths(&self, game: &Game, copy: &Path) -> Result<()>;
     fn install_text_fit(
@@ -145,7 +155,7 @@ pub(crate) trait RuntimeAdapter: Sync {
         copy: &Path,
         cfg: &Settings,
         target: &str,
-        injected: Option<(Option<&TranslationCache>, &Extraction<'_>)>,
+        injected: Option<TextFitInput<'_>>,
     ) -> Result<String>;
     fn install_boot_guard(&self, game: &Game, copy: &Path) -> Result<()>;
     fn observer_runtime<'a>(&self, game: &'a Game) -> &'a str;
@@ -233,10 +243,9 @@ pub(crate) fn runtime_for(game: &Game) -> Option<&'static dyn RuntimeAdapter> {
     adapter_for(game.engine).runtime
 }
 
-/// A data file in an engine's own binary format, as the JSON the MV/MZ
-/// readers expect, or None when `path` is not such a file.
-pub(crate) fn foreign_data_json(path: &Path) -> Option<Result<Value>> {
-    vxace::ENGINE.foreign_data_json(path)
+/// Shared (cached) binary-format data file as JSON for read-only passes.
+pub(crate) fn foreign_data_json_shared(path: &Path) -> Option<Result<std::sync::Arc<Value>>> {
+    vxace::is_data_path(path).then(|| vxace::json_at_shared(path))
 }
 
 /// Extracted text per category and the number of script sections, for the

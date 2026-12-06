@@ -199,6 +199,7 @@ settings! {
     },
     interface: InterfaceSettings {
         ui_language: String,
+        check_for_updates: bool,
     },
 }
 

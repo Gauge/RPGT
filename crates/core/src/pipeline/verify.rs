@@ -83,7 +83,17 @@ pub(crate) fn assess_locations<'a>(
     ex: &'a Extraction<'_>,
     terms: &[&str],
 ) -> HashMap<&'a str, (bool, bool)> {
-    let sources: HashSet<&str> = ex.unique.iter().map(String::as_str).collect();
+    assess_locations_for(cache, ex, terms, None)
+}
+
+/// Assess cached answers for extracted locations. When `only` is `Some`, only
+/// sources in `only` are assessed, avoiding O(whole game) work on live rounds.
+pub(crate) fn assess_locations_for<'a>(
+    cache: &TranslationCache,
+    ex: &'a Extraction<'_>,
+    terms: &[&str],
+    only: Option<&HashSet<String>>,
+) -> HashMap<&'a str, (bool, bool)> {
     let assess_entry = |entry: Option<(&str, &Map<String, Value>)>, source: &str| {
         let (mut usable, reviewed) = assess_with(
             entry,
@@ -97,7 +107,7 @@ pub(crate) fn assess_locations<'a>(
                 let answer = answer.trim();
                 meta.get("batch_checked") != Some(&Value::Bool(true))
                     && source.trim() != answer
-                    && sources.contains(answer)
+                    && ex.seen.contains(answer)
             })
         {
             usable = false;
@@ -105,10 +115,24 @@ pub(crate) fn assess_locations<'a>(
         (usable, reviewed)
     };
     let mut location_flags = HashMap::<&str, (bool, bool)>::new();
-    for source in &ex.unique {
-        let entry = cache.get_with_meta(source);
-        if entry.is_some() {
-            location_flags.insert(source, assess_entry(entry, source));
+    match only {
+        Some(wanted) => {
+            for source in wanted {
+                if let Some(source) = ex.seen.get(source) {
+                    let entry = cache.get_with_meta(source);
+                    if entry.is_some() {
+                        location_flags.insert(source.as_str(), assess_entry(entry, source));
+                    }
+                }
+            }
+        }
+        None => {
+            for source in &ex.unique {
+                let entry = cache.get_with_meta(source);
+                if entry.is_some() {
+                    location_flags.insert(source, assess_entry(entry, source));
+                }
+            }
         }
     }
     if cache.has_overrides() {
@@ -122,11 +146,17 @@ pub(crate) fn assess_locations<'a>(
         };
         let mut overrides = HashMap::new();
         for (file, path, source) in &ex.locations {
+            if only.is_some_and(|wanted| !wanted.contains(source.as_str())) {
+                continue;
+            }
             let flags = overrides.entry(source.as_str()).or_insert((true, true));
             let (usable, reviewed) = assess_at(file, path, None, source);
             *flags = (flags.0 && usable, flags.1 && reviewed);
         }
         for lit in &ex.script_lits {
+            if only.is_some_and(|wanted| !wanted.contains(lit.value.as_str())) {
+                continue;
+            }
             let flags = overrides.entry(lit.value.as_str()).or_insert((true, true));
             let (usable, reviewed) =
                 assess_at(&lit.relfile, &lit.path, Some(lit.start), &lit.value);
@@ -184,6 +214,82 @@ pub fn check_batch_answer(
     (answer, retried)
 }
 
+struct LocalRejection {
+    leaked_metadata: bool,
+    wrapped: bool,
+    copied_other_source: bool,
+    shifted: bool,
+    garbage: bool,
+    result: Option<crate::codes::Restored>,
+    echo: bool,
+}
+
+/// First-stage local check for a batch row: returns `Ok` when the batch answer
+/// is already acceptable without making any single-line retry request, or `Err`
+/// with the local rejection evidence for the retry ladder.
+fn try_accept_local(
+    line: &PreparedLine<'_>,
+    reply: Option<&str>,
+    other_sources: Option<(&BatchLiterals<'_>, usize)>,
+    src: &str,
+    tgt: &str,
+    metadata: (Option<&str>, &[String], &[&str]),
+) -> Result<RowAnswer, LocalRejection> {
+    let source = line.source();
+    let boundaries = &line.boundaries;
+    let translation_ok = |answer: &str| {
+        boundaries.safe(source, answer)
+            && translation_ok_with_speaker(
+                source,
+                &boundaries.separated(source, answer),
+                src,
+                tgt,
+                metadata.2,
+                metadata.0,
+            )
+    };
+    let leaked_metadata =
+        reply.is_some_and(|answer| llm::echoes_speaker(source, answer, metadata.0, metadata.1));
+    let wrapped = reply.is_some_and(crate::codes::is_request_wrapper);
+    let copied_other_source = other_sources.is_some_and(|(literals, index)| {
+        reply.is_some_and(|answer| {
+            literals.leaks(index, source, answer) || literals.spilled_into(index, answer)
+        })
+    });
+    let shifted = other_sources.is_some_and(|(literals, index)| literals.shifted(index));
+    let garbage = reply.is_some_and(|answer| crate::codes::has_structural_garbage(source, answer));
+    let result = reply
+        .filter(|_| !wrapped && !copied_other_source && !shifted && !leaked_metadata && !garbage)
+        .and_then(|reply| {
+            repair_json_separator(source, reply, src, tgt, metadata.2)
+                .and_then(|tail| line.restore_recorded(tail))
+                .filter(|text| translation_ok(text))
+                .or_else(|| line.restore_recorded(reply))
+        });
+    let text = result.as_deref().unwrap_or_default();
+    let echo = is_echo(source, text);
+    if source == text
+        && boundaries.safe(source, text)
+        && can_keep_unchanged(source, src, tgt, metadata.2)
+    {
+        let answer = result.expect("accepted unchanged answer");
+        return Ok((CheckedAnswer::Kept(answer.text), false, answer.spaces));
+    }
+    if !echo && translation_ok(text) {
+        let result = result.expect("accepted answer has text");
+        return Ok((CheckedAnswer::Translated(result.text), false, result.spaces));
+    }
+    Err(LocalRejection {
+        leaked_metadata,
+        wrapped,
+        copied_other_source,
+        shifted,
+        garbage,
+        result,
+        echo,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_answer(
     llm: &Llm,
@@ -198,6 +304,18 @@ pub(crate) fn check_answer(
 ) -> (CheckedAnswer, bool, usize) {
     // An answer with invalid markers must never reach the cache, even if
     // stripping the markers would leave text that passed the language check.
+    let LocalRejection {
+        leaked_metadata,
+        wrapped,
+        copied_other_source,
+        shifted,
+        garbage,
+        result,
+        echo,
+    } = match try_accept_local(line, reply, other_sources, src, tgt, metadata) {
+        Ok(accepted) => return accepted,
+        Err(rejected) => rejected,
+    };
     let source = line.source();
     let boundaries = &line.boundaries;
     let language_evidence = |answer: &str| {
@@ -240,34 +358,8 @@ pub(crate) fn check_answer(
         }
         prepared.restore_result(answer)
     };
-    let leaked_metadata = reply.is_some_and(leaks_metadata);
-    let wrapped = reply.is_some_and(crate::codes::is_request_wrapper);
-    let copied_other_source = other_sources.is_some_and(|(literals, index)| {
-        reply.is_some_and(|answer| {
-            literals.leaks(index, source, answer) || literals.spilled_into(index, answer)
-        })
-    });
-    let shifted = other_sources.is_some_and(|(literals, index)| literals.shifted(index));
-    let garbage = reply.is_some_and(|answer| crate::codes::has_structural_garbage(source, answer));
-    let result = reply
-        .filter(|_| !wrapped && !copied_other_source && !shifted && !leaked_metadata && !garbage)
-        .and_then(|reply| {
-            repair_json_separator(source, reply, src, tgt, metadata.2)
-                .and_then(|tail| line.restore_recorded(tail))
-                .filter(|text| translation_ok(text))
-                .or_else(|| line.restore_recorded(reply))
-        });
     let text = result.as_deref().unwrap_or_default();
-    let echo = is_echo(source, text);
     let may_keep = || can_keep_unchanged(source, src, tgt, metadata.2);
-    if source == text && boundaries.safe(source, text) && may_keep() {
-        let answer = result.expect("accepted unchanged answer");
-        return (CheckedAnswer::Kept(answer.text), false, answer.spaces);
-    }
-    if !echo && translation_ok(text) {
-        let result = result.expect("accepted answer has text");
-        return (CheckedAnswer::Translated(result.text), false, result.spaces);
-    }
 
     // Re-ask one string with its context and name any remaining source text.
     let verdict = completeness(&language_evidence(text), src, tgt);
@@ -587,6 +679,216 @@ fn display_answer(source: &str, answer: CheckedAnswer) -> CheckedAnswer {
 }
 
 impl Verify<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn check_row(
+        &self,
+        idx: usize,
+        scene_batch: &SceneBatch<'_>,
+        llm: &Llm,
+        prompt: &BatchPrompt,
+        items: &[PreparedLine<'_>],
+        results: &[anyhow::Result<Option<String>>],
+        other_sources: &BatchLiterals<'_>,
+        rejected: &mut dyn FnMut(usize, &str, Option<&str>),
+    ) -> RowAnswer {
+        let line = &items[idx];
+        let s = &scene_batch.texts[idx];
+        let (answer, retried, spaces) = match results.get(idx) {
+            Some(Err(error)) if llm::stopped(error) => (CheckedAnswer::Stopped, false, 0),
+            Some(Err(error)) if error.is::<ServiceRefusal>() => (CheckedAnswer::Refused, false, 0),
+            Some(Err(error)) => (CheckedAnswer::Failed(error.to_string()), false, 0),
+            reply => check_answer(
+                llm,
+                line,
+                reply
+                    .and_then(|reply| reply.as_ref().ok())
+                    .and_then(|reply| reply.as_deref()),
+                Some((other_sources, idx)),
+                self.pair.0,
+                self.pair.1,
+                scene_batch.contexts.get(idx).map_or("", String::as_str),
+                (
+                    prompt.speakers[idx].as_deref(),
+                    &prompt.header,
+                    self.kept_names,
+                ),
+                |reason, answer| rejected(idx, reason, answer),
+            ),
+        };
+        let answer = if self.runtime.contains(s) {
+            display_answer(s, answer)
+        } else {
+            answer
+        };
+        (answer, retried, spaces)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retry_rows_parallel(
+        &self,
+        pool: &std::sync::Arc<crate::harness::WorkPool>,
+        indices: &[usize],
+        scene_batch: &SceneBatch<'_>,
+        llm: &Llm,
+        prompt: &BatchPrompt,
+        items: &[PreparedLine<'_>],
+        results: &[anyhow::Result<Option<String>>],
+        other_sources: &BatchLiterals<'_>,
+        rejected: &mut dyn FnMut(usize, &str, Option<&str>),
+    ) -> Vec<(usize, RowAnswer)> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Condvar, Mutex,
+        };
+
+        type RejectedNote = (String, Option<String>);
+        type RetryOutcome = std::thread::Result<(RowAnswer, Option<RejectedNote>, Option<Llm>)>;
+
+        struct Shared {
+            batch_texts: Vec<String>,
+            batch_replies: Vec<Option<String>>,
+            shift_start: Option<usize>,
+            contexts: Vec<String>,
+            speakers: Vec<Option<String>>,
+            header: Vec<String>,
+            kept_names: Vec<String>,
+            runtime: BTreeSet<String>,
+            pair: (String, String),
+            boundaries: Vec<crate::codes::EscapeBoundaries>,
+            indices: Vec<usize>,
+            next: AtomicUsize,
+            out: Mutex<Vec<Option<RetryOutcome>>>,
+            remaining: (Mutex<usize>, Condvar),
+        }
+
+        let shared = Arc::new(Shared {
+            batch_texts: scene_batch.texts.clone(),
+            batch_replies: (0..items.len())
+                .map(|i| {
+                    results
+                        .get(i)
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|r| r.clone())
+                })
+                .collect(),
+            shift_start: other_sources.shift_start(),
+            contexts: scene_batch.contexts.clone(),
+            speakers: prompt.speakers.clone(),
+            header: prompt.header.clone(),
+            kept_names: self.kept_names.iter().map(|&s| s.to_owned()).collect(),
+            runtime: self.runtime.clone(),
+            pair: (self.pair.0.to_owned(), self.pair.1.to_owned()),
+            boundaries: items.iter().map(|i| i.boundaries.clone()).collect(),
+            indices: indices.to_vec(),
+            next: AtomicUsize::new(0),
+            out: Mutex::new((0..indices.len()).map(|_| None).collect()),
+            remaining: (Mutex::new(indices.len()), Condvar::new()),
+        });
+
+        let run_one =
+            |shared: &Shared, pos: usize, worker: &Llm| -> (RowAnswer, Option<RejectedNote>) {
+                let idx = shared.indices[pos];
+                let s = &shared.batch_texts[idx];
+                let line = worker.prepare_line_with_boundaries(s, shared.boundaries[idx].clone());
+                let literals = BatchLiterals::new(&shared.batch_texts)
+                    .with_answers(shared.batch_replies.iter().map(Option::as_deref))
+                    .with_shift_start(shared.shift_start);
+                let kept_refs: Vec<&str> = shared.kept_names.iter().map(String::as_str).collect();
+                let mut note = None;
+                let (answer, retried, spaces) = check_answer(
+                    worker,
+                    &line,
+                    shared.batch_replies[idx].as_deref(),
+                    Some((&literals, idx)),
+                    &shared.pair.0,
+                    &shared.pair.1,
+                    shared.contexts.get(idx).map_or("", String::as_str),
+                    (shared.speakers[idx].as_deref(), &shared.header, &kept_refs),
+                    |reason, answer| {
+                        note = Some((reason.to_owned(), answer.map(str::to_owned)));
+                    },
+                );
+                let answer = if shared.runtime.contains(s) {
+                    display_answer(s, answer)
+                } else {
+                    answer
+                };
+                ((answer, retried, spaces), note)
+            };
+
+        let finish_one = |shared: &Shared, pos: usize, outcome: RetryOutcome| {
+            shared.out.lock().expect("retry out lock")[pos] = Some(outcome);
+            let (lock, cvar) = &shared.remaining;
+            let mut left = lock.lock().expect("retry remaining lock");
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                cvar.notify_one();
+            }
+        };
+
+        for _ in 1..indices.len() {
+            let shared = Arc::clone(&shared);
+            let sub_worker = llm.sub_worker();
+            pool.push_subtask(Box::new(move || {
+                let mut sub_worker = Some(sub_worker);
+                loop {
+                    let pos = shared.next.fetch_add(1, Ordering::AcqRel);
+                    if pos >= shared.indices.len() {
+                        break;
+                    }
+                    let worker = sub_worker.take().expect("sub worker");
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let (row, note) = run_one(&shared, pos, &worker);
+                        (row, note, Some(worker))
+                    }));
+                    let has_more = shared.next.load(Ordering::Acquire) < shared.indices.len();
+                    if has_more {
+                        if let Ok((_, _, Some(ref w))) = outcome {
+                            sub_worker = Some(w.sub_worker());
+                        }
+                    }
+                    finish_one(&shared, pos, outcome);
+                    if sub_worker.is_none() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        // Current thread always runs work inline so a full pool cannot deadlock.
+        loop {
+            let pos = shared.next.fetch_add(1, Ordering::AcqRel);
+            if pos >= shared.indices.len() {
+                break;
+            }
+            let (row, note) = run_one(&shared, pos, llm);
+            finish_one(&shared, pos, Ok((row, note, None)));
+        }
+
+        let (lock, cvar) = &shared.remaining;
+        let mut left = lock.lock().expect("retry wait lock");
+        while *left > 0 {
+            left = cvar.wait(left).expect("retry wait condvar");
+        }
+        drop(left);
+
+        let mut outcomes = shared.out.lock().expect("retry out collect");
+        let mut results_out = Vec::with_capacity(indices.len());
+        for (pos, &idx) in indices.iter().enumerate() {
+            let outcome = outcomes[pos].take().expect("retry outcome");
+            let (row, note, sub_worker) =
+                outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            if let Some((reason, answer)) = note {
+                rejected(idx, &reason, answer.as_deref());
+            }
+            if let Some(worker) = sub_worker {
+                llm.absorb_worker(&worker);
+            }
+            results_out.push((idx, row));
+        }
+        results_out
+    }
+
     pub(super) fn run(
         &self,
         scene_batch: &SceneBatch<'_>,
@@ -608,41 +910,6 @@ impl Verify<'_> {
                 .map(|reply| reply.as_ref().ok().and_then(|answer| answer.as_deref())),
         );
 
-        let mut check_row = |idx: usize, other_sources: &BatchLiterals<'_>| {
-            let line = &items[idx];
-            let s = &batch[idx];
-            let (answer, retried, spaces) = match results.get(idx) {
-                Some(Err(error)) if llm::stopped(error) => (CheckedAnswer::Stopped, false, 0),
-                Some(Err(error)) if error.is::<ServiceRefusal>() => {
-                    (CheckedAnswer::Refused, false, 0)
-                }
-                Some(Err(error)) => (CheckedAnswer::Failed(error.to_string()), false, 0),
-                reply => check_answer(
-                    llm,
-                    line,
-                    reply
-                        .and_then(|reply| reply.as_ref().ok())
-                        .and_then(|reply| reply.as_deref()),
-                    Some((other_sources, idx)),
-                    self.pair.0,
-                    self.pair.1,
-                    scene_batch.contexts.get(idx).map_or("", String::as_str),
-                    (
-                        prompt.speakers[idx].as_deref(),
-                        &prompt.header,
-                        self.kept_names,
-                    ),
-                    |reason, answer| rejected(idx, reason, answer),
-                ),
-            };
-            let answer = if self.runtime.contains(s) {
-                display_answer(s, answer)
-            } else {
-                answer
-            };
-
-            (answer, retried, spaces)
-        };
         let batch_answer = |idx: usize| {
             results
                 .get(idx)
@@ -650,25 +917,186 @@ impl Verify<'_> {
                 .and_then(|reply| reply.as_deref())
                 .and_then(|reply| items[idx].restore(reply))
         };
+        let pool = (items.len() > 1).then(|| llm.work_pool()).flatten();
         let mut shift = ShiftCounts::default();
-        let mut answers: Vec<_> = (0..items.len())
-            .map(|idx| {
-                let checked = check_row(idx, &other_sources);
-                if other_sources.shifted(idx) {
-                    if let Some(before) = batch_answer(idx) {
-                        shift.reasked += 1;
-                        shift.changed += usize::from(checked.0.text() != Some(before));
+        let mut answers: Vec<RowAnswer> = if let Some(pool) = &pool {
+            let mut slots: Vec<Option<RowAnswer>> = (0..items.len()).map(|_| None).collect();
+            let mut to_retry = Vec::new();
+            for idx in 0..items.len() {
+                let s = &batch[idx];
+                let local = match results.get(idx) {
+                    Some(Err(error)) if llm::stopped(error) => {
+                        Some((CheckedAnswer::Stopped, false, 0))
                     }
+                    Some(Err(error)) if error.is::<ServiceRefusal>() => {
+                        Some((CheckedAnswer::Refused, false, 0))
+                    }
+                    Some(Err(error)) => Some((CheckedAnswer::Failed(error.to_string()), false, 0)),
+                    reply => try_accept_local(
+                        &items[idx],
+                        reply
+                            .and_then(|reply| reply.as_ref().ok())
+                            .and_then(|reply| reply.as_deref()),
+                        Some((&other_sources, idx)),
+                        self.pair.0,
+                        self.pair.1,
+                        (
+                            prompt.speakers[idx].as_deref(),
+                            &prompt.header,
+                            self.kept_names,
+                        ),
+                    )
+                    .ok(),
+                };
+                if let Some((answer, retried, spaces)) = local {
+                    let answer = if self.runtime.contains(s) {
+                        display_answer(s, answer)
+                    } else {
+                        answer
+                    };
+                    slots[idx] = Some((answer, retried, spaces));
+                } else {
+                    to_retry.push(idx);
                 }
-                checked
-            })
-            .collect();
+            }
+            if to_retry.len() > 1 {
+                for (idx, checked) in self.retry_rows_parallel(
+                    pool,
+                    &to_retry,
+                    scene_batch,
+                    llm,
+                    prompt,
+                    &items,
+                    &results,
+                    &other_sources,
+                    &mut rejected,
+                ) {
+                    if other_sources.shifted(idx) {
+                        if let Some(before) = batch_answer(idx) {
+                            shift.reasked += 1;
+                            shift.changed += usize::from(checked.0.text() != Some(before));
+                        }
+                    }
+                    slots[idx] = Some(checked);
+                }
+            } else {
+                for idx in to_retry {
+                    let checked = self.check_row(
+                        idx,
+                        scene_batch,
+                        llm,
+                        prompt,
+                        &items,
+                        &results,
+                        &other_sources,
+                        &mut rejected,
+                    );
+                    if other_sources.shifted(idx) {
+                        if let Some(before) = batch_answer(idx) {
+                            shift.reasked += 1;
+                            shift.changed += usize::from(checked.0.text() != Some(before));
+                        }
+                    }
+                    slots[idx] = Some(checked);
+                }
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("row checked"))
+                .collect()
+        } else {
+            (0..items.len())
+                .map(|idx| {
+                    let checked = self.check_row(
+                        idx,
+                        scene_batch,
+                        llm,
+                        prompt,
+                        &items,
+                        &results,
+                        &other_sources,
+                        &mut rejected,
+                    );
+                    if other_sources.shifted(idx) {
+                        if let Some(before) = batch_answer(idx) {
+                            shift.reasked += 1;
+                            shift.changed += usize::from(checked.0.text() != Some(before));
+                        }
+                    }
+                    checked
+                })
+                .collect()
+        };
         // A row re-asked alone can reveal that a neighbour's accepted batch
         // answer is really this row's translation: the batch drifted by a
         // row. Re-ask the batch answers from there on, alone, and look
         // again: each re-ask can reveal the row before it. The start only
         // moves up, so every row is re-asked at most once.
-        walk_back_shifts(&mut other_sources, &mut answers, &mut shift, check_row);
+        if let Some(pool) = &pool {
+            loop {
+                let finals: Vec<_> = answers
+                    .iter()
+                    .map(|(answer, retried, _)| (answer.text(), !retried))
+                    .collect();
+                if !other_sources.mark_shift(&finals) {
+                    break;
+                }
+                let shifted_indices: Vec<usize> = finals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, (text, from_batch))| {
+                        (*from_batch && text.is_some() && other_sources.shifted(idx)).then_some(idx)
+                    })
+                    .collect();
+                if shifted_indices.len() > 1 {
+                    for (idx, checked) in self.retry_rows_parallel(
+                        pool,
+                        &shifted_indices,
+                        scene_batch,
+                        llm,
+                        prompt,
+                        &items,
+                        &results,
+                        &other_sources,
+                        &mut rejected,
+                    ) {
+                        let before = &finals[idx].0;
+                        shift.reasked += 1;
+                        shift.changed += usize::from(checked.0.text() != *before);
+                        answers[idx] = checked;
+                    }
+                } else {
+                    for idx in shifted_indices {
+                        let before = &finals[idx].0;
+                        answers[idx] = self.check_row(
+                            idx,
+                            scene_batch,
+                            llm,
+                            prompt,
+                            &items,
+                            &results,
+                            &other_sources,
+                            &mut rejected,
+                        );
+                        shift.reasked += 1;
+                        shift.changed += usize::from(answers[idx].0.text() != *before);
+                    }
+                }
+            }
+        } else {
+            walk_back_shifts(&mut other_sources, &mut answers, &mut shift, |idx, lits| {
+                self.check_row(
+                    idx,
+                    scene_batch,
+                    llm,
+                    prompt,
+                    &items,
+                    &results,
+                    lits,
+                    &mut rejected,
+                )
+            });
+        }
         VerifiedBatch {
             answers,
             first_reply_code_lines,

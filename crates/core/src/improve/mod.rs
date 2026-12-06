@@ -169,8 +169,8 @@ struct LineContext {
     other: Vec<String>,
 }
 
-fn is_database_name(line: &scene::Line<'_>) -> bool {
-    let file = line.file.rsplit('/').next().unwrap_or(line.file);
+fn is_database_name(line: &scene::Line) -> bool {
+    let file = line.file.rsplit('/').next().unwrap_or(&line.file);
     let table = file.split('.').next().unwrap_or(file);
     matches!(
         table,
@@ -180,7 +180,7 @@ fn is_database_name(line: &scene::Line<'_>) -> bool {
 
 impl LineContext {
     fn new(
-        scene: &scene::Scene<'_>,
+        scene: &scene::Scene,
         index: usize,
         cache: &TranslationCache,
         names: &[(String, String)],
@@ -190,7 +190,7 @@ impl LineContext {
         let line = &scene.lines[index];
         let start = index.saturating_sub(12);
         let end = (index + 13).min(scene.lines.len());
-        let speaker = |line: &scene::Line<'_>| {
+        let speaker = |line: &scene::Line| {
             let mut context = json!(line.speaker);
             if let Some(name) = line
                 .speaker
@@ -204,7 +204,7 @@ impl LineContext {
             }
             context
         };
-        let row = |line: &scene::Line<'_>| {
+        let row = |line: &scene::Line| {
             json!({
                 "source": line.source, "translation": line.answer(cache), "speaker": speaker(line)
             })
@@ -219,7 +219,7 @@ impl LineContext {
             scene.lines[start..end].iter().map(|line| line.key.as_str()),
             cache,
         );
-        let names = crate::harness::glossary_hits(line.source, None, names)
+        let names = crate::harness::glossary_hits(&line.source, None, names)
             .into_iter()
             .map(|(source, target)| (source.to_owned(), target.to_owned()))
             .collect::<Vec<_>>();
@@ -228,7 +228,7 @@ impl LineContext {
             .enumerate()
             .filter(|(i, _)| start + i != index)
             .flat_map(|(_, line)| {
-                [Some(line.source), line.answer(cache)]
+                [Some(line.source.as_str()), line.answer(cache)]
                     .into_iter()
                     .flatten()
             })
@@ -558,7 +558,7 @@ pub fn run(
         .filter(|line| is_database_name(line))
         .filter_map(|line| {
             line.answer(&cache)
-                .map(|answer| (line.source.into(), answer.into()))
+                .map(|answer| (line.source.clone(), answer.into()))
         })
         .collect::<Vec<_>>();
     let Input::Locations(requests) = input;
@@ -590,12 +590,12 @@ pub fn run(
         if !seen.insert(&line.key) {
             continue;
         }
-        let hash = text_key(line.source);
+        let hash = text_key(&line.source);
         let before = cache.edit_snapshot(&hash, &line.key);
         let effective = before.entry(&hash);
         let current = effective
             .as_ref()
-            .map_or(line.source, |entry| entry.t.as_str());
+            .map_or(line.source.as_str(), |entry| entry.t.as_str());
         let protected = effective
             .as_ref()
             .is_some_and(|entry| entry.meta.reviewed || entry.meta.pass == Pass::Manual)
@@ -613,7 +613,7 @@ pub fn run(
         };
         drafts.push(Draft {
             result: ResultLine {
-                source: line.source.into(),
+                source: line.source.clone(),
                 current: current.into(),
                 location: line.location(),
                 outcome,
@@ -710,18 +710,19 @@ pub enum Input<'a> {
     Locations(&'a [Request]),
 }
 
-fn matches_selector(game: &Game, line: &scene::Line<'_>, selector: &str) -> bool {
-    if line.key == selector || text_key(line.source) == selector {
+fn matches_selector(game: &Game, line: &scene::Line, selector: &str) -> bool {
+    if line.key == selector || text_key(&line.source) == selector {
         return true;
     }
     let file = if line.file == "plugins.js" {
         format!("{}/plugins.js", game.js_base)
-    } else if line.file.contains('/') || matches!(line.file, "package.json" | "index.html") {
-        line.file.into()
+    } else if line.file.contains('/') || matches!(line.file.as_str(), "package.json" | "index.html")
+    {
+        line.file.clone()
     } else {
         format!("{}/{}", game.data_base, line.file)
     };
-    let pointer = extract::format_location(line.path, None);
+    let pointer = extract::format_location(&line.path, None);
     let offset = line
         .offset
         .map_or_else(String::new, |offset| format!("@{offset}"));
@@ -733,7 +734,7 @@ fn publish_live(
     game: &Game,
     copy: &Path,
     result: &ResultLine,
-    scenes: &[scene::Scene<'_>],
+    scenes: &[scene::Scene],
     cache: &TranslationCache,
 ) -> Result<()> {
     use crate::engine::mvmz::textfit;
@@ -749,7 +750,7 @@ fn publish_live(
         .filter(|(_, key)| {
             !scenes.iter().flat_map(|scene| &scene.lines).any(|line| {
                 line.key != result.location_key
-                    && (line.source == *key || line.answer(cache) == Some(key.as_str()))
+                    && (line.source == **key || line.answer(cache) == Some(key.as_str()))
             })
         })
         .flat_map(|(_, key)| textfit::live_rows(key, &suggestion.entry.t))

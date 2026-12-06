@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "resources": {
+    "glossary": {
+      "5aee7e66be71232d79ce0f7df52fcee2b13417f758b6a003b151be1730e52993": "Lantern"
+    },
+    "character_sheet": {
+      "ded933a3112fa9aeb4eb5ded08d63ac1cbf879857c14aa165887bdf906af4f88": {
+        "target_name": "Akari",
+        "gender": "female",
+        "speech_style": "polite",
+        "honorifics_policy": "keep",
+        "addresses_others": "first name",
+        "pronouns": {
+          "value": "she",
+          "authority": "user",
+          "note": "speaks formally",
+          "confidence": 0.95,
+          "changed_at": "2026-11-01T00:00:00Z"
+        }
+      }
+    },
+    "policy": {
+      "policy_version": 1,
+      "translate": [
+        "showText"
+      ],
+      "never": [
+        {
+          "sink": "unsafeSetter"
+        }
+      ]
+    }
+  },
+  "quality": {
+    "terms": {
+      "5aee7e66be71232d79ce0f7df52fcee2b13417f758b6a003b151be1730e52993": {
+        "location": "Map001.json:0",
+        "start": 0,
+        "end": 2
+      }
+    }
+  }
+}

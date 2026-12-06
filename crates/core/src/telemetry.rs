@@ -3,12 +3,14 @@
 //! One schema (ts / type / session_id + per-type fields) for every log in the
 //! directory, so a future `telemetry` report can read them all. Every event is
 //! one JSON line, appended; writers never fail a pipeline (telemetry must not
-//! be able to kill a translation). High-frequency cache events are sampled.
+//! be able to kill a translation). Each file rotates to `<name>.1` at 8 MiB
+//! (replacing any older `.1`). Cache lookups are counted in memory rather than
+//! written per lookup.
 
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +44,78 @@ pub fn new_session() -> String {
 
 const TELEMETRY_VERSION: u64 = 1;
 
+/// Size cap per telemetry file (8 MiB). Measured on a real install where
+/// unbounded telemetry grew `cache_events.jsonl` to 688 MB and
+/// `api_calls.jsonl` to 49 MB.
+const MAX_TELEMETRY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Tracked byte sizes per telemetry file path in this process, so normal
+/// appends avoid an extra `stat` syscall on every event.
+static FILE_SIZES: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn file_sizes() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    FILE_SIZES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+fn append_bytes_with_cap(path: &Path, bytes: &[u8], cap: u64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let add = bytes.len() as u64;
+    let mut sizes = file_sizes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let (mut current, checked_disk) = match sizes.get(path).copied() {
+        Some(len) => (len, false),
+        None => (std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), true),
+    };
+
+    if current > 0 && current.saturating_add(add) > cap {
+        let on_disk = if checked_disk {
+            current
+        } else {
+            // Re-check disk size once right before rotating (at most once per cap)
+            // so a second RPGT process does not clobber `.1` if another process
+            // already rotated the file.
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        };
+        if on_disk > 0 && on_disk.saturating_add(add) > cap {
+            match std::fs::rename(path, rotated_path(path)) {
+                Ok(()) => {
+                    current = 0;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Another process rotated it between metadata() and rename().
+                    current = 0;
+                }
+                Err(_) => {
+                    // On Windows, another process may still hold a handle to
+                    // the file or its `.1` backup. Keep appending rather than
+                    // dropping the line or failing the pipeline.
+                    current = on_disk;
+                }
+            }
+        } else {
+            current = on_disk;
+        }
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    sizes.insert(path.to_path_buf(), current.saturating_add(add));
+    Ok(())
+}
+
 fn event_line(mut event: Value) -> String {
     event["v"] = TELEMETRY_VERSION.into();
     format!("{event}\n")
@@ -54,18 +128,10 @@ pub fn parse_event(line: &[u8]) -> anyhow::Result<Value> {
 }
 
 fn append_jsonl(file: &str, event: Value) {
-    let dir = telemetry_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
+    let path = telemetry_dir().join(file);
     let line = event_line(event);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(file))
-    {
-        let _ = f.write_all(line.as_bytes());
-    }
+    // Telemetry is best-effort diagnostics and must never fail a pipeline.
+    let _ = append_bytes_with_cap(&path, line.as_bytes(), MAX_TELEMETRY_BYTES);
 }
 
 /// Append a line to the optional human-readable debug log.
@@ -78,13 +144,13 @@ pub fn log_debug(msg: &str) {
     }
 }
 
-fn append_debug(dir: &std::path::Path, msg: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("rpgmrt_debug.log"))?;
-    writeln!(file, "[v1] [{}] {}", now_iso(), msg)
+fn append_debug(dir: &Path, msg: &str) -> std::io::Result<()> {
+    append_debug_with_cap(dir, msg, MAX_TELEMETRY_BYTES)
+}
+
+fn append_debug_with_cap(dir: &Path, msg: &str, cap: u64) -> std::io::Result<()> {
+    let line = format!("[v1] [{}] {}\n", now_iso(), msg);
+    append_bytes_with_cap(&dir.join("rpgmrt_debug.log"), line.as_bytes(), cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,26 +284,14 @@ pub fn log_cache_event(
     append_jsonl("cache_events.jsonl", ev);
 }
 
-/// Sampled cache hit/miss (1-in-16 keeps a 50k-string game loggable).
-pub fn cache_hit(pair: &str) {
+/// Record a cache hit in process metrics without writing a per-lookup event.
+pub fn cache_hit(_pair: &str) {
     metrics(|m| m.cache_hits += 1);
-    if sample(16) {
-        log_cache_event("hit", pair, "", None, None);
-    }
 }
 
-pub fn cache_miss(pair: &str) {
+/// Record a cache miss in process metrics without writing a per-lookup event.
+pub fn cache_miss(_pair: &str) {
     metrics(|m| m.cache_misses += 1);
-    if sample(16) {
-        log_cache_event("miss", pair, "", None, None);
-    }
-}
-
-// Remainder retains the division-by-zero panic for an invalid sampling interval.
-#[allow(clippy::manual_is_multiple_of)]
-fn sample(one_in: u64) -> bool {
-    static N: AtomicU64 = AtomicU64::new(0);
-    N.fetch_add(1, Ordering::Relaxed) % one_in == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +383,114 @@ mod tests {
             "{log}"
         );
         assert!(log.ends_with("] new debug message\n"), "{log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rpgt-telemetry-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn file_at_cap_rotates_to_dot_one_and_new_file_holds_new_line() {
+        let dir = test_dir("rotate");
+        let path = dir.join("api_calls.jsonl");
+        let backup = dir.join("api_calls.jsonl.1");
+        let first = event_line(json!({"type": "api_call", "seq": 1}));
+        let second = event_line(json!({"type": "api_call", "seq": 2}));
+        let third = event_line(json!({"type": "api_call", "seq": 3}));
+        let cap = first.len() as u64;
+
+        append_bytes_with_cap(&path, first.as_bytes(), cap).unwrap();
+        assert!(!backup.exists());
+
+        // Appending past the cap rotates the first generation to `.1`.
+        append_bytes_with_cap(&path, second.as_bytes(), cap).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
+        assert_eq!(
+            parse_event(std::fs::read(&path).unwrap().trim_ascii_end()).unwrap()["seq"],
+            2
+        );
+
+        // Next rotation replaces the older `.1`.
+        append_bytes_with_cap(&path, third.as_bytes(), cap).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), second);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), third);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_existing_file_rotates_on_first_append_then_replaces_on_next() {
+        let dir = test_dir("existing");
+        let path = dir.join("cache_events.jsonl");
+        let backup = dir.join("cache_events.jsonl.1");
+        let legacy_big = "x".repeat(256);
+        std::fs::write(&path, &legacy_big).unwrap();
+
+        let first_new = event_line(json!({"type": "cache_event", "action": "load"}));
+        let second_new = event_line(json!({"type": "cache_event", "action": "flush"}));
+        let cap = first_new.len() as u64;
+
+        append_bytes_with_cap(&path, first_new.as_bytes(), cap).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), legacy_big);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first_new);
+
+        append_bytes_with_cap(&path, second_new.as_bytes(), cap).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first_new);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), second_new);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_rotation_does_not_clobber_dot_one() {
+        let dir = test_dir("concurrent");
+        let path = dir.join("pipeline_events.jsonl");
+        let backup = dir.join("pipeline_events.jsonl.1");
+        let first = event_line(json!({"type": "pipeline_event", "seq": 1}));
+        let other = event_line(json!({"type": "pipeline_event", "seq": 2}));
+        let mine = event_line(json!({"type": "pipeline_event", "seq": 3}));
+        let cap = (first.len() + other.len()) as u64;
+
+        // Fill close to cap so our next write triggers the rotation check.
+        append_bytes_with_cap(&path, first.as_bytes(), cap).unwrap();
+        append_bytes_with_cap(&path, other.as_bytes(), cap).unwrap();
+
+        // Simulate another RPGT process rotating `path` -> `.1` and starting fresh.
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::write(&path, &other).unwrap();
+
+        // Our next write sees `path` is small on disk and appends instead of clobbering `.1`.
+        append_bytes_with_cap(&path, mine.as_bytes(), cap).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            format!("{first}{other}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{other}{mine}")
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn debug_log_rotates_at_cap() {
+        let dir = test_dir("debug-rotate");
+        let path = dir.join("rpgmrt_debug.log");
+        let backup = dir.join("rpgmrt_debug.log.1");
+        append_debug_with_cap(&dir, "first message", 40).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        append_debug_with_cap(&dir, "second message", 40).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("] second message\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

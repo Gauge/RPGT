@@ -9,9 +9,12 @@ use crate::config::Settings;
 use crate::detect::Game;
 use crate::engine::mvmz::textfit;
 use crate::extract::Extraction;
-use crate::pipeline::{publish::Live, Ctl};
+use crate::pipeline::{
+    publish::{Live, LivePublished},
+    Ctl,
+};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Why an answered line is not counted as fixed.
 const NO_LIVE_ROW: &str = "no_live_row";
@@ -38,7 +41,9 @@ impl Fixes<'_> {
         locations: &HashMap<&str, (bool, bool)>,
         planned: &[(&Item, Kind, String)],
         live_from: Option<crate::game_store::LiveCursor>,
+        live_published: &LivePublished,
         sent: &HashSet<String>,
+        deferred: &HashSet<String>,
         result: &mut BatchResult,
         log: &mut dyn FnMut(&str),
     ) -> anyhow::Result<()> {
@@ -51,7 +56,9 @@ impl Fixes<'_> {
         } = *self;
         // Rows the translation run published already are not written twice.
         let mut written = live_from.map(|cursor| cursor.rows()).unwrap_or_default();
+        written.extend(live_published.rows.iter().cloned());
         let mut rows = Vec::new();
+        let mut unpublished_answered = BTreeSet::new();
         for (item, kind, line) in planned {
             if planner.answered(kind, cache, locations) {
                 let answer = cache
@@ -80,26 +87,35 @@ impl Fixes<'_> {
                         rows.push(row);
                     }
                 }
+                if live_published
+                    .sources
+                    .get(line.as_str())
+                    .map(String::as_str)
+                    != Some(answer.as_str())
+                {
+                    unpublished_answered.insert(line.as_str());
+                }
                 result.fixed.push(item.text.clone());
             } else if sent.contains(line) {
                 result.failed.push(item.text.clone());
+            } else if deferred.contains(line) {
+                result.deferred.push(item.text.clone());
             } else {
                 *result.skipped.entry(NOT_SENT.into()).or_default() += 1;
             }
         }
         if let Some(copy) = &ctl.live_copy {
-            let answered = planned
-                .iter()
-                .filter(|(item, _, _)| result.fixed.contains(&item.text))
-                .map(|(_, _, line)| line.as_str())
-                .collect();
-            let published = Live {
-                game,
-                cfg,
-                copy,
-                extraction,
-            }
-            .run(cache, &answered, &rows, log)?;
+            let published = if unpublished_answered.is_empty() && rows.is_empty() {
+                !live_published.paused
+            } else {
+                Live {
+                    game,
+                    cfg,
+                    copy,
+                    extraction,
+                }
+                .run(cache, &unpublished_answered, &rows, log)?
+            };
             if !published && !result.fixed.is_empty() {
                 result
                     .skipped

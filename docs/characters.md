@@ -58,8 +58,7 @@ that game's line location and preserves the prior translation if the request
 fails. Manual and reviewed translations stay protected. Improve uses the same sheet for its candidate and judge requests, including
 the speaker's pronouns and the characters present in the scene excerpt.
 
-The data lives in the existing `state/pack-<game key>-<pair>.json` resource
-file and travels in the pack's `character_sheet`. Older entries can omit the
-optional `pronouns` object. The object records the value, authority, optional
-note, model confidence, and the time of a pronoun change. A pack can add a
-higher-authority choice. Existing choices win when authorities are equal.
+The data lives in the `state/pack-<game key>-<pair>.json` resource
+file. Older entries can omit the optional `pronouns` object. The object records
+the value, authority, optional note, model confidence, and the time of a pronoun
+change.

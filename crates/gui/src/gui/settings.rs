@@ -780,6 +780,15 @@ impl App {
                     );
                 });
             });
+            ui.separator();
+            setting_row(ui, &i18n::tr("settings-updates-check"), "", |ui| {
+                let before = crate::update::check_for_updates_enabled(&self.cfg);
+                let mut on = before;
+                state_toggle(ui, &mut on);
+                if on != before {
+                    self.set_setting(crate::update::CHECK_FOR_UPDATES_KEY, on.into());
+                }
+            });
         });
     }
 

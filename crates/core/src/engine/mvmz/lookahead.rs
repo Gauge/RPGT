@@ -13,7 +13,6 @@
 //! its anchors), so a literal the game also uses as a key keeps working.
 
 use super::areas::Area;
-use super::data::load_data_file;
 use super::layout;
 use crate::detect::Game;
 use crate::engine::AssetIndex;
@@ -91,30 +90,36 @@ pub(crate) fn candidates(
         developer: HashMap::new(),
         latin_source: crate::scriptcheck::latin_script(src),
     };
-    let entries = super::plugins::read(game).unwrap_or_default();
-    let enabled: Vec<&Value> = entries
+    let js = layout::js_path(game, "");
+    let loaded = super::scan::load_plugins(game);
+    let enabled: Vec<(&Value, Option<&super::plugins_meta::Plugin>)> = loaded
         .iter()
-        .filter(|entry| entry.get("status").and_then(Value::as_bool) == Some(true))
-        .filter(|entry| {
+        .filter(|(entry, _)| entry.get("status").and_then(Value::as_bool) == Some(true))
+        .filter(|(entry, _)| {
             entry
                 .get("name")
                 .and_then(Value::as_str)
                 .is_some_and(|name| !name.contains("..") && name != super::textfit::PLUGIN_NAME)
         })
+        .map(|(entry, plugin)| (entry, plugin.as_deref()))
         .collect();
-    let sources: Vec<(String, String)> = enabled
+    let sources: Vec<(String, std::sync::Arc<String>)> = enabled
         .iter()
-        .filter_map(|entry| {
+        .filter_map(|(entry, plugin)| {
             let name = entry.get("name")?.as_str()?;
-            let path = layout::js_path(game, &format!("plugins/{name}.js"));
-            Some((name.to_owned(), std::fs::read_to_string(path).ok()?))
+            if let Some(plugin) = plugin {
+                return Some((name.to_owned(), std::sync::Arc::new(plugin.source.clone())));
+            }
+            let relfile = format!("plugins/{name}.js");
+            let source = super::plugins_meta::load_plugin_source(&js, name, &relfile)?;
+            Some((name.to_owned(), source))
         })
         .collect();
     for (_, source) in &sources {
         out.loaders.push_str(source);
         out.loaders.push('\n');
     }
-    for entry in &enabled {
+    for (entry, _) in &enabled {
         out.loaders.push_str(&entry.to_string());
         out.loaders.push('\n');
     }
@@ -137,21 +142,22 @@ pub(crate) fn candidates(
             None if stem == "Troops" => Some(Area::Scene("Scene_Battle".into())),
             None => None,
         };
-        let Ok((value, _)) = load_data_file(&layout::data_path(game, file)) else {
+        let Ok(cached) = super::data::load_data_file_shared(&layout::data_path(game, file)) else {
             continue;
         };
-        out.scripts(&value, file, area.as_ref());
+        let value = &cached.value;
+        out.scripts(value, file, area.as_ref());
         if !DATABASE.contains(&stem)
             && super::play_events::map_of(file).is_none()
             && out.plugin_file(file)
         {
-            out.data_strings(&value);
+            out.data_strings(value);
         }
     }
     for (_, source) in &sources {
         out.code(source, Source::Plugin, None, None, true);
     }
-    for entry in &enabled {
+    for (entry, _) in &enabled {
         if let Some(parameters) = entry.get("parameters") {
             out.parameters(parameters, 0);
         }

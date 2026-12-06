@@ -113,8 +113,9 @@ These four matter most, and reviews check them first:
    is measured to keep accuracy (failures, control codes, language checks)
    within run-to-run noise.
 2. **No telemetry and no phoning home.** RPGT's network calls are a closed
-   list ([H1](#h-privacy-and-network)). No update checks, analytics, crash
-   uploads or new endpoints.
+   list ([H1](#h-privacy-and-network)). No analytics, crash uploads or
+   undocumented endpoints. The start-up release check can be turned off with
+   `check_for_updates`.
 3. **No game text in the repository.** No commercial game text, names, assets
    or data files, in code, tests, fixtures, docs or issues. Fixtures are
    synthetic, and measurements on real games are cited with the title replaced
@@ -293,7 +294,10 @@ plugin are checked on real games you own with the
 standard local AI ports on this machine; a network scan when the user presses
 the button; downloads from pinned catalogue addresses, plus the pinned
 Microsoft Visual C++ runtime redistributable on Windows for the managed
-`llama-server`. Nothing else.
+`llama-server`; the GUI start-up release check to `api.github.com` for
+`Gauge/RPGT` (off when `check_for_updates` is false); and downloading the
+release archive and `SHA256SUMS` from GitHub release hosts only when the user
+presses Install. Nothing else: no telemetry upload.
 
 **H2. Telemetry is local.** It is written under `<app dir>/telemetry/` and never
 uploaded. Game text and model answers are logged only when the user turns on
@@ -320,7 +324,7 @@ of the intended screen.
 | Released versions | `CHANGELOG.md` |
 | Config keys and defaults | `docs/configuration.md` |
 | Translation file and translation modes | `docs/translation-file.md` |
-| Cache and pack formats | `docs/cache-format.md` |
+| Cache format | `docs/cache-format.md` |
 | Endpoint model choice and probing | `docs/model-selection.md` |
 | Managed local models | `docs/local-hosting.md` |
 | Model catalogue, ratings and prompt profiles | `docs/model-catalogue.md` |

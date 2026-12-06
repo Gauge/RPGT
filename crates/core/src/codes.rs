@@ -927,6 +927,15 @@ impl<'a> BatchLiterals<'a> {
         self.shift_start.is_some_and(|start| index >= start)
     }
 
+    pub(crate) fn shift_start(&self) -> Option<usize> {
+        self.shift_start
+    }
+
+    pub(crate) fn with_shift_start(mut self, shift_start: Option<usize>) -> Self {
+        self.shift_start = shift_start;
+        self
+    }
+
     pub fn leaks(&self, index: usize, source: &str, answer: &str) -> bool {
         self.leaks_source(index, source, answer)
             || self.answers.iter().enumerate().any(|(owner, other)| {

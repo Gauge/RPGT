@@ -229,11 +229,18 @@ when the model will only partly fit in VRAM.
   and checks the returned range. If the server sends the full file, the
   manager starts that transfer from byte zero.
 - The manager checks size and SHA-256 before publishing a download by atomic
-  rename and verifies cached downloads when they are requested. It deletes
-  a file that fails verification and returns an error.
+  rename. When a catalogue model passes full verification, it atomically writes
+  a versioned verification receipt (`<file>.verified.json`, version 1) beside
+  the file under `<app dir>/models/` recording the catalogue ID, pinned
+  SHA-256, size, timestamps, and file identity. Later starts skip re-hashing
+  only when that receipt is valid and still matches both the file and the
+  catalogue's pinned SHA-256; any mismatch or unreadable receipt falls back to
+  full verification. It deletes a file that fails verification and returns an
+  error.
 - Models live under `<app dir>/models/` and release archives and installed
   builds under `<app dir>/runtime/`. Managed model removal is limited to the
-  named model and its partial file inside the managed models directory.
+  named model, its partial file, and its verification receipt inside the
+  managed models directory.
 - Downloads follow the pinned URLs. The release catalogue ships with the app.
 
 HTTPS downloads and HTTPS endpoints work on x64 CPUs without AVX2. Rustls uses
@@ -317,10 +324,17 @@ Update can't patch them there, so RPGT updates them by moving its pin
   A lock prevents concurrent jobs from taking ownership of the same runtime.
 - The log is `<app dir>/runtime/llama-server.log`. A model profile can record
   the CUDA slot counts that improved speed with accuracy within the
-  one-slot run-to-run range. After loading one slot, RPGT reads free GPU
-  and system memory and picks the largest validated slot count that fits both.
-  It keeps 2 GiB of VRAM free (512 MiB when the game is known to render on
-  another GPU) and budgets the measured KV cost of each extra slot.
+  one-slot run-to-run range. When the catalogue also records the model's
+  one-slot GPU footprint (`one_slot_vram_mib`), RPGT reads free GPU and system
+  memory before starting, subtracts the one-slot footprint and a 256 MiB
+  safety margin, picks the largest validated slot count that fits both, and
+  starts once at that width. If that start fails or free VRAM after loading is
+  below the reserve, it falls back to one slot. Models without a recorded
+  one-slot footprint (such as user-added files) keep the two-step start: load
+  one slot, measure free GPU and system memory, and restart at the largest
+  validated slot count that fits. In both paths RPGT keeps 2 GiB of VRAM free
+  (512 MiB when the game is known to render on another GPU) and budgets the
+  measured KV cost of each extra slot.
   The host RAM budget is a fixed 4 GiB for the OS and the game plus the
   profile's `concurrency.host_ram_mib_per_slot` for each slot beyond the first.
   Profiles without a measurement budget 256 MiB per extra slot. With unknown

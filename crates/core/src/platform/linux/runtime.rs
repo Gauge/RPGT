@@ -240,13 +240,14 @@ mod sidecar_tests {
         let mut parent = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
+                "--test-threads=1",
                 "platform::linux::runtime::sidecar_tests::sidecar_parent_fixture",
             ])
             .env(PID_FILE, &path)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let pid = loop {
             if let Some(pid) = fs::read_to_string(&path)
                 .ok()

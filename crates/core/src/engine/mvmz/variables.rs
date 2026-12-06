@@ -406,7 +406,7 @@ struct Inputs {
 impl Evidence {
     pub(super) fn load(
         game: &Game,
-        plugins: &[(Value, Option<plugins_meta::Plugin>)],
+        plugins: &[(Value, Option<std::sync::Arc<plugins_meta::Plugin>>)],
         sinks: &Sinks,
     ) -> anyhow::Result<Self> {
         let mut evidence = Self::default();
@@ -417,8 +417,8 @@ impl Evidence {
             let stock = super::formatspec::database_display(&file, &[]).is_some()
                 || super::formatspec::map_display(&file, &[]).is_some()
                 || super::formatspec::system_display(&file, &[]).is_some();
-            match data::load_data_file(&layout::data_path(game, &file)) {
-                Ok((value, _)) => evidence.walk(&value, game.engine.as_str(), stock, &mut input),
+            match data::load_data_file_shared(&layout::data_path(game, &file)) {
+                Ok(cached) => evidence.walk(&cached.value, game.engine.as_str(), stock, &mut input),
                 Err(_) => evidence.opaque = true,
             }
         }

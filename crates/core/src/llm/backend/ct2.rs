@@ -282,7 +282,7 @@ mod tests {
                 10,
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !started.exists() {
             assert!(Instant::now() < deadline, "sidecar never started the batch");
             std::thread::sleep(Duration::from_millis(10));

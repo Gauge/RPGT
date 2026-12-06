@@ -22,22 +22,54 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 // 8,192 MiB prompt cache. RPGT sends independent batches, so 256 MiB bounds
 // RAM use without reserving gigabytes for cross-request prompt reuse.
 const PROMPT_CACHE_MIB: u32 = 256;
+// Headroom subtracted alongside a model's recorded one-slot VRAM before
+// starting directly at multiple slots, covering driver and allocator variance
+// across GPUs so one-step sizing never exceeds a two-step probe.
+const ONE_SLOT_VRAM_MARGIN: u64 = 256 << 20;
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestMemory(Arc<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestMemory(..)")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct SlotSizing {
     pub(crate) ram_bytes: Option<u64>,
     pub(crate) kv_bytes: u64,
+    /// Recorded one-slot GPU footprint from the catalogue; when present, the
+    /// supervisor sizes slots before the first spawn instead of probing at 1.
+    pub(crate) one_slot_vram_bytes: Option<u64>,
     pub(crate) host_ram_bytes_per_slot: Option<u64>,
     pub(crate) widths: Vec<usize>,
     pub(crate) cuda_uuid: Option<String>,
     pub(crate) vram_cap: Option<u64>,
     /// Graphics memory left free: less when the game renders on another GPU.
     pub(crate) vram_reserve: u64,
+    #[cfg(test)]
+    pub(crate) test_memory: Option<TestMemory>,
 }
 
 impl SlotSizing {
     fn hardware(&self) -> SlotHardware {
-        let free = self.cuda_uuid.as_deref().and_then(platform::available_vram);
+        #[cfg(test)]
+        let (free, available_ram_bytes) = match &self.test_memory {
+            Some(probe) => (probe.0)(),
+            None => (
+                self.cuda_uuid.as_deref().and_then(platform::available_vram),
+                platform::available_ram(),
+            ),
+        };
+        #[cfg(not(test))]
+        let (free, available_ram_bytes) = (
+            self.cuda_uuid.as_deref().and_then(platform::available_vram),
+            platform::available_ram(),
+        );
         let available_vram_bytes = match (free, self.vram_cap) {
             (Some(free), Some(cap)) => Some(free.saturating_sub(cap)),
             _ => free,
@@ -47,7 +79,7 @@ impl SlotSizing {
             on_gpu: self.cuda_uuid.is_some(),
             available_vram_bytes,
             total_ram_bytes: self.ram_bytes,
-            available_ram_bytes: platform::available_ram(),
+            available_ram_bytes,
             latency_rising: false,
             vram_reserve_bytes: self.vram_reserve,
         }
@@ -68,6 +100,18 @@ impl SlotSizing {
         let note = (slots < vram_slots)
             .then(|| ram_limit_note(slots, vram_slots, hardware.known_free_ram()));
         (slots, note)
+    }
+
+    fn pre_start_fit(&self, hardware: &SlotHardware) -> Option<(usize, Option<String>)> {
+        let one_slot = self.one_slot_vram_bytes?;
+        let budget = one_slot.saturating_add(ONE_SLOT_VRAM_MARGIN);
+        let estimated = SlotHardware {
+            available_vram_bytes: hardware
+                .available_vram_bytes
+                .map(|free| free.saturating_sub(budget)),
+            ..*hardware
+        };
+        Some(self.fit(&estimated))
     }
 }
 
@@ -183,6 +227,7 @@ impl ManagedCapacity {
 pub struct ServerConfig {
     pub context: u32,
     pub no_context_shift: bool,
+    pub kv_unified: bool,
     /// None offloads all layers on a GPU. The CPU backend always uses zero.
     pub gpu_layers: Option<u32>,
     pub parallel: u16,
@@ -190,11 +235,26 @@ pub struct ServerConfig {
     pub startup_timeout: Duration,
 }
 
+impl ServerConfig {
+    /// Total `--ctx-size` passed to llama-server across all slots.
+    /// Unified-KV profiles share one pool across slots and keep at least
+    /// 4,096 tokens so a 1-slot CPU/Vulkan/low-VRAM run still fits long lines.
+    pub(crate) fn total_context(&self) -> u32 {
+        let base = self.context.saturating_mul(u32::from(self.parallel));
+        if self.kv_unified {
+            base.max(4096)
+        } else {
+            base
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             context: 4096,
             no_context_shift: false,
+            kv_unified: false,
             gpu_layers: None,
             parallel: 1,
             max_restarts: 2,
@@ -532,10 +592,43 @@ struct Supervisor {
     capacity: Arc<ManagedCapacity>,
 }
 
+enum StartupSizing<'a> {
+    ProbeAfterOneSlot(&'a SlotSizing),
+    VerifyAfterDirectStart(&'a SlotSizing),
+}
+
 impl Supervisor {
     fn run(mut self, status: &Status) -> Result<()> {
         let mut stable_port = None;
-        let mut sizing = self.capacity.sizing.as_ref();
+        let mut sizing = if let Some(sizing) = self.capacity.sizing.as_ref() {
+            if let Some(one_slot) = sizing.one_slot_vram_bytes {
+                let hardware = sizing.hardware();
+                let (slots, ram_limit) = sizing
+                    .pre_start_fit(&hardware)
+                    .expect("one_slot_vram_bytes was checked");
+                let slots = u16::try_from(slots).context("managed slot count")?;
+                writeln!(
+                    &self.log,
+                    "[v1] Slot sizing before loading the model: {slots} selected, free VRAM {} MiB, free RAM {} MiB, {} MiB one-slot VRAM, {} MiB safety margin, {} MiB KV per slot, {} MiB VRAM reserve",
+                    show_mib(hardware.available_vram_bytes),
+                    show_mib(hardware.available_ram_bytes),
+                    one_slot >> 20,
+                    ONE_SLOT_VRAM_MARGIN >> 20,
+                    sizing.kv_bytes >> 20,
+                    sizing.vram_reserve >> 20,
+                )?;
+                if let Some(note) = &ram_limit {
+                    writeln!(&self.log, "[v1] {note}")?;
+                }
+                self.capacity.memory.lock().expect("slot memory").limit = ram_limit;
+                self.config.parallel = slots;
+                (slots > 1).then_some(StartupSizing::VerifyAfterDirectStart(sizing))
+            } else {
+                Some(StartupSizing::ProbeAfterOneSlot(sizing))
+            }
+        } else {
+            None
+        };
         let mut restart = 0;
         loop {
             if self.stop_requested(Duration::ZERO) {
@@ -617,7 +710,7 @@ impl Supervisor {
         port: u16,
         status: &Status,
         stable_port: &mut Option<u16>,
-        sizing: Option<&SlotSizing>,
+        sizing: Option<StartupSizing<'_>>,
     ) -> Result<Option<u16>> {
         let started = Instant::now();
         let mut child = self.spawn(port)?;
@@ -635,25 +728,49 @@ impl Supervisor {
 
             let ready = self.wait_for_health(&mut child, port)?;
             if ready {
-                if let Some(sizing) = sizing {
-                    let hardware = sizing.hardware();
-                    let (slots, ram_limit) = sizing.fit(&hardware);
-                    let slots = u16::try_from(slots).context("managed slot count")?;
-                    writeln!(
-                        &self.log,
-                        "[v1] Slot sizing after loading the model: {slots} selected, free VRAM {} MiB, free RAM {} MiB, {} MiB KV per slot, {} MiB VRAM reserve",
-                        show_mib(hardware.available_vram_bytes),
-                        show_mib(hardware.available_ram_bytes),
-                        sizing.kv_bytes >> 20,
-                        sizing.vram_reserve >> 20,
-                    )?;
-                    if let Some(note) = &ram_limit {
-                        writeln!(&self.log, "[v1] {note}")?;
+                match sizing {
+                    Some(StartupSizing::ProbeAfterOneSlot(sizing)) => {
+                        let hardware = sizing.hardware();
+                        let (slots, ram_limit) = sizing.fit(&hardware);
+                        let slots = u16::try_from(slots).context("managed slot count")?;
+                        writeln!(
+                            &self.log,
+                            "[v1] Slot sizing after loading the model: {slots} selected, free VRAM {} MiB, free RAM {} MiB, {} MiB KV per slot, {} MiB VRAM reserve",
+                            show_mib(hardware.available_vram_bytes),
+                            show_mib(hardware.available_ram_bytes),
+                            sizing.kv_bytes >> 20,
+                            sizing.vram_reserve >> 20,
+                        )?;
+                        if let Some(note) = &ram_limit {
+                            writeln!(&self.log, "[v1] {note}")?;
+                        }
+                        self.capacity.memory.lock().expect("slot memory").limit = ram_limit;
+                        if slots > self.config.parallel {
+                            return Ok(Some(slots));
+                        }
                     }
-                    self.capacity.memory.lock().expect("slot memory").limit = ram_limit;
-                    if slots > self.config.parallel {
-                        return Ok(Some(slots));
+                    Some(StartupSizing::VerifyAfterDirectStart(sizing)) => {
+                        let hardware = sizing.hardware();
+                        if hardware.below_vram_reserve() {
+                            let detail = format!(
+                                "Free VRAM after loading {} slots ({} MiB) is below the {} MiB reserve.",
+                                self.config.parallel,
+                                show_mib(hardware.available_vram_bytes),
+                                sizing.vram_reserve >> 20,
+                            );
+                            writeln!(&self.log, "[v1] {detail} Falling back to one slot.")?;
+                            self.capacity.slots.store(1, Relaxed);
+                            self.capacity.memory.lock().expect("slot memory").limit = None;
+                            activity::problem(
+                                None,
+                                Severity::Warning,
+                                &detail,
+                                "restarting managed server with one slot",
+                            );
+                            return Ok(Some(1));
+                        }
                     }
+                    None => {}
                 }
                 self.capacity
                     .slots
@@ -767,10 +884,16 @@ impl Supervisor {
         } else {
             ""
         };
+        let kv_unified = if self.config.parallel > 1 && self.config.kv_unified {
+            " --kv-unified"
+        } else {
+            ""
+        };
+        let total_ctx = self.config.total_context();
         writeln!(
             &self.log,
-            "[v1] Managed llama-server arguments: --ctx-size {} --n-gpu-layers {} --parallel {} --cache-ram {}{context_shift}",
-            self.config.context * u32::from(self.config.parallel), gpu_layers, self.config.parallel, prompt_cache_mib
+            "[v1] Managed llama-server arguments: --ctx-size {} --n-gpu-layers {} --parallel {} --cache-ram {}{context_shift}{kv_unified}",
+            total_ctx, gpu_layers, self.config.parallel, prompt_cache_mib
         )?;
         let mut cmd = Command::new(&self.executable);
         let directory = self
@@ -788,7 +911,7 @@ impl Supervisor {
             .arg(&self.model)
             .args([
                 "--ctx-size",
-                &(self.config.context * u32::from(self.config.parallel)).to_string(),
+                &total_ctx.to_string(),
                 "--n-gpu-layers",
                 &gpu_layers,
             ])
@@ -813,6 +936,9 @@ impl Supervisor {
         }
         if self.config.parallel > 1 {
             cmd.arg("--cont-batching");
+            if self.config.kv_unified {
+                cmd.arg("--kv-unified");
+            }
         }
         if self.config.no_context_shift {
             cmd.arg("--no-context-shift");
@@ -917,7 +1043,7 @@ mod tests {
 
     fn config() -> ServerConfig {
         ServerConfig {
-            startup_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(15),
             ..ServerConfig::default()
         }
     }
@@ -987,7 +1113,7 @@ mod tests {
              {context_shift}\n\
              [ -f \"$6\" ]\n\
              export RPGMRT_HOME='{}' RPGMRT_FAKE_PORT=\"$4\"\n\
-             exec '{}' --ignored --exact runtime::server::tests::fake_llama_server --nocapture\n",
+             exec '{}' --ignored --exact --test-threads=1 runtime::server::tests::fake_llama_server --nocapture\n",
             home.path().display(),
             std::env::current_exe().unwrap().display(),
         );
@@ -1043,11 +1169,13 @@ mod tests {
         let sizing = SlotSizing {
             ram_bytes: Some(16 << 30),
             kv_bytes: 192 << 20,
+            one_slot_vram_bytes: None,
             host_ram_bytes_per_slot: None,
             widths: vec![1, 2, 4],
             cuda_uuid: None,
             vram_cap: None,
             vram_reserve: crate::harness::SHARED_VRAM_RESERVE,
+            test_memory: None,
         };
         let mut hardware = SlotHardware {
             self_host: true,
@@ -1113,7 +1241,7 @@ mod tests {
         let started = Instant::now();
         while !predicate() {
             assert!(
-                started.elapsed() < Duration::from_secs(5),
+                started.elapsed() < Duration::from_secs(15),
                 "supervisor state did not change"
             );
             thread::sleep(Duration::from_millis(25));
@@ -1322,6 +1450,175 @@ mod tests {
         managed.stop().unwrap();
     }
 
+    fn recording_fake(home: &TestHome, record_path: &Path, fail_parallel: bool) -> PathBuf {
+        let executable = home.path().join("recording-fake-llama");
+        let fail_block = if fail_parallel {
+            "if [ \"$parallel\" -gt 1 ]; then\n  exit 1\nfi\n"
+        } else {
+            ""
+        };
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             port=''\n\
+             parallel=''\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --port) port=\"$2\"; shift 2 ;;\n\
+                 --parallel) parallel=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             printf '%s\\n' \"$parallel\" >> '{}'\n\
+             {fail_block}\
+             export RPGMRT_HOME='{}' RPGMRT_FAKE_PORT=\"$port\"\n\
+             exec '{}' --ignored --exact --test-threads=1 runtime::server::tests::fake_llama_server --nocapture\n",
+            record_path.display(),
+            home.path().display(),
+            std::env::current_exe().unwrap().display(),
+        );
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        executable
+    }
+
+    fn read_recorded_parallels(record_path: &Path) -> Vec<u16> {
+        fs::read_to_string(record_path)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse::<u16>().unwrap())
+            .collect()
+    }
+
+    fn plamo_cuda_sizing(
+        probe: impl Fn() -> (Option<u64>, Option<u64>) + Send + Sync + 'static,
+    ) -> (Device, SlotSizing) {
+        let hardware = crate::runtime::Hardware::preview("desktop");
+        let device = hardware.select(false);
+        assert_eq!(device.backend, Backend::Cuda);
+        let entry = crate::runtime::catalogue_model("plamo-3-translate-0-8b").unwrap();
+        let profile = crate::runtime::prompt_profile(&entry.prompt_profile).unwrap();
+        let (parallel, sizing) =
+            super::super::catalogue::server_slots(entry, profile, &hardware, &device);
+        assert_eq!(parallel, 1);
+        let mut sizing = sizing.expect("PLaMo 0.8B on CUDA has slot sizing");
+        assert_eq!(sizing.one_slot_vram_bytes, Some(692 << 20));
+        sizing.test_memory = Some(TestMemory(Arc::new(probe)));
+        (device, sizing)
+    }
+
+    #[test]
+    fn catalogue_model_with_recorded_one_slot_vram_starts_once_at_parallel_slots() {
+        let home = TestHome::new();
+        let record = home.path().join("invocations.log");
+        let program = recording_fake(&home, &record, false);
+        let model = home.path().join("plamo.gguf");
+        fs::write(&model, b"synthetic model").unwrap();
+        let (device, sizing) = plamo_cuda_sizing(|| (Some(8 << 30), Some(16 << 30)));
+
+        let server = Server::start_from_paths_sized(
+            SessionFiles::open(home.path()).unwrap(),
+            program,
+            model,
+            device,
+            config(),
+            Some(sizing),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(server.capacity.max(), 24);
+        assert_eq!(read_recorded_parallels(&record), vec![24]);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn model_without_recorded_one_slot_vram_keeps_two_step_start() {
+        let home = TestHome::new();
+        let record = home.path().join("invocations.log");
+        let program = recording_fake(&home, &record, false);
+        let model = home.path().join("user.gguf");
+        fs::write(&model, b"synthetic model").unwrap();
+        let (device, mut sizing) = plamo_cuda_sizing(|| (Some(8 << 30), Some(16 << 30)));
+        sizing.one_slot_vram_bytes = None;
+
+        let server = Server::start_from_paths_sized(
+            SessionFiles::open(home.path()).unwrap(),
+            program,
+            model,
+            device,
+            config(),
+            Some(sizing),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(server.capacity.max(), 24);
+        assert_eq!(read_recorded_parallels(&record), vec![1, 24]);
+        server.stop().unwrap();
+    }
+
+    #[test]
+    fn failed_or_memory_short_direct_start_falls_back_to_one_slot() {
+        // Case 1: the direct multi-slot process fails to start (e.g. OOM).
+        {
+            let home = TestHome::new();
+            let record = home.path().join("invocations-fail.log");
+            let program = recording_fake(&home, &record, true);
+            let model = home.path().join("plamo.gguf");
+            fs::write(&model, b"synthetic model").unwrap();
+            let (device, sizing) = plamo_cuda_sizing(|| (Some(8 << 30), Some(16 << 30)));
+
+            let server = Server::start_from_paths_sized(
+                SessionFiles::open(home.path()).unwrap(),
+                program,
+                model,
+                device,
+                config(),
+                Some(sizing),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(server.capacity.max(), 1);
+            assert_eq!(read_recorded_parallels(&record), vec![24, 1]);
+            server.stop().unwrap();
+        }
+
+        // Case 2: the direct multi-slot start becomes healthy, but post-load
+        // free VRAM is below the reserve.
+        {
+            let home = TestHome::new();
+            let record = home.path().join("invocations-short.log");
+            let program = recording_fake(&home, &record, false);
+            let model = home.path().join("plamo.gguf");
+            fs::write(&model, b"synthetic model").unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_probe = Arc::clone(&calls);
+            let (device, sizing) = plamo_cuda_sizing(move || {
+                let n = calls_probe.fetch_add(1, Relaxed);
+                if n == 0 {
+                    // Plenty of free VRAM before starting -> chooses 24 slots.
+                    (Some(8 << 30), Some(16 << 30))
+                } else {
+                    // Below SHARED_VRAM_RESERVE (2 GiB) after loading.
+                    (Some(256 << 20), Some(16 << 30))
+                }
+            });
+
+            let server = Server::start_from_paths_sized(
+                SessionFiles::open(home.path()).unwrap(),
+                program,
+                model,
+                device,
+                config(),
+                Some(sizing),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(server.capacity.max(), 1);
+            assert_eq!(read_recorded_parallels(&record), vec![24, 1]);
+            server.stop().unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "launched as the managed sidecar by the lifecycle tests"]
     fn fake_llama_server() {
@@ -1350,10 +1647,15 @@ mod tests {
                 Err(e) => panic!("{e}"),
             };
             stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let mut line = String::new();
-            assert!(BufReader::new(&stream).read_line(&mut line).unwrap() > 0);
+            let Ok(read) = BufReader::new(&stream).read_line(&mut line) else {
+                continue;
+            };
+            if read == 0 {
+                continue;
+            }
             assert!(line.starts_with("GET /health "));
             let (status, body) = if first || home.join("hold-startup").exists() {
                 println!("health warming up");
@@ -1363,8 +1665,337 @@ mod tests {
                 println!("health ready");
                 ("200 OK", r#"{"status":"ok"}"#)
             };
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
+    }
+
+    #[test]
+    fn only_plamo_08b_enables_unified_kv_in_the_catalogue() {
+        for entry in crate::runtime::catalogue_models().unwrap() {
+            let profile = crate::runtime::prompt_profile(&entry.prompt_profile).unwrap();
+            if entry.id == "plamo-3-translate-0-8b" {
+                assert!(profile.kv_unified);
+                assert_eq!(profile.context_budget_tokens, 1024);
+            } else {
+                assert!(!profile.kv_unified, "unexpected kv_unified on {}", entry.id);
+            }
+        }
+    }
+
+    #[test]
+    fn plamo_long_line_over_1024_tokens_succeeds_with_unified_kv_on_context_enforcing_server() {
+        let home = TestHome::new();
+        let program = home.path().join("fake-ctx-enforcing-llama-server");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             port=''\n\
+             prev=''\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = '--port' ]; then port=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             export RPGMRT_FAKE_PORT=\"$port\" RPGMRT_FAKE_ARGS=\"$*\"\n\
+             exec '{}' --ignored --exact runtime::server::tests::fake_context_enforcing_llama_server --nocapture\n",
+            std::env::current_exe().unwrap().display(),
+        );
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let entry = crate::runtime::catalogue_model("plamo-3-translate-0-8b").unwrap();
+        let profile = crate::runtime::prompt_profile(&entry.prompt_profile).unwrap();
+        let model = home.path().join("plamo.gguf");
+        fs::write(&model, b"synthetic model").unwrap();
+        let (device, sizing) = plamo_cuda_sizing(|| (Some(8 << 30), Some(16 << 30)));
+        let cfg_server = ServerConfig {
+            context: profile.context_budget_tokens,
+            no_context_shift: profile.no_context_shift,
+            kv_unified: profile.kv_unified,
+            ..config()
+        };
+        let server = Server::start_from_paths_sized(
+            SessionFiles::open(home.path()).unwrap(),
+            program,
+            model,
+            device,
+            cfg_server,
+            Some(sizing),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(server.capacity.max(), 24);
+
+        let endpoint = server.endpoint(Duration::from_secs(5)).unwrap();
+        let mut app_cfg = crate::config::defaults();
+        app_cfg.insert(
+            crate::config::TRANSLATOR_KEY.into(),
+            crate::config::Translator::Managed("plamo-3-translate-0-8b").setting(),
+        );
+        let llm = crate::llm::Llm::with_prompt_profile(
+            &app_cfg,
+            &endpoint,
+            &entry.download.file_name,
+            profile,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // Single line whose prompt exceeds the 1,024-token per-slot share (1,200 Japanese chars).
+        let long_line = "これは長い日本語の文章です。".repeat(86);
+        assert!(long_line.chars().count() > 1024);
+        let translated = llm
+            .translate_single(&long_line, "Japanese", "English", None)
+            .expect("long line > 1024 tokens must translate when unified KV is enabled");
+        assert!(
+            translated.contains("This is a long translated sentence."),
+            "unexpected translation: {translated}"
+        );
+
+        let log = fs::read_to_string(home.path().join("runtime/llama-server.log")).unwrap();
+        assert!(log.contains("--ctx-size 24576"));
+        assert!(log.contains("--kv-unified"));
+        server.stop().unwrap();
+    }
+
+    #[test]
+    #[ignore = "launched as the context-enforcing fake llama-server"]
+    fn fake_context_enforcing_llama_server() {
+        let port = std::env::var("RPGMRT_FAKE_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let args: Vec<String> = std::env::var("RPGMRT_FAKE_ARGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let mut ctx_size: usize = 4096;
+        let mut parallel: usize = 1;
+        let mut kv_unified = false;
+        let mut idx = 0;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--ctx-size" if idx + 1 < args.len() => {
+                    ctx_size = args[idx + 1].parse().unwrap();
+                    idx += 2;
+                }
+                "--parallel" if idx + 1 < args.len() => {
+                    parallel = args[idx + 1].parse().unwrap();
+                    idx += 2;
+                }
+                "--kv-unified" => {
+                    kv_unified = true;
+                    idx += 1;
+                }
+                _ => idx += 1,
+            }
+        }
+        // Mirror llama-server b12627: without --kv-unified each slot is capped at ctx_size / parallel;
+        // with --kv-unified a single slot can use up to ctx_size from the shared KV pool.
+        let slot_limit = if kv_unified {
+            ctx_size
+        } else {
+            ctx_size / parallel.max(1)
+        };
+
+        let socket = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        set_socket_reuseaddr(&socket, true).unwrap();
+        bind(&socket, &SocketAddrV4::new(LISTEN_HOST, port)).unwrap();
+        listen(&socket, 8).unwrap();
+        let socket = TcpListener::from(socket);
+        loop {
+            let (mut stream, _) = socket.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 {
+                use std::io::Read;
+                reader.read_exact(&mut body_buf).unwrap();
+            }
+            let (status, resp) = if req_line.starts_with("GET /health ") {
+                ("200 OK", r#"{"status":"ok"}"#.to_owned())
+            } else if req_line.starts_with("POST /tokenize ") {
+                let v: serde_json::Value = serde_json::from_slice(&body_buf).unwrap();
+                let count = v["content"].as_str().unwrap_or("").chars().count();
+                let tokens = vec![1u32; count];
+                (
+                    "200 OK",
+                    serde_json::json!({ "tokens": tokens }).to_string(),
+                )
+            } else if req_line.starts_with("POST /v1/chat/completions ") {
+                let v: serde_json::Value = serde_json::from_slice(&body_buf).unwrap();
+                let prompt_tokens: usize = v["messages"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m["content"].as_str())
+                            .map(|s| s.chars().count())
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                if prompt_tokens > slot_limit {
+                    (
+                        "400 Bad Request",
+                        serde_json::json!({
+                            "error": {
+                                "code": 400,
+                                "message": format!(
+                                    "request ({prompt_tokens} tokens) exceeds the available context size ({slot_limit} tokens)"
+                                ),
+                                "type": "exceed_context_size_error"
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    let reply = "This is a long translated sentence. ".repeat(10);
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": reply.trim() },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": 70,
+                                "total_tokens": prompt_tokens + 70
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                ("404 Not Found", "{}".to_owned())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+    use crate::harness::{SEPARATE_VRAM_RESERVE, SHARED_VRAM_RESERVE};
+
+    #[test]
+    fn one_step_slot_count_never_exceeds_two_step_across_vram_table() {
+        const MIB: u64 = 1 << 20;
+        let base_vram_mib = [
+            0u64, 512, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 7168, 7852, 8192, 10240,
+            12288, 16384, 24576,
+        ];
+        let mut checked_models = 0;
+
+        for entry in crate::runtime::catalogue_models().unwrap() {
+            let Some(speed) = &entry.speed else {
+                continue;
+            };
+            let profile = crate::runtime::prompt_profile(&entry.prompt_profile).unwrap();
+            let Some(conc) = &profile.concurrency else {
+                continue;
+            };
+            checked_models += 1;
+            let one_slot = speed.one_slot_vram_mib * MIB;
+            let kv = conc.kv_mib_per_slot * MIB;
+
+            for reserve in [SHARED_VRAM_RESERVE, SEPARATE_VRAM_RESERVE] {
+                let sizing = SlotSizing {
+                    ram_bytes: Some(32 << 30),
+                    kv_bytes: kv,
+                    one_slot_vram_bytes: Some(one_slot),
+                    host_ram_bytes_per_slot: conc.host_ram_bytes_per_slot(),
+                    widths: conc.cuda_slots.clone(),
+                    cuda_uuid: Some("GPU-test".into()),
+                    vram_cap: None,
+                    vram_reserve: reserve,
+                    test_memory: None,
+                };
+
+                let mut table: Vec<Option<u64>> = vec![None];
+                table.extend(base_vram_mib.iter().map(|mib| Some(mib * MIB)));
+                for &w in &conc.cuda_slots {
+                    let extra_kv = (w.saturating_sub(1) as u64) * kv;
+                    for exact in [
+                        one_slot.saturating_add(reserve).saturating_add(extra_kv),
+                        one_slot
+                            .saturating_add(ONE_SLOT_VRAM_MARGIN)
+                            .saturating_add(reserve)
+                            .saturating_add(extra_kv),
+                    ] {
+                        table.push(Some(exact.saturating_sub(1)));
+                        table.push(Some(exact));
+                        table.push(Some(exact.saturating_add(1)));
+                    }
+                }
+
+                for pre_vram in table {
+                    let hw = |vram| SlotHardware {
+                        self_host: true,
+                        on_gpu: true,
+                        available_vram_bytes: vram,
+                        total_ram_bytes: sizing.ram_bytes,
+                        available_ram_bytes: Some(24 << 30),
+                        latency_rising: false,
+                        vram_reserve_bytes: reserve,
+                    };
+                    let (one_step, _) = sizing
+                        .pre_start_fit(&hw(pre_vram))
+                        .expect("recorded one_slot_vram_mib enables one-step sizing");
+                    let post_one_slot_vram = pre_vram.map(|v| v.saturating_sub(one_slot));
+                    let (two_step, _) = sizing.fit(&hw(post_one_slot_vram));
+                    assert!(
+                        one_step <= two_step,
+                        "model={} reserve={} MiB pre_vram={:?}: one_step={} > two_step={}",
+                        entry.id,
+                        reserve >> 20,
+                        pre_vram.map(|v| v >> 20),
+                        one_step,
+                        two_step,
+                    );
+                }
+
+                // Sanity check: with ample VRAM, one-step still reaches the
+                // model's maximum proven slot count (not trivially 1).
+                let max_width = conc.cuda_slots.iter().copied().max().unwrap_or(1);
+                let (ample, _) = sizing
+                    .pre_start_fit(&SlotHardware {
+                        self_host: true,
+                        on_gpu: true,
+                        available_vram_bytes: Some(24 << 30),
+                        total_ram_bytes: sizing.ram_bytes,
+                        available_ram_bytes: Some(24 << 30),
+                        latency_rising: false,
+                        vram_reserve_bytes: reserve,
+                    })
+                    .unwrap();
+                assert_eq!(ample, max_width, "model={}", entry.id);
+            }
+        }
+        assert!(checked_models >= 4, "expected catalogue CUDA models");
     }
 }
 

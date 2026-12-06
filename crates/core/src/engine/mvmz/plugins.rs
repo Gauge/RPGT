@@ -9,13 +9,39 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::{fs, io, path::Path};
 
+fn read_raw_disk(path: &Path) -> Option<String> {
+    crate::engine::snapshot::record_disk_read(path);
+    std::fs::read_to_string(path).ok()
+}
+
+/// Raw `js/plugins.js` text, cached in the active run snapshot when present.
+pub(super) fn read_raw(g: &Game) -> Option<std::sync::Arc<String>> {
+    let p = layout::js_path(g, "plugins.js");
+    if let Some(snap) = crate::engine::snapshot::for_root(&g.path) {
+        return snap.plugins_js_raw(|| read_raw_disk(&p));
+    }
+    read_raw_disk(&p).map(std::sync::Arc::new)
+}
+
+fn parse_plugins_js(raw: &str) -> Option<Vec<Value>> {
+    let re = fancy_regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;\s*$").ok()?;
+    let caps = re.captures(raw).ok().flatten()?;
+    serde_json::from_str(&caps[1]).ok()
+}
+
+/// Shared, cached parsed `$plugins` array for read-only passes.
+pub(super) fn read_shared(g: &Game) -> Option<std::sync::Arc<Vec<Value>>> {
+    if let Some(snap) = crate::engine::snapshot::for_root(&g.path) {
+        let raw = snap.plugins_js_raw(|| read_raw_disk(&layout::js_path(g, "plugins.js")))?;
+        return snap.plugins_js(raw.len(), || parse_plugins_js(&raw));
+    }
+    let raw = read_raw(g)?;
+    parse_plugins_js(&raw).map(std::sync::Arc::new)
+}
+
 /// `var $plugins = [...];` — the editor-generated plugin list.
 pub(super) fn read(g: &Game) -> Option<Vec<Value>> {
-    let p = layout::js_path(g, "plugins.js");
-    let raw = std::fs::read_to_string(&p).ok()?;
-    let re = fancy_regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;\s*$").ok()?;
-    let caps = re.captures(&raw).ok().flatten()?;
-    serde_json::from_str(&caps[1]).ok()
+    read_shared(g).map(|arr| (*arr).clone())
 }
 
 /// Split a plugins.js file into (header, array body, tail).
@@ -42,7 +68,7 @@ pub(super) fn apply(
     cache: &TranslationCache,
 ) -> Result<(usize, usize)> {
     let orig = layout::js_path(g, "plugins.js");
-    let raw = std::fs::read_to_string(&orig).with_context(|| format!("no {}", orig.display()))?;
+    let raw = read_raw(g).with_context(|| format!("no {}", orig.display()))?;
     let re = fancy_regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;")
         .map_err(|e| anyhow!("plugins.js regex: {e}"))?;
     let caps = re

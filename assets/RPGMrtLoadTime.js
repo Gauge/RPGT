@@ -43,6 +43,8 @@ var RPGMrtLoadTime = (function () {
     // Also enforced by the Rust translation file reader and writer.
     var TRANSLATION_LIMIT = 256 * 1024 * 1024;
     var LOG_FILE = "rpgmrt-loadtime.jsonl";
+    // Matches rpgmrt-events.jsonl: stop appending diagnostic rows past 1 MiB.
+    var LOG_CAP = 1024 * 1024;
     var scope = typeof window !== "undefined" ? window : globalThis;
 
     // The later entry of the same script: the early one already read the
@@ -309,11 +311,21 @@ var RPGMrtLoadTime = (function () {
     }
 
     function makeLog(fs, root) {
+        var file = (fs && root) ? require("path").join(root, LOG_FILE) : null;
+        var written = null;
         return function (row) {
             row.v = 1;
             try {
-                if (fs && root) {
-                    fs.appendFileSync(require("path").join(root, LOG_FILE), JSON.stringify(row) + "\n");
+                if (file) {
+                    var line = JSON.stringify(row) + "\n";
+                    var size = (typeof Buffer !== "undefined" && Buffer.byteLength)
+                        ? Buffer.byteLength(line, "utf8") : line.length;
+                    if (written === null) {
+                        try { written = fs.statSync(file).size; } catch (e) { written = 0; }
+                    }
+                    if (written + size > LOG_CAP) { return; }
+                    fs.appendFileSync(file, line);
+                    written += size;
                 } else if (row.kind !== "timing") {
                     console.warn(PLUGIN_NAME + ": " + JSON.stringify(row));
                 }
@@ -2136,7 +2148,7 @@ var RPGMrtLoadTime = (function () {
         // has loaded, so from the later entry.
         var late = function () {
             state.late();
-            state.poll = watch(scope, fs, translation.__path, state, translation, log, 2500);
+            state.poll = watch(scope, fs, translation.__path, state, translation, log, 500);
         };
         if (isEarly) {
             api.late = function () { api.late = null; late(); };
@@ -2155,7 +2167,7 @@ var RPGMrtLoadTime = (function () {
         applyParameters: applyParameters, applyTextOps: applyTextOps, applyByteOps: applyByteOps,
         makeSwapper: makeSwapper, install: install, installEarly: installEarly, dataKey: dataKey,
         unitsOf: unitsOf, literalsOf: literalsOf,
-        watch: watch, started: true, active: null, late: null
+        watch: watch, makeLog: makeLog, started: true, active: null, late: null
     };
     if (!scope.__rpgmrtLoadTimeTest) {
         try { api.active = start(); }

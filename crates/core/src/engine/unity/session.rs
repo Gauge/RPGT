@@ -10,14 +10,14 @@ use crate::config::{self, Settings};
 use crate::detect::Game;
 use crate::engine::EngineKind;
 use crate::lang::{self, selection as language};
-use crate::pipeline::{Ctl, Guest, Guests};
+use crate::pipeline::{Ctl, Guest, Guests, TurnWait};
 use crate::runtime::{DownloadStore, Hardware, ManagedSession};
 use anyhow::{Context, Result};
 use rpgt_unity::{corlibs, install, packages, Batch, Bridge, GameCopy, Launch, Line};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, TryLockError};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PLUGIN: &str = "RPGTTranslate.dll";
@@ -30,9 +30,7 @@ pub struct Translator {
     /// The game page's languages. Without them, the settings decide.
     pub source: Option<String>,
     pub target: Option<String>,
-    /// Held while a model works, so that one job at a time uses it.
-    pub turn: Arc<Mutex<()>>,
-    /// How a game gets the model while Translate keeps the turn.
+    /// Coordinates exclusive translator turns and lending to running games.
     pub guests: Arc<Guests>,
     pub session: Arc<ManagedSession>,
     pub hardware: Option<Arc<Hardware>>,
@@ -46,6 +44,7 @@ pub(crate) struct Session {
     copy: PathBuf,
     game: GameRef,
     ctl: Ctl,
+    guests: Arc<Guests>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -193,17 +192,25 @@ impl Session {
     pub(super) fn listen(game: &Game, copy: &Path, translator: Translator) -> Result<Self> {
         let (queue, batches) = mpsc::channel();
         let asked = Arc::new(AtomicUsize::new(0));
+        let guests = translator.guests.clone();
         let bridge = Bridge::start(Arc::new(Queue {
             batches: queue,
             asked: asked.clone(),
+            guests: guests.clone(),
         }))?;
         let ctl = Ctl::silent();
         let target = translator.target.as_deref().unwrap_or_default();
         let mut source = Source::new(game, translator.source.as_deref(), target)?;
-        source.read_files(&config::try_load_config()?, game, &ctl);
+        let cfg_path = config::config_path();
+        let cfg_rev = crate::cache::file_revision(&cfg_path)?;
+        let cfg = config::try_load_config()?;
+        source.read_files(&cfg, game, &ctl);
+        let lines = lines::Store::new(&game.path)?;
+        let game_key = crate::cache::game_key(&game.path)?;
         let worker = Worker {
             source,
             game: game.clone(),
+            game_key,
             translator,
             ctl: ctl.clone(),
             failed: HashSet::new(),
@@ -211,6 +218,9 @@ impl Session {
             batches,
             place: None,
             cache: LiveCache::default(),
+            lines,
+            config: Some((cfg_rev, cfg)),
+            noted_pair: None,
         };
         Ok(Self {
             bridge: Some(bridge),
@@ -218,6 +228,7 @@ impl Session {
             copy: copy.to_owned(),
             game: game.into(),
             ctl,
+            guests,
             worker: Some(std::thread::spawn(move || worker.run())),
         })
     }
@@ -226,6 +237,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         (self.ctl.cancel_trigger())();
+        self.guests.notify();
         // The worker ends with the bridge.
         drop(self.bridge.take());
         if let Some(worker) = self.worker.take() {
@@ -407,6 +419,7 @@ fn answer_raw(
 struct Queue {
     batches: mpsc::Sender<Batch>,
     asked: Arc<AtomicUsize>,
+    guests: Arc<Guests>,
 }
 
 impl rpgt_unity::Translator for Queue {
@@ -414,11 +427,13 @@ impl rpgt_unity::Translator for Queue {
         // After the session, the lines are dropped with the error.
         self.asked.fetch_add(1, Ordering::Relaxed);
         let _ = self.batches.send(batch);
+        self.guests.notify();
     }
 }
 
 struct Worker {
     game: Game,
+    game_key: String,
     translator: Translator,
     ctl: Ctl,
     /// Not asked again until the model or the source language changes.
@@ -429,6 +444,9 @@ struct Worker {
     /// Kept while lines wait for the model.
     place: Option<Guest>,
     cache: LiveCache,
+    lines: lines::Store,
+    config: Option<(Option<crate::cache::FileRevision>, Settings)>,
+    noted_pair: Option<(String, String)>,
 }
 
 impl Worker {
@@ -471,33 +489,52 @@ impl Worker {
         }
     }
 
+    fn load_config(&mut self) -> Result<Settings> {
+        let rev = crate::cache::file_revision(&config::config_path())?;
+        if let Some((prev, cfg)) = &self.config {
+            if *prev == rev {
+                return Ok(cfg.clone());
+            }
+        }
+        let cfg = config::try_load_config()?;
+        self.config = Some((rev, cfg.clone()));
+        Ok(cfg)
+    }
+
     /// Returns lines that still wait for the model when the game asks for more.
     fn answer(&mut self, asked: Vec<Line>) -> Result<Vec<Line>> {
         let place = self.place.take();
-        // Read each time: the player may have chosen another model.
-        let mut cfg = config::try_load_config()?;
+        // Reload only when config.json changed: the player may have chosen another model.
+        let mut cfg = self.load_config()?;
         let target = self.translator.target.clone().unwrap_or_default();
-        let mut waiting: Vec<(Line, Coded)> = Vec::new();
+        let mut waiting: Vec<(Line, Coded, Option<usize>)> = Vec::new();
         for line in asked {
             let coded = Coded::new(&lines::display(line.text()));
             if lines::is_translatable(&coded.text) {
-                waiting.push((line, coded));
+                waiting.push((line, coded, None));
             } else {
                 line.refuse();
             }
         }
-        let seen = lines::add(&self.game.path, waiting.iter().map(|(line, _)| line.text()))?;
-        let Some(source) = self.source.read(&cfg, &self.game.path, &seen)? else {
+        self.lines
+            .add(waiting.iter().map(|(line, _, _)| line.text()))?;
+        for (line, _, index) in &mut waiting {
+            *index = self.lines.index_of(line.text());
+        }
+        let Some(source) = self
+            .source
+            .read(&cfg, &self.game.path, self.lines.lines())?
+        else {
             if !self.source.is_reading_files() {
                 return Ok(Vec::new());
             }
             // They are answered as soon as their language is known.
             std::thread::sleep(FILES);
-            return Ok(waiting.into_iter().map(|(line, _)| line).collect());
+            return Ok(waiting.into_iter().map(|(line, _, _)| line).collect());
         };
         // Only the player can have chosen it.
         if language::same_language(&source, &target) {
-            waiting.into_iter().for_each(|(line, _)| line.refuse());
+            waiting.into_iter().for_each(|(line, _, _)| line.refuse());
             return Ok(Vec::new());
         }
         cfg.insert("source_language".into(), source.clone().into());
@@ -505,20 +542,23 @@ impl Worker {
 
         answer_known(
             &mut waiting,
-            &seen,
             self.cache.read(&self.game.path, &source, &target)?,
         );
         // The others stay open, in case the language found so far is wrong.
-        waiting
-            .retain(|(_, coded)| crate::scriptcheck::may_be_source(&coded.text, &source, &target));
+        waiting.retain(|(_, coded, _)| {
+            crate::scriptcheck::may_be_source(&coded.text, &source, &target)
+        });
         if waiting.is_empty() {
             return Ok(Vec::new());
         }
-        let key = crate::cache::game_key(&self.game.path)?;
-        let detect = || Arc::new(Hardware::detect());
-        let hardware = self.translator.hardware.get_or_insert_with(detect).clone();
-        let blocked = crate::autofix::hardware_reason(&cfg, Some(&hardware)).is_some();
-        if !crate::autofix::enabled_for(&cfg, &key, true, blocked) {
+        let hardware = if matches!(config::translator(&cfg), Ok(config::Translator::Managed(_))) {
+            let detect = || Arc::new(Hardware::detect());
+            Some(self.translator.hardware.get_or_insert_with(detect).clone())
+        } else {
+            None
+        };
+        let blocked = crate::autofix::hardware_reason(&cfg, hardware.as_deref()).is_some();
+        if !crate::autofix::enabled_for(&cfg, &self.game_key, true, blocked) {
             return Ok(Vec::new());
         }
         let model = format!("{} {source}", crate::flow::translator_name(&cfg));
@@ -527,40 +567,43 @@ impl Worker {
             self.failed_with = model;
             self.ctl.model_checked = false;
         }
-        let turn = self.translator.turn.clone();
-        let mut place = place.unwrap_or_else(|| self.translator.guests.enter());
-        let asked = Instant::now();
-        let _turn = loop {
-            if self.ctl.cancelled() {
-                return Ok(Vec::new());
-            }
-            match turn.try_lock() {
-                Ok(turn) => break Some(turn),
-                Err(TryLockError::Poisoned(turn)) => break Some(turn.into_inner()),
-                // Translate has it, and lends it between its batches.
-                Err(TryLockError::WouldBlock) if place.served() => break None,
-                Err(TryLockError::WouldBlock) => std::thread::sleep(TURN),
-            }
-            // They may be translated already.
-            if let Ok(batch) = self.batches.try_recv() {
+        let guests = self.translator.guests.clone();
+        let mut place = place.unwrap_or_else(|| guests.enter());
+        let mut extra_batch: Option<Batch> = None;
+        let (waited, _turn) = match place.wait_for_turn(
+            &guests,
+            || self.ctl.cancelled(),
+            || match self.batches.try_recv() {
+                Ok(batch) => {
+                    extra_batch = Some(batch);
+                    true
+                }
+                Err(_) => false,
+            },
+        ) {
+            TurnWait::Cancelled => return Ok(Vec::new()),
+            TurnWait::Interrupted => {
                 self.place = Some(place);
-                let left = waiting.into_iter().map(|(line, _)| line);
-                return Ok(left.chain(batch.lines).collect());
+                let left = waiting.into_iter().map(|(line, _, _)| line);
+                let extra = extra_batch.into_iter().flat_map(|batch| batch.lines);
+                return Ok(left.chain(extra).collect());
             }
+            TurnWait::Turn(guard, waited) => (waited, Some(guard)),
+            TurnWait::Served => (true, None),
         };
-        if asked.elapsed() >= TURN {
+        if waited {
             // Translate may have finished some of them meanwhile.
             answer_known(
                 &mut waiting,
-                &seen,
                 self.cache.read(&self.game.path, &source, &target)?,
             );
         }
-        let texts = waiting.iter().map(|(_, coded)| coded.text.clone());
+        let texts = waiting.iter().map(|(_, coded, _)| coded.text.clone());
         let only: HashSet<String> = texts.filter(|text| !self.failed.contains(text)).collect();
         if only.is_empty() {
             return Ok(Vec::new());
         }
+        let scan = super::Scan::from_seen(self.lines.seen_for_coded(&only));
         let started = Instant::now();
         // The game gets each answer once it is checked, before it is saved.
         let waiting = Arc::new(Mutex::new(waiting));
@@ -569,29 +612,37 @@ impl Worker {
         ctl.start_live_batch();
         place.track(&ctl);
         let checked = std::mem::take(&mut self.ctl.model_checked);
+        ctl.game_noted = self
+            .noted_pair
+            .as_ref()
+            .is_some_and(|(s, t)| s == &source && t == &target);
         ctl.answered = Some(Arc::new(move |cache| {
-            answer_known(&mut lock(&open), &seen, cache);
+            answer_known(&mut lock(&open), cache);
         }));
-        let stats = crate::flow::translate_set(
+        let stats = crate::flow::translate_set_with_scan(
             &self.game,
             &cfg,
             (&source, &target),
             &only,
+            Some(&scan),
             &mut |_| {},
             &ctl,
-            Some((&self.translator.session, &hardware)),
+            hardware
+                .as_deref()
+                .map(|hardware| (self.translator.session.as_ref(), hardware)),
+            None,
         );
         ctl.clear_current_section();
         let stats = stats?;
         if self.ctl.cancelled() {
             return Ok(Vec::new());
         }
-        let waiting = lock(&waiting);
-        let left = waiting.iter().map(|(_, coded)| coded.text.clone());
-        let left: HashSet<String> = left.filter(|text| only.contains(text)).collect();
-        if left.len() < only.len() {
-            crate::pipeline::note_game(&source, &target, &self.game, &mut |_| {});
+        if stats.pending > 0 {
+            self.noted_pair = Some((source.clone(), target.clone()));
         }
+        let waiting = lock(&waiting);
+        let left = waiting.iter().map(|(_, coded, _)| coded.text.clone());
+        let left: HashSet<String> = left.filter(|text| only.contains(text)).collect();
         activity::emit(Some(&GameRef::from(&self.game)), || {
             ActivityKind::Gameplay(GameplayEvent::AutoFix {
                 lines: only.len(),
@@ -618,8 +669,6 @@ impl Worker {
 
 /// How often lines look whether their language is known.
 const FILES: Duration = Duration::from_millis(200);
-/// How often a line asks whether it's its turn.
-const TURN: Duration = Duration::from_millis(50);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -627,10 +676,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn answer_known(waiting: &mut Vec<(Line, Coded)>, seen: &[String], cache: &TranslationCache) {
-    waiting.retain_mut(|(line, coded)| {
-        let index = seen.iter().position(|seen| seen == line.text());
-        let answer = answer_raw(cache, index, line.text(), coded);
+fn answer_known(waiting: &mut Vec<(Line, Coded, Option<usize>)>, cache: &TranslationCache) {
+    waiting.retain_mut(|(line, coded, index)| {
+        let answer = answer_raw(cache, *index, line.text(), coded);
         !answer.is_some_and(|answer| line.answer(&lines::matching_layout(line.text(), &answer)))
     });
 }

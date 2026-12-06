@@ -29,6 +29,7 @@ pub(super) fn read_data_bytes(path: &Path) -> Result<Vec<u8>> {
         )
     };
     anyhow::ensure!(meta.len() <= DATA_FILE_LIMIT, "{}", too_large());
+    crate::engine::snapshot::record_disk_read(path);
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(DATA_FILE_LIMIT + 1)
@@ -37,13 +38,8 @@ pub(super) fn read_data_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A standard MV/MZ JSON file or a custom MV `var DataXxx = ...;` file.
-pub fn load_data_file(path: &Path) -> Result<(Value, Option<String>)> {
-    if let Some(value) = crate::engine::foreign_data_json(path) {
-        return Ok((value?, None));
-    }
-    let bytes = read_data_bytes(path)?;
-    let raw = std::str::from_utf8(&bytes)?;
+fn parse_data_bytes(path: &Path, bytes: &[u8]) -> Result<(Value, Option<String>)> {
+    let raw = std::str::from_utf8(bytes)?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if path.extension().map(|e| e == "json").unwrap_or(false) {
         return Ok((serde_json::from_str(raw)?, None));
@@ -56,6 +52,98 @@ pub fn load_data_file(path: &Path) -> Result<(Value, Option<String>)> {
     let payload = raw[caps.get(0).unwrap().end()..].trim_end();
     let payload = payload.strip_suffix(';').unwrap_or(payload);
     Ok((serde_json::from_str(payload)?, Some(name)))
+}
+
+/// Shared, read-only handle to a parsed MV/MZ (or foreign VX Ace) data file.
+/// Reuses the active run's [`crate::engine::snapshot::GameSnapshot`] when `path`
+/// belongs to the snapshot's game root.
+pub(crate) fn load_data_file_shared(
+    path: &Path,
+) -> Result<std::sync::Arc<crate::engine::snapshot::CachedDataFile>> {
+    use crate::engine::snapshot::{self, CachedDataFile};
+    use sha2::Digest;
+
+    if let Some(value) = crate::engine::foreign_data_json_shared(path) {
+        let value = value?;
+        return Ok(std::sync::Arc::new(CachedDataFile {
+            value: (*value).clone(),
+            var_name: None,
+            sha256: [0; 32],
+        }));
+    }
+    if let Some(snap) = snapshot::for_path(path) {
+        if let Some(cached) = snap.get_data_file(path) {
+            return Ok(cached);
+        }
+        let bytes = read_data_bytes(path)?;
+        let raw_len = bytes.len();
+        let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        let (value, var_name) = parse_data_bytes(path, &bytes)?;
+        let entry = std::sync::Arc::new(CachedDataFile {
+            value,
+            var_name,
+            sha256,
+        });
+        return Ok(snap.insert_data_file(path.to_path_buf(), entry, raw_len));
+    }
+    let bytes = read_data_bytes(path)?;
+    let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    let (value, var_name) = parse_data_bytes(path, &bytes)?;
+    Ok(std::sync::Arc::new(CachedDataFile {
+        value,
+        var_name,
+        sha256,
+    }))
+}
+
+/// Borrow-friendly shared handle to a parsed data file's JSON [`Value`]
+/// (either MV/MZ or VX Ace) with zero cloning when backed by a snapshot.
+#[derive(Clone)]
+pub(crate) enum SharedValue {
+    Data(std::sync::Arc<crate::engine::snapshot::CachedDataFile>),
+    Foreign(std::sync::Arc<Value>),
+    Null,
+}
+
+impl From<Value> for SharedValue {
+    fn from(value: Value) -> Self {
+        if value.is_null() {
+            Self::Null
+        } else {
+            Self::Foreign(std::sync::Arc::new(value))
+        }
+    }
+}
+
+impl std::ops::Deref for SharedValue {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        static NULL: Value = Value::Null;
+        match self {
+            Self::Data(file) => &file.value,
+            Self::Foreign(value) => value,
+            Self::Null => &NULL,
+        }
+    }
+}
+
+/// Shared, read-only JSON value for a data file (MV/MZ or VX Ace) without
+/// cloning when backed by a snapshot.
+pub(crate) fn load_data_value_shared(path: &Path) -> Result<SharedValue> {
+    if let Some(value) = crate::engine::foreign_data_json_shared(path) {
+        return Ok(SharedValue::Foreign(value?));
+    }
+    Ok(SharedValue::Data(load_data_file_shared(path)?))
+}
+
+/// A standard MV/MZ JSON file or a custom MV `var DataXxx = ...;` file.
+pub fn load_data_file(path: &Path) -> Result<(Value, Option<String>)> {
+    if let Some(value) = crate::engine::foreign_data_json_shared(path) {
+        return Ok(((*value?).clone(), None));
+    }
+    let cached = load_data_file_shared(path)?;
+    Ok((cached.value.clone(), cached.var_name.clone()))
 }
 
 /// A single-line `<name: value>` tag. Offsets exclude the value's padding
@@ -445,41 +533,79 @@ pub(crate) struct TextCell {
     pub raw: Vec<u8>,
 }
 
+struct CaptureState {
+    files: Captured,
+    suppress_writes: bool,
+}
+
 thread_local! {
-    static CAPTURE: std::cell::RefCell<Option<Captured>> =
+    static CAPTURE: std::cell::RefCell<Option<CaptureState>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run an injection with its results kept in memory instead of written to
-/// the copy: `data/*.json`, plugin parameters and plugin text files.
-pub(crate) fn capture_data_files<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Captured)> {
+fn run_with_capture<T>(
+    suppress_writes: bool,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<(T, Captured)> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             CAPTURE.with(|capture| capture.borrow_mut().take());
         }
     }
-    CAPTURE.with(|capture| *capture.borrow_mut() = Some(Captured::default()));
+    CAPTURE.with(|capture| {
+        *capture.borrow_mut() = Some(CaptureState {
+            files: Captured::default(),
+            suppress_writes,
+        });
+    });
     let reset = Reset;
     let result = run()?;
-    let files = CAPTURE.with(|capture| capture.borrow_mut().take().unwrap_or_default());
+    let files = CAPTURE.with(|capture| {
+        capture
+            .borrow_mut()
+            .take()
+            .map(|state| state.files)
+            .unwrap_or_default()
+    });
     drop(reset);
     Ok((result, files))
+}
+
+/// Run an injection with its results kept in memory instead of written to
+/// the copy: `data/*.json`, plugin parameters and plugin text files.
+pub(crate) fn capture_data_files<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Captured)> {
+    run_with_capture(true, run)
+}
+
+/// Run a copy-mode injection: write files to the copy AND capture the
+/// translated results in memory during the same pass so the translation file
+/// is built without running the injector twice.
+pub(crate) fn capture_and_write_data_files<T>(
+    run: impl FnOnce() -> Result<T>,
+) -> Result<(T, Captured)> {
+    run_with_capture(false, run)
 }
 
 /// Whether a load-time injection is capturing on this thread: data files
 /// are then kept in memory, not written.
 pub(crate) fn capturing() -> bool {
-    CAPTURE.with(|capture| capture.borrow().is_some())
+    CAPTURE.with(|capture| {
+        capture
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| state.suppress_writes)
+    })
 }
 
-/// Keep a result in the capture when a load-time injection is running.
-/// Returns false (and drops nothing) in copy mode.
+/// Keep a result in the capture when a load-time or copy-mode capture is
+/// running. Returns true when writes to the working copy should be suppressed
+/// (load-time mode), and false in copy mode so the caller still writes.
 pub(super) fn capture(keep: impl FnOnce(&mut Captured)) -> bool {
     CAPTURE.with(|capture| {
-        capture.borrow_mut().as_mut().is_some_and(|files| {
-            keep(files);
-            true
+        capture.borrow_mut().as_mut().is_some_and(|state| {
+            keep(&mut state.files);
+            state.suppress_writes
         })
     })
 }
@@ -1097,12 +1223,13 @@ pub(super) fn glossary(g: &Game) -> Vec<String> {
         "Armors.json",
     ];
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for fname in WANTED {
         let path = layout::data_path(g, fname);
-        let Ok((data, _)) = load_data_file(&path) else {
+        let Ok(cached) = load_data_file_shared(&path) else {
             continue;
         };
-        let entries = match data.as_array() {
+        let entries = match cached.value.as_array() {
             Some(a) => a,
             None => continue,
         };
@@ -1110,7 +1237,7 @@ pub(super) fn glossary(g: &Game) -> Vec<String> {
             if let Some(name) = ent.get("name").and_then(|n| n.as_str()) {
                 if super::text::is_translatable(name) {
                     let n = name.trim().to_string();
-                    if !n.is_empty() && !out.contains(&n) {
+                    if !n.is_empty() && seen.insert(n.clone()) {
                         out.push(n);
                         if out.len() >= 400 {
                             return out;

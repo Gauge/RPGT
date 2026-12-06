@@ -1,7 +1,6 @@
 //! The translation file after Inject: live answers into its live section,
 //! the seen list in its `seen` section in both modes, mismatches into the
-//! issue log, and export and import (a translation file, or an old pack
-//! converted). A synthetic MZ game in an isolated app home.
+//! issue log, and export and import of a translation file. A synthetic MZ game in an isolated app home.
 
 use super::*;
 use crate::autofix::seen::{SeenList, Stretch};
@@ -295,18 +294,33 @@ fn translation_file_child() {
         },
     )
     .unwrap();
+    let before_loadtime = fs::read(&path).unwrap();
     let mut list = SeenList::for_game(&game.path, "Japanese", "English", true).unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list.stretch(), Some(Stretch { done: 3, total: 5 }));
-    assert!(!seen_json.exists(), "moved out of seen.json");
-    let seen = read(&path).unwrap()["seen"].clone();
-    assert_eq!(seen.as_array().unwrap().len(), 3, "{seen}");
-    assert_eq!(seen[1]["text"], "一");
-    assert_eq!(seen[1]["state"], "queued");
+    assert!(seen_json.is_file(), "kept in seen.json during play");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before_loadtime,
+        "opening in load-time mode does not rewrite the translation file"
+    );
     list.settle(&["一".into()], &["二".into()]).unwrap();
     list.flush();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before_loadtime,
+        "settling seen lines during play does not rewrite the translation file"
+    );
+    // Syncing at session end writes the seen list into the translation file
+    // (preserving Translate's mismatch entries) and retires seen.json.
+    list.sync().unwrap();
+    assert!(
+        !seen_json.exists(),
+        "retired once synced to the translation file"
+    );
     let seen = read(&path).unwrap()["seen"].clone();
     assert_eq!(seen.as_array().unwrap().len(), 2, "{seen}");
+    assert_eq!(seen[0]["where"], "data/Map001.json:/events/1");
     assert_eq!(seen[1]["text"], "二");
     assert_eq!(seen[1]["state"], "failed");
     assert_eq!(seen[1]["tries"], 1);
@@ -423,4 +437,275 @@ fn translation_file_child() {
         after, before,
         "the original only gained the translation file"
     );
+}
+
+#[test]
+fn seen_list_deferred_during_play_crash_and_end() {
+    let home = crate::runtime::tests::TestHome::new();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "engine::mvmz::translation_file::tests::seen_list_deferred_child",
+            "--nocapture",
+        ])
+        .env("RPGMRT_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "invoked by seen_list_deferred_during_play_crash_and_end with an isolated RPGMRT_HOME"]
+fn seen_list_deferred_child() {
+    use crate::autofix::seen::{SeenEntry, SeenRecord, SeenStore};
+    use crate::autofix::Session;
+
+    let home = crate::config::app_dir();
+    let root = home.join("game");
+    game_fixture(&root);
+    let game = Game::detect(root.to_str().unwrap()).unwrap();
+    let cfg: crate::config::Settings = serde_json::from_value(json!({
+        "source_language": "Japanese",
+        "target_language": "English",
+        "translation_mode": "load_time",
+        "working_copy": "thin",
+    }))
+    .unwrap();
+    let mut log = |_: &str| {};
+
+    let mut cache = TranslationCache::for_game(&game.path, "Japanese", "English").unwrap();
+    cache.put(FIRST, "Welcome to the village.");
+    cache.put(ITEM, "Herb");
+    cache.flush().unwrap();
+    drop(cache);
+
+    let copy = crate::flow::inject_game(
+        &game,
+        &cfg,
+        "Japanese",
+        "English",
+        false,
+        &mut log,
+        &Default::default(),
+    )
+    .unwrap()
+    .workdir;
+    let place = Place::new(&game, "Japanese", "English");
+    let path = place.existing().expect("translation file written");
+    let seen_json = crate::observe::coverage_dir(&game.path, "Japanese", "English")
+        .unwrap()
+        .join(crate::autofix::seen::FILE_NAME);
+
+    // ---- 1. During play: seen-list changes do not touch the translation file;
+    //         publishing a live answer writes it with the current seen list ----
+    let before_bytes = fs::read(&path).unwrap();
+    let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut session = Session::resume(&game, &copy, ("Japanese", "English"), true, &mut log);
+    for i in 0..25 {
+        session.seen.add(&[item(&format!("未訳の行{i}"))]).unwrap();
+    }
+    session
+        .seen
+        .settle(&["未訳の行0".into()], &["未訳の行1".into()])
+        .unwrap();
+    session.seen.remove(&["未訳の行2".into()]).unwrap();
+    session
+        .seen
+        .set_stretch(Some(Stretch { done: 4, total: 27 }))
+        .unwrap();
+    session.seen.flush();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before_bytes,
+        "seen-list updates during play must not rewrite the translation file"
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        before_mtime,
+        "seen-list updates during play must not change translation file mtime"
+    );
+    assert!(seen_json.is_file(), "seen-list updates go to seen.json");
+
+    // Publish a live answer: the translation file is written anyway, and gets
+    // the current seen list + stretch in the same write.
+    let mut cache = TranslationCache::for_game(&game.path, "Japanese", "English").unwrap();
+    cache.put(ITEM_HELP, "Restores health.");
+    cache.flush().unwrap();
+    let scan_cfg = crate::flow::scan_cfg(&cfg, &game).unwrap();
+    let assets = game.assets();
+    let ex = crate::extract::extract(&game, scan_cfg.as_ref(), assets.as_ref()).unwrap();
+    let answered: BTreeSet<&str> = [ITEM_HELP].into();
+    let rows = vec![json!({"v": 1, "exact": [SECOND, "The door is north."]})];
+    publish_live(&game, &cfg, &copy, &ex, &cache, &answered, &rows, &mut log).unwrap();
+    drop(cache);
+
+    let after_live = read(&path).unwrap();
+    assert_ne!(fs::read(&path).unwrap(), before_bytes);
+    assert_eq!(
+        after_live["live"]["drawn"],
+        json!([{"v": 1, "exact": [SECOND, "The door is north."]}])
+    );
+    let live_seen = after_live["seen"].as_array().unwrap();
+    assert_eq!(live_seen.len(), 23, "25 added - 1 done - 1 removed");
+    assert_eq!(after_live["stretch"], json!({"done": 4, "total": 27}));
+    assert!(live_seen
+        .iter()
+        .any(|entry| entry["text"] == "未訳の行1" && entry["state"] == "failed"));
+
+    // Adding another seen line after live publish still does not rewrite it.
+    let after_live_bytes = fs::read(&path).unwrap();
+    let after_live_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    session.seen.add(&[item("追加の行")]).unwrap();
+    session.seen.flush();
+    assert_eq!(fs::read(&path).unwrap(), after_live_bytes);
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        after_live_mtime
+    );
+
+    // ---- 2. Simulated crash (no session end): next session resumes all lines ----
+    drop(session);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        after_live_bytes,
+        "dropping a session (crash) does not rewrite the translation file"
+    );
+    let (peek_count, peek_stretch) =
+        SeenList::peek(&game.path, "Japanese", "English", true).unwrap();
+    assert_eq!(peek_count, 24);
+    assert_eq!(peek_stretch, Stretch { done: 4, total: 28 });
+
+    let mut resumed = Session::resume(&game, &copy, ("Japanese", "English"), true, &mut log);
+    assert_eq!(resumed.seen.len(), 24);
+    assert!(resumed
+        .seen
+        .entries()
+        .iter()
+        .any(|entry| entry.text == "追加の行"));
+    assert_eq!(resumed.seen.stretch(), Some(Stretch { done: 4, total: 27 }));
+
+    // Also verify crash after emptying the seen list: settled lines do not resurrect.
+    resumed.seen.clear().unwrap();
+    resumed.seen.flush();
+    drop(resumed);
+    assert_eq!(
+        SeenList::peek(&game.path, "Japanese", "English", true)
+            .unwrap()
+            .0,
+        0
+    );
+    let resumed_empty = Session::resume(&game, &copy, ("Japanese", "English"), true, &mut log);
+    assert_eq!(resumed_empty.seen.len(), 0);
+    resumed_empty.end(false, &mut log);
+    assert!(!seen_json.exists());
+
+    // ---- 3. Session end and Inject produce byte-identical output to the old code ----
+    // Seed a Translate-queued `where` entry to verify it is preserved identically.
+    update(
+        &place,
+        || unreachable!(),
+        |json| {
+            json["seen"] =
+                json!([{"where": "data/Map001.json:/events/1", "state": "queued", "tries": 1}]);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    let baseline = fs::read(&path).unwrap();
+
+    // Part A: Session::end writes byte-identical translation file.
+    let mut session = Session::resume(&game, &copy, ("Japanese", "English"), true, &mut log);
+    session
+        .seen
+        .add(&[item("甲"), item("乙"), item("丙")])
+        .unwrap();
+    session.seen.settle(&["甲".into()], &["乙".into()]).unwrap();
+    session.seen.flush();
+    assert_eq!(fs::read(&path).unwrap(), baseline);
+    session.end(false, &mut log);
+    assert!(!seen_json.exists());
+    let from_session_end = fs::read(&path).unwrap();
+
+    // Reproduce the exact same state using TranslationFileStore::save directly
+    // (what the old code wrote) on the baseline file.
+    fs::write(&path, &baseline).unwrap();
+    let expected_record = SeenRecord {
+        entries: vec![
+            SeenEntry {
+                text: "乙".into(),
+                source: None,
+                runtime_only: false,
+                seen: true,
+                tries: 1,
+                shown: None,
+            },
+            SeenEntry {
+                text: "丙".into(),
+                source: None,
+                runtime_only: false,
+                seen: true,
+                tries: 0,
+                shown: None,
+            },
+        ],
+        stretch: Some(Stretch { done: 0, total: 0 }),
+    };
+    TranslationFileStore::for_game(&game.path, "Japanese", "English")
+        .save(&expected_record)
+        .unwrap();
+    let from_old_code = fs::read(&path).unwrap();
+    assert_eq!(
+        from_session_end, from_old_code,
+        "session end must write bytes identical to the old code"
+    );
+
+    // Part B: Inject (`rebuild`) with unsynced seen.json produces byte-identical output.
+    let mut crashed = SeenList::for_game(&game.path, "Japanese", "English", true).unwrap();
+    crashed.add(&[item("丁")]).unwrap();
+    crashed.flush();
+    drop(crashed);
+    assert_eq!(fs::read(&path).unwrap(), from_old_code);
+
+    crate::flow::inject_game(
+        &game,
+        &cfg,
+        "Japanese",
+        "English",
+        false,
+        &mut log,
+        &Default::default(),
+    )
+    .unwrap();
+    let from_inject_with_seen_json = fs::read(&path).unwrap();
+
+    // Compare against Inject when the same entries were already in the
+    // translation file and seen.json did not exist (old code path).
+    let _ = fs::remove_file(&seen_json);
+    crate::flow::inject_game(
+        &game,
+        &cfg,
+        "Japanese",
+        "English",
+        false,
+        &mut log,
+        &Default::default(),
+    )
+    .unwrap();
+    let from_inject_old_path = fs::read(&path).unwrap();
+    assert_eq!(
+        from_inject_with_seen_json, from_inject_old_path,
+        "Inject with deferred seen.json must write bytes identical to the old code"
+    );
+    let rebuilt_seen = read(&path).unwrap()["seen"].clone();
+    assert!(rebuilt_seen
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["text"] == "丁"));
 }

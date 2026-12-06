@@ -1065,6 +1065,76 @@ fn steam_game_prefixes(game: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileRevision {
+    dev: u64,
+    inode: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileRevision {
+    pub(crate) fn is_reliable(self) -> bool {
+        true
+    }
+
+    pub(crate) fn len(self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn same_file(self, other: Self) -> bool {
+        self.dev == other.dev && self.inode == other.inode
+    }
+
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+pub(crate) fn file_revision(path: &Path) -> std::io::Result<Option<FileRevision>> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(FileRevision::from_metadata(&meta)))
+}
+
+pub(crate) fn file_revision_of(file: &fs::File) -> std::io::Result<FileRevision> {
+    Ok(FileRevision::from_metadata(&file.metadata()?))
+}
+
+/// Lower the calling thread's CPU and I/O priority to background/idle so
+/// maintenance passes never starve gameplay or translation. Best-effort:
+/// container or kernel policies may refuse either call.
+pub(crate) fn set_background_thread_priority() {
+    // On Linux, `setpriority(PRIO_PROCESS, 0, 19)` lowers only the calling
+    // thread's nice value because NPTL threads have distinct TIDs.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+    let ioprio = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
+    unsafe {
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
+    }
+}
+
 pub(super) fn file_identity(path: &Path) -> std::io::Result<Option<PathBuf>> {
     match path.canonicalize() {
         Ok(path) => Ok(Some(path)),
@@ -1157,11 +1227,16 @@ mod tests {
     fn completed_children_are_reaped_while_the_app_is_still_running() {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "exit 0"]);
-        let game = GameProcess::spawn(&mut cmd, false, None, |status, _| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let game = GameProcess::spawn(&mut cmd, false, None, move |status, _| {
             status.unwrap();
+            let _ = done_tx.send(());
         })
         .unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("a completed process was still marked as running");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while game.is_running() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

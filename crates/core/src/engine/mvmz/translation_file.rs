@@ -58,7 +58,22 @@ pub(crate) fn rebuild(
         Err(error) if error.is::<crate::game_store::PortableSize>() => return Err(error),
         Err(_) => None,
     };
-    if let Some(previous) = previous {
+    let prev_has_entries = previous.as_ref().is_some_and(|prev| {
+        prev["seen"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry.get("text").is_some())
+    });
+    if let Some(record) = crate::autofix::seen::pending_file_record(
+        &game.path,
+        source,
+        target,
+        existing.as_deref(),
+        prev_has_entries,
+    )? {
+        apply_seen_record(&mut built, &record);
+    } else if let Some(previous) = previous {
         let carried: Vec<Value> = previous["seen"]
             .as_array()
             .into_iter()
@@ -150,6 +165,14 @@ fn affected_files(
 /// section, and so does a label with a new answer. `rows` (text fit's drawn
 /// rows: the screen as it is now) join the live section's `drawn`. Nothing
 /// in the working copy is written.
+#[cfg(test)]
+static WRITE_LIVE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn write_live_calls() -> usize {
+    WRITE_LIVE_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_live(
     game: &Game,
@@ -160,6 +183,8 @@ pub(crate) fn write_live(
     rows: &[Value],
     log: &mut dyn FnMut(&str),
 ) -> Result<LiveWritten> {
+    #[cfg(test)]
+    WRITE_LIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let files = affected_files(game, ex, answered);
     let mut ops_by_file = BTreeMap::new();
     let mut labels = loadtime::Labels::default();
@@ -207,6 +232,20 @@ pub(crate) fn write_live(
         let changed = written != LiveWritten::default();
         if changed {
             crate::game_store::check_live_section(&json["live"])?;
+            let has_entries = json["seen"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry.get("text").is_some());
+            if let Some(record) = crate::autofix::seen::pending_file_record(
+                &place.game,
+                &cache.source_lang,
+                &cache.target_lang,
+                place.existing().as_deref(),
+                has_entries,
+            )? {
+                apply_seen_record(json, &record);
+            }
         }
         Ok(changed)
     })?;
@@ -465,6 +504,10 @@ impl TranslationFileStore {
         }
     }
 
+    pub(crate) fn existing(&self) -> Option<PathBuf> {
+        self.place.existing()
+    }
+
     fn fresh(&self) -> Value {
         let game = self
             .place
@@ -484,6 +527,32 @@ fn entry_json(entry: &crate::autofix::seen::SeenEntry) -> Value {
     value["state"] = if entry.tries > 0 { "failed" } else { "queued" }.into();
     value["mapping"] = entry.mapping().into();
     value
+}
+
+fn apply_seen_record(json: &mut Value, record: &crate::autofix::seen::SeenRecord) -> bool {
+    let wanted: Vec<Value> = record.entries.iter().map(entry_json).collect();
+    let stretch = record
+        .stretch
+        .filter(|_| !record.entries.is_empty())
+        .map(|stretch| serde_json::to_value(stretch).unwrap_or(Value::Null));
+    let mut seen: Vec<Value> = json["seen"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("text").is_none())
+        .cloned()
+        .collect();
+    seen.extend(wanted);
+    let changed = json["seen"].as_array() != Some(&seen)
+        || json.get("stretch").filter(|value| !value.is_null()) != stretch.as_ref();
+    json["seen"] = Value::Array(seen);
+    match &stretch {
+        Some(stretch) => json["stretch"] = stretch.clone(),
+        None => {
+            json.as_object_mut().map(|object| object.remove("stretch"));
+        }
+    }
+    changed
 }
 
 impl crate::autofix::seen::SeenStore for TranslationFileStore {
@@ -508,34 +577,10 @@ impl crate::autofix::seen::SeenStore for TranslationFileStore {
         if record.entries.is_empty() && self.place.existing().is_none() {
             return Ok(());
         }
-        let wanted: Vec<Value> = record.entries.iter().map(entry_json).collect();
-        let stretch = record
-            .stretch
-            .filter(|_| !record.entries.is_empty())
-            .map(|stretch| serde_json::to_value(stretch).unwrap_or(Value::Null));
         update(
             &self.place,
             || self.fresh(),
-            |json| {
-                let mut seen: Vec<Value> = json["seen"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|entry| entry.get("text").is_none())
-                    .cloned()
-                    .collect();
-                seen.extend(wanted);
-                let changed = json["seen"].as_array() != Some(&seen)
-                    || json.get("stretch").filter(|value| !value.is_null()) != stretch.as_ref();
-                json["seen"] = Value::Array(seen);
-                match &stretch {
-                    Some(stretch) => json["stretch"] = stretch.clone(),
-                    None => {
-                        json.as_object_mut().map(|object| object.remove("stretch"));
-                    }
-                }
-                Ok(changed)
-            },
+            |json| Ok(apply_seen_record(json, record)),
         )?;
         Ok(())
     }

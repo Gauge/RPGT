@@ -14,7 +14,6 @@ use std::sync::Mutex;
 
 const FIRST: &str = "扉の鍵を探してください。";
 const SECOND: &str = "井戸の水は冷たかった。";
-const SLOW: Duration = Duration::from_millis(1_500);
 
 fn answer(text: &str) -> &str {
     match text {
@@ -91,12 +90,18 @@ fn reply_for(user: &str, lines: &[String]) -> String {
 #[test]
 #[ignore = "runs as a child with an isolated app home"]
 fn parallel_batch_child() {
+    use std::sync::Condvar;
+
     let started = Instant::now();
     let arrivals = Arc::new(Mutex::new(Vec::<(String, Duration)>::new()));
+    let quick_live = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow_released_after_quick = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut script = Script::default();
     script.chat(Reply::chat(r#"["uno","dos","tres","cuatro"]"#));
     script.chat(Reply::chat(r#"{"a":"ok"}"#));
     let seen = arrivals.clone();
+    let quick_live_server = quick_live.clone();
+    let slow_released_server = slow_released_after_quick.clone();
     script.respond(move |request| {
         let user = request.user();
         if user.starts_with("Reply with exactly: OK") {
@@ -108,15 +113,33 @@ fn parallel_batch_child() {
             return Reply::chat(&reply_for(user, &lines));
         }
         assert_eq!(lines.len(), 1, "one line per request: {user}");
-        let mut seen = seen.lock().unwrap();
-        seen.push((lines[0].clone(), started.elapsed()));
-        // The first request to arrive is the slow one.
-        let delay = if seen.len() == 1 {
-            SLOW
-        } else {
-            Duration::ZERO
+        let is_slow = {
+            let mut seen = seen.lock().unwrap();
+            seen.push((lines[0].clone(), started.elapsed()));
+            // The first request to arrive is held until the watcher sees the
+            // second request's live row on disk.
+            seen.len() == 1
         };
-        Reply::chat(&reply_for(user, &lines)).delay(delay)
+        let reply = Reply::chat(&reply_for(user, &lines));
+        if is_slow {
+            let quick_live_reply = quick_live_server.clone();
+            let slow_released_reply = slow_released_server.clone();
+            reply.wait(move || {
+                let (lock, cv) = &*quick_live_reply;
+                let mut live = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !*live {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, _) = cv.wait_timeout(live, left).unwrap();
+                    live = guard;
+                }
+                slow_released_reply.store(*live, std::sync::atomic::Ordering::SeqCst);
+            })
+        } else {
+            reply
+        }
     });
     let server = script.start();
     let home = config::app_dir();
@@ -150,11 +173,18 @@ fn parallel_batch_child() {
     )
     .unwrap();
 
-    // Note when each line's live row first appears.
+    // Note when each line's live row first appears, and release the slow
+    // request once the quick request's row is on disk.
     let shown = Arc::new(Mutex::new(HashMap::<String, Duration>::new()));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
-        let (shown, done, copy) = (shown.clone(), done.clone(), copy.clone());
+        let (shown, done, copy, arrivals, quick_live) = (
+            shown.clone(),
+            done.clone(),
+            copy.clone(),
+            arrivals.clone(),
+            quick_live.clone(),
+        );
         std::thread::spawn(move || {
             loop {
                 // Read once more after the batch returns, so a row written
@@ -165,6 +195,8 @@ fn parallel_batch_child() {
                     crate::game_store::LIVE_TABLE,
                 ))
                 .unwrap_or_default();
+                let mut seen_quick = false;
+                let quick_text = arrivals.lock().unwrap().get(1).map(|(t, _)| t.clone());
                 for row in rows
                     .lines()
                     .filter_map(|row| serde_json::from_str::<Value>(row).ok())
@@ -175,7 +207,15 @@ fn parallel_batch_child() {
                             .unwrap()
                             .entry(source.to_owned())
                             .or_insert_with(|| started.elapsed());
+                        if quick_text.as_deref() == Some(source) {
+                            seen_quick = true;
+                        }
                     }
+                }
+                if seen_quick {
+                    let (lock, cv) = &*quick_live;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
                 }
                 if finished {
                     break;
@@ -208,6 +248,11 @@ fn parallel_batch_child() {
     )
     .unwrap();
     done.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let (lock, cv) = &*quick_live;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
     watcher.join().unwrap();
     server.finish();
 
@@ -216,21 +261,16 @@ fn parallel_batch_child() {
     assert_eq!(result.slots, 2, "both requests were in flight at once");
     let arrivals = arrivals.lock().unwrap().clone();
     assert_eq!(arrivals.len(), 2, "{arrivals:?}");
-    let (slow, slow_sent) = arrivals[0].clone();
-    let (quick, quick_sent) = arrivals[1].clone();
-    assert!(
-        quick_sent < slow_sent + SLOW / 2,
-        "the second request went out while the first was generating: {arrivals:?}"
-    );
+    let (slow, _) = arrivals[0].clone();
+    let (quick, _) = arrivals[1].clone();
     let shown = shown.lock().unwrap().clone();
-    eprintln!("arrivals {arrivals:?}, rows shown {shown:?}");
-    let (quick_shown, slow_shown) = (shown[&quick], shown[&slow]);
-    // The property is ordering against the slow answer, not a fixed margin:
-    // on a busy machine every timestamp shifts, but the quick row must still
-    // be live before the server has even sent the slow reply.
     assert!(
-        quick_shown < slow_sent + SLOW && quick_shown < slow_shown,
-        "the quick request's row went live before the slow one answered: \
-         {shown:?}, slow request arrived at {slow_sent:?}"
+        slow_released_after_quick.load(std::sync::atomic::Ordering::SeqCst),
+        "the quick request's row went live before the slow one answered: {shown:?}"
+    );
+    let (quick_shown, slow_shown) = (shown[&quick], shown[&slow]);
+    assert!(
+        quick_shown < slow_shown,
+        "the quick request's row went live before the slow one answered: {shown:?}"
     );
 }

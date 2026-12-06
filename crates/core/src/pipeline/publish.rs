@@ -17,7 +17,7 @@ use crate::lang::selection::{target_language, SOURCE_NOT_DETECTED};
 use crate::llm::ServiceRefusal;
 use crate::workdir;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn activity_locations<'a>(ex: &'a Extraction<'_>) -> HashMap<&'a str, Vec<Location>> {
@@ -167,6 +167,18 @@ impl<'a> Locations<'a> {
     }
 }
 
+/// What `Live::batch` already published during a translation run, so Auto fix's
+/// final publish step only writes rows not yet sent to the game.
+#[derive(Default)]
+pub(crate) struct LivePublished {
+    /// Sources published by `Live::batch`, mapped to the answer text published.
+    pub sources: HashMap<String, String>,
+    /// Serialized drawn rows published by `Live::batch`.
+    pub rows: HashSet<String>,
+    /// Whether any `Live::batch` call saw live updates paused.
+    pub paused: bool,
+}
+
 pub(crate) struct Live<'a> {
     pub game: &'a Game,
     pub cfg: &'a Settings,
@@ -233,6 +245,7 @@ impl Live<'_> {
         &self,
         cache: &TranslationCache,
         live_answers: &[(&str, String)],
+        published: &mut LivePublished,
         log: &mut dyn FnMut(&str),
     ) -> anyhow::Result<()> {
         // Flush merges concurrent cache updates. Only show answers that
@@ -245,12 +258,26 @@ impl Live<'_> {
                     .is_some_and(|(saved, _)| saved == answer)
             })
             .collect();
+        if kept.is_empty() {
+            return Ok(());
+        }
         let live_rows: Vec<_> = kept
             .iter()
             .flat_map(|(source, answer)| textfit::live_rows(source, answer))
             .collect();
         let answered = kept.iter().map(|(source, _)| *source).collect();
-        self.run(cache, &answered, &live_rows, log)?;
+        if self.run(cache, &answered, &live_rows, log)? {
+            for (source, answer) in kept {
+                published
+                    .sources
+                    .insert((*source).to_owned(), answer.clone());
+            }
+            for row in &live_rows {
+                published.rows.insert(row.to_string());
+            }
+        } else {
+            published.paused = true;
+        }
         Ok(())
     }
 }
@@ -448,10 +475,17 @@ impl Batch<'_> {
         if let Some(answered) = answered {
             answered(cache);
         }
-        if flush.publish_scene && !flush.scene_edits.is_empty() {
+        let flush_cache =
+            flush.checkpoint || flush.title.is_some() || !published.live_answers.is_empty();
+        if flush_cache && flush.publish_scene && !flush.scene_edits.is_empty() {
             published.translated += checkpoint(game, cache, flush.scene_edits, log)?;
-        } else if flush.checkpoint || flush.title.is_some() || !published.live_answers.is_empty() {
-            cache.flush()?;
+        } else {
+            if flush_cache {
+                cache.flush()?;
+            }
+            if flush.publish_scene && !flush.scene_edits.is_empty() {
+                published.translated += publish_scene_edits(game, cache, flush.scene_edits, log)?;
+            }
         }
         // Only an answer that passed the checks and survived the flush is shown.
         published.title = flush.title.and_then(|title| {
@@ -462,13 +496,12 @@ impl Batch<'_> {
     }
 }
 
-pub(super) fn checkpoint(
+fn publish_scene_edits(
     game: &Game,
     cache: &mut TranslationCache,
     pending: &mut BTreeMap<String, SceneEdit>,
     log: &mut dyn FnMut(&str),
 ) -> anyhow::Result<usize> {
-    cache.flush()?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -480,6 +513,16 @@ pub(super) fn checkpoint(
         log("Some character lines changed while Translate was running. Reopen the editor to see the saved answers.");
     }
     Ok(accepted)
+}
+
+pub(super) fn checkpoint(
+    game: &Game,
+    cache: &mut TranslationCache,
+    pending: &mut BTreeMap<String, SceneEdit>,
+    log: &mut dyn FnMut(&str),
+) -> anyhow::Result<usize> {
+    cache.flush()?;
+    publish_scene_edits(game, cache, pending, log)
 }
 
 /// What an inject did.
@@ -506,15 +549,48 @@ pub fn inject_game_with_mode(
     log: &mut dyn FnMut(&str),
     ctl: &crate::pipeline::Ctl,
 ) -> anyhow::Result<InjectReport> {
+    inject_game_with_reuse(g, cfg, src, tgt, mode, None, None, log, ctl)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_game_with_reuse(
+    g: &Game,
+    cfg: &Settings,
+    src: &str,
+    tgt: &str,
+    mode: workdir::CopyMode,
+    unity_shipped: Option<std::sync::Arc<crate::engine::unity::shipped::Snapshot>>,
+    reuse: Option<&crate::pipeline::ReusableScan>,
+    log: &mut dyn FnMut(&str),
+    ctl: &crate::pipeline::Ctl,
+) -> anyhow::Result<InjectReport> {
+    let _snapshot = crate::engine::snapshot::enter_for_game(g);
     let t0 = std::time::Instant::now();
-    ctl.stage("scanning");
-    let scfg = scan_cfg(cfg, g)?;
-    let assets = g.assets();
-    let ex = (super::scan::Scan { game: g, ctl })
-        .read(scfg.as_ref(), assets.as_ref())
-        .inspect_err(|error| {
-            crate::activity::game_problem(g, error, "ending injection before copying")
-        })?;
+    let owned_assets;
+    let owned_ex;
+    let ex: &crate::extract::Extraction<'_> = match reuse {
+        Some(reused) => &reused.extraction,
+        None => {
+            ctl.stage("scanning");
+            let scfg = match &unity_shipped {
+                Some(snapshot) if g.engine == crate::engine::EngineKind::Unity => {
+                    Box::new(crate::engine::unity::Scan::from_snapshot(
+                        g,
+                        cfg,
+                        std::sync::Arc::clone(snapshot),
+                    )?) as Box<dyn crate::engine::ScanCfg>
+                }
+                _ => scan_cfg(cfg, g)?,
+            };
+            owned_assets = g.assets();
+            owned_ex = (super::scan::Scan { game: g, ctl })
+                .read(scfg.as_ref(), owned_assets.as_ref())
+                .inspect_err(|error| {
+                    crate::activity::game_problem(g, error, "ending injection before copying")
+                })?;
+            &owned_ex
+        }
+    };
     anyhow::ensure!(
         !src.is_empty() || ex.unique.is_empty(),
         "{SOURCE_NOT_DETECTED}"
@@ -552,24 +628,12 @@ pub fn inject_game_with_mode(
     let game_mode = crate::game_mode::mode(cfg, g);
     let load_time = game_mode.uses_file();
     let mut visited = std::collections::BTreeSet::new();
-    // A game copy gets the translation file too, the shareable translation
-    // in both modes: the injector runs once into memory to build it.
-    let copy_file = match &cache {
-        Some(cache) if !load_time && g.engine.caps().load_time => Some(
-            crate::engine::mvmz::data::capture_data_files(|| {
-                workdir::apply_with_progress(g, &ex, cache, &wd, src, tgt, &mut |_| {}, None)
-            })
-            .inspect_err(|error| crate::activity::game_problem(g, error, "stopping injection"))?
-            .1,
-        ),
-        _ => None,
-    };
     let ((changed, applied_script), captured) = if let Some(cache) = &cache {
         let log = &mut *log;
         let mut run = || {
             workdir::apply_with_progress(
                 g,
-                &ex,
+                ex,
                 cache,
                 &wd,
                 src,
@@ -584,6 +648,11 @@ pub fn inject_game_with_mode(
         };
         if load_time {
             crate::engine::mvmz::data::capture_data_files(run)
+        } else if g.engine.caps().load_time {
+            // Copy mode writes the files and captures the translated values in
+            // the same pass so the shareable translation file needs no second
+            // apply_with_progress walk.
+            crate::engine::mvmz::data::capture_and_write_data_files(run)
         } else {
             run().map(|applied| (applied, Default::default()))
         }
@@ -609,41 +678,63 @@ pub fn inject_game_with_mode(
     ctl.stage("overflow control");
     let mut notice = None;
     if let Some(runtime) = runtime {
-        let note = runtime.install_text_fit(g, &wd, cfg, tgt, Some((cache.as_ref(), &ex)))?;
+        let reused_lookahead = reuse.and_then(|r| {
+            (r.lookahead_pair
+                .as_ref()
+                .map(|(s, t)| (s.as_str(), t.as_str()))
+                == Some((src, tgt)))
+            .then_some(&r.lookahead)
+        });
+        let note = runtime.install_text_fit(
+            g,
+            &wd,
+            cfg,
+            tgt,
+            Some(crate::engine::TextFitInput {
+                cache: cache.as_ref(),
+                extraction: ex,
+                lookahead: reused_lookahead,
+            }),
+        )?;
         log(&format!("  {note}"));
         runtime.install_boot_guard(g, &wd)?;
         if !load_time {
             runtime.uninstall_translation(g, &wd)?;
         }
-        let (captured, install_mode) = if load_time {
-            (Some(&captured), Some(game_mode))
-        } else {
-            (copy_file.as_ref(), None)
-        };
-        if let (Some(cache), Some(captured)) = (&cache, captured) {
-            let translation = crate::engine::RuntimeTranslation {
-                extraction: &ex,
-                cache,
-                captured,
-            };
-            notice = runtime.write_translation(g, &wd, translation, install_mode, log)?;
+        let install_mode = load_time.then_some(game_mode);
+        if let Some(cache) = &cache {
+            if load_time || g.engine.caps().load_time {
+                let translation = crate::engine::RuntimeTranslation {
+                    extraction: ex,
+                    cache,
+                    captured: &captured,
+                };
+                notice = runtime.write_translation(g, &wd, translation, install_mode, log)?;
+            }
         }
     } else if let Some(note) = crate::engine::data_for(g).inject_wrap_note(g) {
         log(&format!("  {note}"));
     }
     if g.engine == crate::engine::EngineKind::Unity && !ex.unique.is_empty() {
         ctl.stage("Writing Unity translations");
-        crate::engine::unity::session::publish(g, &wd, cfg, src, tgt, log)?;
+        match &unity_shipped {
+            Some(snapshot) => {
+                crate::engine::unity::shipped::with_in_memory_snapshot(&g.path, snapshot, || {
+                    crate::engine::unity::session::publish(g, &wd, cfg, src, tgt, log)
+                })?
+            }
+            None => crate::engine::unity::session::publish(g, &wd, cfg, src, tgt, log)?,
+        }
     }
     let applied: usize = changed.values().sum();
     let location_flags = cache
         .as_ref()
-        .map(|cache| crate::pipeline::assess_game_locations(g, cache, &ex))
+        .map(|cache| crate::pipeline::assess_game_locations(g, cache, ex))
         .transpose()?
         .unwrap_or_default();
     let names = cache
         .as_ref()
-        .map(|cache| crate::characters::name_box_translations(g, cache, &ex))
+        .map(|cache| crate::characters::name_box_translations(g, cache, ex))
         .transpose()?
         .unwrap_or_default();
     let untranslated = ex
@@ -810,5 +901,89 @@ mod tests {
             (progress.done, progress.processed, progress.translated),
             (1, 3, 1)
         );
+    }
+
+    #[test]
+    fn publishing_scene_edits_does_not_rewrite_shared_cache() {
+        let home = TestHome::new();
+        let game = Game {
+            path: home.path().to_path_buf(),
+            engine: crate::engine::EngineKind::Mz,
+            exe: None,
+            title: String::new(),
+            js_base: "js".into(),
+            data_base: "data".into(),
+        };
+        let cache_path = home.path().join("cache.json");
+        let mut cache = TranslationCache::at(cache_path.clone(), "Japanese", "English").unwrap();
+        let assets = game.assets();
+        let ex = Extraction::new(assets.as_ref());
+        let lookahead = BTreeSet::new();
+        let locations = Locations::new(None, &ex, None, &lookahead);
+        let shared_line = "扉を開けた。";
+        let batch = SceneBatch::unlocated(vec![shared_line.into()], None, false);
+        let checked = VerifiedBatch {
+            answers: vec![(
+                CheckedAnswer::Translated("The door opened.".into()),
+                false,
+                0,
+            )],
+            first_reply_code_lines: 0,
+            first_reply_code_ok: 0,
+            shift: Default::default(),
+        };
+        let mut pending = BTreeMap::from([(
+            "scene-loc".to_owned(),
+            SceneEdit {
+                expected: None,
+                value: Override {
+                    source: crate::rpgmaker::text_key("別の行。"),
+                    entry: Entry::new(
+                        "Another line.",
+                        Provenance::new(Pass::Improved, None, false),
+                    ),
+                },
+            },
+        )]);
+        let published = Batch {
+            game: &game,
+            activity_game: None,
+            locations: &locations,
+            location_flags: &HashMap::new(),
+            model: "fixture",
+            started_at: "",
+            scope: Scope::Translate {
+                again: false,
+                limit: None,
+            },
+            live: false,
+            answered: None,
+        }
+        .run(
+            &batch,
+            checked,
+            &mut cache,
+            Flush {
+                checkpoint: false,
+                title: None,
+                scene_edits: &mut pending,
+                publish_scene: true,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(pending.is_empty(), "scene edit should be published");
+        assert_eq!(published.translated, 2);
+        assert_eq!(
+            crate::cache::body_write_count(&cache_path),
+            0,
+            "publishing scene edits alone must not rewrite the shared cache"
+        );
+        assert_eq!(
+            cache.location_entry("scene-loc", "別の行。").unwrap().t,
+            "Another line."
+        );
+        assert_eq!(cache.get(shared_line), Some("The door opened."));
     }
 }

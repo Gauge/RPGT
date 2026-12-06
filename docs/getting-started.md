@@ -192,8 +192,7 @@ scans or opens that game, it takes the file in: its lines go into the cache
 (Activity says *"Translation file found beside the game: N lines taken in"*),
 and any line you edited or reviewed yourself is kept.
 
-Older `.rpgmrt` packs can still be read with `rpgt pack import` for one
-more release. See [The translation file](translation-file.md).
+See [The translation file](translation-file.md).
 
 ## If something goes wrong
 

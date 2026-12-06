@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn plamo_estimates_use_the_measured_laptop_at_eight_slots() {
+    fn plamo_estimates_use_the_measured_laptop_rates() {
         let hardware = Hardware::preview("laptop");
         let rows = ranked_models(
             Some(&LanguagePair::parse("ja:en").unwrap()),
@@ -838,7 +838,7 @@ mod tests {
         )
         .unwrap();
         for (id, expected) in [
-            ("plamo-3-translate-0-8b", "~1206/min"),
+            ("plamo-3-translate-0-8b", "~1862/min"),
             ("plamo-3-translate-2b", "~441/min"),
         ] {
             let speed = rows

@@ -88,6 +88,7 @@ fn sample_end_to_end() {
     let mut watch = crate::observe::start_session(
         &crate::game_store::copy_path(copy.as_ref(), crate::observe::FEED_FILE),
         &dir,
+        &cfg,
         "Japanese",
         "English",
         crate::observe::DEFAULT_PORT,

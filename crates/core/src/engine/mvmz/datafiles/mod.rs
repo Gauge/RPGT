@@ -4,7 +4,7 @@ mod csv;
 mod message;
 mod shift_jis;
 
-use super::{data, layout, plugins_meta, scan::ScanCfg};
+use super::{data, plugins_meta, scan::ScanCfg};
 use crate::{
     cache::TranslationCache,
     detect::Game,
@@ -158,7 +158,7 @@ pub(super) fn loaded_files(game: &Game) -> BTreeSet<String> {
 
 fn discover(
     game: &Game,
-    plugins: &[(Value, Option<plugins_meta::Plugin>)],
+    plugins: &[(Value, Option<std::sync::Arc<plugins_meta::Plugin>>)],
 ) -> BTreeMap<String, Input> {
     let mut inputs: BTreeMap<String, Input> = BTreeMap::new();
     for (entry, plugin) in plugins {
@@ -247,20 +247,10 @@ fn active_cell(row: &[Cell], column: usize) -> Option<(usize, &Cell)> {
         .or_else(|| row.get(1).map(|cell| (1, cell)))
 }
 
-fn plugin_entries(game: &Game) -> Vec<(Value, Option<plugins_meta::Plugin>)> {
-    let js = layout::js_path(game, "");
-    super::plugins::read(game)
-        .into_iter()
-        .flatten()
-        .map(|entry| {
-            let plugin = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|_| plugins_meta::enabled(&entry))
-                .and_then(|name| plugins_meta::Plugin::load(&js, name));
-            (entry, plugin)
-        })
-        .collect()
+fn plugin_entries(
+    game: &Game,
+) -> std::sync::Arc<Vec<(Value, Option<std::sync::Arc<plugins_meta::Plugin>>)>> {
+    super::scan::load_plugins(game)
 }
 
 fn indices(path: &[Seg]) -> Option<(usize, usize, usize)> {

@@ -141,3 +141,22 @@ game-sections-short-thousands = { $value }k
 game-sections-queued = 待機中 { $formatted }
 game-sections-failed = 失敗 { $formatted }
 game-sections-queued-and-failed = 待機中 { $queued_formatted } · 失敗 { $failed_formatted }
+
+# Update notice and settings
+update-available-title = RPGT { $version } が利用可能です
+update-available-subtitle = 現在のバージョン: { $current }
+update-action-install = インストール
+update-action-later = 後で
+update-action-whats-new = 更新内容
+update-downloading-title = RPGT { $version } をダウンロード中…
+update-downloading-progress = { $received } / { $total } MB
+update-downloading-progress-unknown = { $received } MB
+update-ready-title = RPGT { $version } の準備ができました
+update-ready-subtitle = 再起動して完了します。ゲーム、設定、翻訳はそのまま残ります。
+update-ready-subtitle-busy = 再起動して完了します。
+update-action-restart-now = 今すぐ再起動
+update-action-on-next-start = 次回起動時
+update-busy-tooltip = 実行中のゲームと翻訳を先に終了または停止してください
+update-cant-self-update-subtitle = この場所では RPGT のフォルダーを更新できません。
+update-action-open-download-page = ダウンロードページを開く
+settings-updates-check = 起動時に更新を確認

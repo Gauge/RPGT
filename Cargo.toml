@@ -4,7 +4,7 @@ default-members = [".", "crates/core", "crates/gui"]
 resolver = "2"
 
 [workspace.package]
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Gauge/RPGT"
@@ -100,11 +100,6 @@ required-features = ["full-tests"]
 [[test]]
 # Scans every engine layout, including the refused old engines.
 name = "engine_layouts"
-required-features = ["full-tests"]
-
-[[test]]
-# Packs translated games end to end.
-name = "pack_e2e"
 required-features = ["full-tests"]
 
 [[test]]

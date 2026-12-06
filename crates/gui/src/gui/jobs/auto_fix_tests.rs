@@ -39,6 +39,7 @@ impl Fixture {
         let session = observe::start_session(
             &feed,
             &self.copy.join("test-coverage"),
+            &Settings::default(),
             "Japanese",
             "English",
             0,
@@ -225,5 +226,145 @@ fn closing_the_game_still_ends_watching() {
     );
     assert!(app.watch.is_none());
     assert!(app.running.is_empty());
+    settle(&mut app);
+}
+
+#[test]
+fn prewarm_starts_when_play_is_pressed_and_respects_translate_turn() {
+    let home = crate::test_home::TestHome::new();
+    let library = home.path().join("library");
+    let game = library.join("PrewarmTurnFixture");
+    std::fs::create_dir_all(game.join("data")).unwrap();
+    std::fs::create_dir_all(game.join("js")).unwrap();
+    std::fs::write(game.join("js/rmmz_core.js"), "// synthetic MZ").unwrap();
+    std::fs::write(game.join("data/System.json"), "{}").unwrap();
+    let mut entries = crate::library::list_dir(&library);
+    entries[0].source = Some("Japanese".into());
+    entries[0].progress = Some(crate::library::Progress {
+        total: 1,
+        translated: 1,
+        ..Default::default()
+    });
+    let mut app = App {
+        cfg: Settings::from_iter([(
+            "translator".into(),
+            config::Translator::Managed("index-translate-2b").setting(),
+        )]),
+        entries,
+        selected: Some(0),
+        source: "Japanese".into(),
+        target: "English".into(),
+        ..App::default()
+    };
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    app.prewarm_hook = Some(std::sync::Arc::new(move || {
+        let _ = started_tx.send(());
+    }));
+
+    // Hold the translator turn to prove prewarm waits for Translate (never two servers).
+    let held = app.translate_guests.clone();
+    let guard = held.lock_turn();
+    app.play_selected();
+    assert!(
+        started_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "prewarm must wait while translate_turn is held"
+    );
+    drop(guard);
+    assert!(
+        started_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "prewarm must start as soon as translate_turn is released"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn prewarm_starts_before_observe_start_session_returns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = crate::test_home::TestHome::new();
+    let root = home.path();
+    let library = root.join("library");
+    let game = library.join("PrewarmFixture");
+    std::fs::create_dir_all(game.join("data")).unwrap();
+    std::fs::create_dir_all(game.join("js")).unwrap();
+    std::fs::write(game.join("js/rmmz_core.js"), "// MZ").unwrap();
+    std::fs::write(game.join("js/plugins.js"), "var $plugins = [];").unwrap();
+    std::fs::write(
+        game.join("Game.exe"),
+        include_bytes!("../../../../../tests/fixtures/windows_program.bin"),
+    )
+    .unwrap();
+    std::fs::write(game.join("data/System.json"), r#"{"gameTitle":"テスト"}"#).unwrap();
+    let proton = root.join("Proton-Harness");
+    std::fs::create_dir_all(&proton).unwrap();
+    let launcher = proton.join("proton");
+    std::fs::write(&launcher, "#!/bin/sh\nsleep 5\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (prewarm_tx, prewarm_rx) = std::sync::mpsc::channel();
+    let prewarm_rx = std::sync::Arc::new(std::sync::Mutex::new(prewarm_rx));
+    let scan_saw_prewarm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scan_saw_flag = scan_saw_prewarm.clone();
+
+    let mut entries = crate::library::list_dir(&library);
+    entries[0].source = Some("Japanese".into());
+    entries[0].progress = Some(crate::library::Progress {
+        total: 1,
+        translated: 1,
+        ..Default::default()
+    });
+
+    let mut app = App {
+        cfg: Settings::from_iter([
+            ("library_paths".into(), serde_json::json!([library])),
+            (
+                "translator".into(),
+                config::Translator::Managed("index-translate-2b").setting(),
+            ),
+        ]),
+        entries,
+        selected: Some(0),
+        source: "Japanese".into(),
+        target: "English".into(),
+        proton: proton.display().to_string(),
+        monitor: true,
+        prewarm_hook: Some(std::sync::Arc::new(move || {
+            let _ = prewarm_tx.send(());
+        })),
+        // Blocks right before observe::start_session until prewarm has started.
+        // Without overlapping prewarm with play start, prewarm only triggers
+        // after start_session returns, so this wait times out and fails.
+        scan_gate: Some(std::sync::Arc::new(move || {
+            let ok = prewarm_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .is_ok();
+            scan_saw_flag.store(ok, std::sync::atomic::Ordering::SeqCst);
+        })),
+        ..App::default()
+    };
+
+    app.play_selected();
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while app.watch.is_none() {
+        app.pump(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "launch did not finish: {:?}",
+            app.error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        scan_saw_prewarm.load(std::sync::atomic::Ordering::SeqCst),
+        "Self Host prewarm must start before observe::start_session returns"
+    );
+    app.stop_watch();
+    for running in app.running.drain(..) {
+        running.process.stop();
+    }
     settle(&mut app);
 }

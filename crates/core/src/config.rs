@@ -178,6 +178,7 @@ fn default_values() -> Map<String, Value> {
         "library_paths": crate::library::default_library().into_iter().collect::<Vec<_>>(),
         "measure_coverage": true,
         "auto_fix_default": true,
+        "check_for_updates": true,
         "keep_activity_log": true,
         "activity_keep_days": 30,
         "activity_keep_mb": 200,

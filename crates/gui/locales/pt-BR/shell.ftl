@@ -146,3 +146,22 @@ game-sections-short-thousands = { $value } mil
 game-sections-queued = { $formatted } na fila
 game-sections-failed = { $formatted } com falha
 game-sections-queued-and-failed = { $queued_formatted } na fila · { $failed_formatted } com falha
+
+# Update notice and settings
+update-available-title = RPGT { $version } está disponível
+update-available-subtitle = Você tem { $current }
+update-action-install = Instalar
+update-action-later = Depois
+update-action-whats-new = Novidades
+update-downloading-title = Baixando RPGT { $version }…
+update-downloading-progress = { $received } de { $total } MB
+update-downloading-progress-unknown = { $received } MB
+update-ready-title = RPGT { $version } está pronto
+update-ready-subtitle = Reinicie para concluir. Seus jogos, configurações e traduções permanecem como estão.
+update-ready-subtitle-busy = Reinicie para concluir.
+update-action-restart-now = Reiniciar agora
+update-action-on-next-start = Na próxima inicialização
+update-busy-tooltip = Conclua ou pare o jogo e a tradução em andamento primeiro
+update-cant-self-update-subtitle = O RPGT não pode atualizar sua própria pasta aqui.
+update-action-open-download-page = Abrir página de download
+settings-updates-check = Verificar atualizações ao iniciar

@@ -7,6 +7,41 @@ and the patch number goes up for a fixes-only build. The app shows the
 version and the commit it was built from (`rpgmrt --version`, and the status
 bar).
 
+## Unreleased
+
+## 5.0.0 — 2026-12-06
+
+Faster translation while you play: Auto fix keeps up, more lines per minute, and less waiting from Play to the first translation. RPGT now also tells you when a new release is out. Translation packs are removed, so this is a new major version.
+
+### Added
+- **Update notice.** At start-up RPGT checks for a newer release. If one exists, a small notice appears in the bottom-right corner. Install downloads it, checks it against the release's checksums, and finishes on restart; your games, settings and translations are not touched. If the new version fails to start, the old one comes back. Turn it off with **Check for updates at start-up** in Settings; when it is off, RPGT makes no update requests.
+
+### Changed
+- **PLaMo 3 Translate 0.8B is faster on NVIDIA GPUs:** Self Host now runs it with up to 24 lines at once instead of 8, with the same video memory and the same translation quality in our tests. The slots share one memory pool, so a very long line can still be translated, including some longer than before. Measured on an 8 GB laptop GPU: about 1,860 lines per minute instead of 1,200 on the test set.
+
+### Fixed
+- **Unity games answer sooner with an API translator:** RPGT no longer scans the PC's hardware before each live answer when the translator is an API endpoint, which never uses it. That scan took about 1 s, and up to 5 s on a busy PC.
+- **Old screen-monitor history shrinks:** history recorded before this version kept many identical copies of the same screen, and could reach gigabytes. RPGT now compacts finished sessions in the background at low priority, pausing while a game, Translate or Auto fix is running. It replaces a session only after checking that everything that reads it gets identical results, so no line seen on screen is lost. On the test laptop, 2.1 GB became 1.1 GB.
+- **Less disk writing during Translate:** Translate rewrote the whole translation cache about once a second, so a large game wrote its cache many times over. It now saves every 10 seconds, and still saves at once when you stop, switch models, a game line needs an answer, or the run ends. On a 3,449-line test game, disk writes fell from 55 MB to 5.8 MB.
+- **Self Host starts sooner:** each start re-read and checked the whole model file, which takes up to several seconds for larger models. A model that passed the check keeps a small record beside it, and is checked again in full only if the file or the catalogue entry changes. Starting Index-Translate 2B took 2.3 s and now takes 1.4 s.
+- **More lines per minute:** Self Host now uses all of its slots from the start instead of starting at one and dropping back when lines got longer. Lines that do not depend on an earlier line no longer wait behind it, retries use free slots, and connections to the local server are reused. Auto fix keeps the translator busy and sends longer queues in larger rounds, while a line you see on screen still goes first. Measured with a small local model: Translate about 20% faster, Auto fix about twice as many lines per minute.
+- **Auto fix keeps up during play:** in RPG Maker games, every Auto fix round re-read the game's whole screen-monitor history, which grows with each play session. On a game with a long history that took about 36 seconds per round, so only a few lines were translated per minute. The history is now read once per play session, and later rounds read only what was added since.
+- **First translation sooner after Play:** the Self Host model now starts loading as soon as Play is pressed, alongside launching and reading the game, instead of after. The first Auto fix round reuses the play-start scan instead of reading the game again, and the saved screen-monitor history is read in the background while the game starts. A line you have seen on screen is sent after 0.3 s instead of 2 s, and the game checks for new answers every 0.5 s instead of every 2.5 s. On a test game the time from Play to the first answer went from 6.8 s to 3.1 s.
+- **Smoother play with translation beside the game:** while you played, the list of lines waiting for Auto fix was saved into the translation file 10–40 times a minute, and the game reloaded the whole file each time even though no translation had changed. The list is now kept in RPGT's own data during play and written into the translation file only with new translations, when play ends, or at Inject. Nothing is lost if the game or RPGT closes unexpectedly.
+- **Faster Translate for RPG Maker MV, MZ and VX Ace:** Translate read and parsed each game data file and plugin 10–11 times per run. Each is now read once (within a fixed memory limit, and released before translating starts), map tile data is skipped when looking for text, the translated copy is written in a single pass, and name matching for the glossary is much faster. On a typical game the work before and after translating takes about a third of the time.
+- **Less waiting per line in Unity games:** each batch re-read the list of lines the game had shown, noted the game twice, checked GPU memory, and polled every 50 ms for its turn with the translator. The list now stays in memory, the repeated setup is gone, and a waiting line starts as soon as the translator is free.
+- **Unity Translate reads the game once:** when a Unity game ships translation tables, Translate read all of the game's assets twice, and then saved the text list to disk and read it back twice more. It now reads the assets once and keeps the list in memory for translating and writing the copy.
+- **Self Host starts faster:** on an NVIDIA GPU, a catalogue model was loaded twice at every start (once with one slot to measure memory, then again with all its slots). RPGT now works out the slot count from the model's recorded size before loading and loads it once. If memory turns out tight, it still falls back to one slot. On the test laptop, starting the 0.8B model went from about 4.5 s to 1.8 s.
+- **Shorter Auto fix rounds:** in RPG Maker games, Auto fix checked the model before every round, published each answer to the game twice, and rebuilt scenes, character names, the glossary and its progress table each round (and the table on every screen refresh). The model is now checked once per play session (again after a model change or a failed line), each answer is published once, and the rest is kept for the session. On a test game a round after the first went from 0.6 s to 0.16 s.
+- **Screen monitor writes far less:** it recorded the whole screen four times a second even when nothing changed, adding hundreds of megabytes of history per hour of play. It now records only changes, plus a check-in every 10 seconds (about 98% less on a still screen). The game's own play-time logs (`rpgmrt-loadtime.jsonl`, `rpgmrt-observe-diag.txt` and the per-game play issues list) now have size limits. Existing history is left as it is.
+- **Faster saving during play:** each translated line used to re-read the whole shared translation cache before saving it (about 0.3–0.45 s per line with a large cache). RPGT now keeps the cache in memory and reads the file again only when another program has changed it. Every line is still saved as soon as it is checked.
+- **Internal logs no longer grow without limit:** each file under `telemetry/` now starts over at 8 MiB and keeps one older copy (`<name>.1`). Cache lookups are no longer logged one by one; on one install that log had reached 688 MB.
+
+### Removed
+- **Translation packs:** `rpgt pack export` and `rpgt pack import` are gone, as announced. To share a translation, copy the game's translation file next to the other copy's `Game.exe`. Existing `.rpgmrt` files are left untouched, and each game's glossary and character names keep working.
+
+Test builds 4.1.0-rc.1 and 5.0.0-rc.1 led up to this release; their changes are all listed above.
+
 ## 4.0.0 — 2026-12-05
 
 A review of the whole interface: less on screen, shorter text, and the app in ten languages.

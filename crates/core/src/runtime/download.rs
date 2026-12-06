@@ -7,6 +7,24 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const RECEIPT_VERSION: u32 = 1;
+const RECEIPT_SUFFIX: &str = ".verified.json";
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerificationReceipt {
+    version: u32,
+    catalogue_id: String,
+    sha256: String,
+    revision: crate::platform::FileRevision,
+}
+
+#[cfg(test)]
+thread_local! {
+    static VERIFY_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VERIFY_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 struct SourceRange {
     offset: u64,
@@ -162,6 +180,7 @@ impl DownloadStore {
             &dir,
             Storage::Unity,
             entry,
+            None,
             range,
             |_| {
                 if stopped() {
@@ -233,6 +252,7 @@ impl DownloadStore {
                 dir,
                 storage,
                 entry.download.download(),
+                Some(entry.id.as_str()),
                 None,
                 progress,
                 Some(platform::free_space),
@@ -279,6 +299,7 @@ impl DownloadStore {
                 dir,
                 storage,
                 file.download(),
+                Some(entry.id.as_str()),
                 None,
                 |progress_file| {
                     progress(DownloadProgress {
@@ -409,13 +430,14 @@ impl DownloadStore {
     ) -> Result<VerifiedDownload> {
         let dir = managed_directory(&self.app_dir, storage)?;
         let _lock = lock(&dir.join(".downloads.lock"))?;
-        Self::download_in(&dir, storage, entry, None, progress, Some(free_space))
+        Self::download_in(&dir, storage, entry, None, None, progress, Some(free_space))
     }
 
     fn download_in(
         dir: &Path,
         storage: Storage,
         entry: Download,
+        catalogue_id: Option<&str>,
         range: Option<SourceRange>,
         mut progress: impl FnMut(DownloadProgress) -> ControlFlow<()>,
         free_space: Option<impl FnOnce(&Path) -> Result<u64>>,
@@ -432,7 +454,16 @@ impl DownloadStore {
         ensure!(source_end <= source.source_bytes, "invalid download range");
         let path = dir.join(entry.file_name);
         if let Some(file) = existing(&path)? {
-            verify_or_remove(&path, file, entry, &mut progress)?;
+            if let Some(catalogue_id) = catalogue_id {
+                if receipt_matches(dir, catalogue_id, entry, &file) {
+                    notify(&mut progress, entry.bytes, entry.bytes)?;
+                    return Ok(VerifiedDownload { path, storage });
+                }
+            }
+            let revision = verify_or_remove(&path, file, entry, &mut progress)?;
+            if let Some(catalogue_id) = catalogue_id {
+                write_receipt(dir, catalogue_id, entry, revision)?;
+            }
             return Ok(VerifiedDownload { path, storage });
         }
 
@@ -552,6 +583,14 @@ impl DownloadStore {
             &mut progress,
         )?;
         fs::rename(&partial, &path).with_context(|| format!("publishing {}", path.display()))?;
+        if let Some(catalogue_id) = catalogue_id {
+            // Capture identity after rename because rename updates ctime on Linux.
+            let published = platform::open_managed(&path, false, false)
+                .with_context(|| format!("opening published {}", path.display()))?;
+            let revision = crate::platform::file_revision_of(&published)
+                .with_context(|| format!("reading file identity for {}", path.display()))?;
+            write_receipt(dir, catalogue_id, entry, revision)?;
+        }
         Ok(VerifiedDownload { path, storage })
     }
 
@@ -565,18 +604,73 @@ impl DownloadStore {
         for file in entry.files() {
             platform::remove_file_in(&dir, &file.file_name)?;
             platform::remove_file_in(&dir, &format!("{}.part", file.file_name))?;
+            platform::remove_file_in(&dir, &receipt_file_name(&file.file_name))?;
         }
         Ok(())
     }
 
-    /// Remove a model and its resumable partial, if present.
+    /// Remove a model and its resumable partial and verification receipt, if present.
     pub fn remove_model(&self, file_name: &str) -> Result<()> {
         check_name(file_name)?;
         let dir = managed_directory(&self.app_dir, Storage::Models)?;
         let _lock = lock(&dir.join(".downloads.lock"))?;
         platform::remove_file_in(&dir, file_name)?;
-        platform::remove_file_in(&dir, &format!("{file_name}.part"))
+        platform::remove_file_in(&dir, &format!("{file_name}.part"))?;
+        platform::remove_file_in(&dir, &receipt_file_name(file_name))
     }
+}
+
+fn receipt_file_name(file_name: &str) -> String {
+    format!("{file_name}{RECEIPT_SUFFIX}")
+}
+
+fn receipt_path(dir: &Path, file_name: &str) -> PathBuf {
+    dir.join(receipt_file_name(file_name))
+}
+
+fn receipt_matches(dir: &Path, catalogue_id: &str, entry: Download, file: &File) -> bool {
+    let Ok(revision) = crate::platform::file_revision_of(file) else {
+        return false;
+    };
+    if !revision.is_reliable() || revision.len() != entry.bytes {
+        return false;
+    }
+    let path = receipt_path(dir, entry.file_name);
+    let Ok(mut receipt_file) = platform::open_managed(&path, false, false) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if receipt_file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(receipt) = serde_json::from_slice::<VerificationReceipt>(&bytes) else {
+        return false;
+    };
+    receipt.version == RECEIPT_VERSION
+        && receipt.catalogue_id == catalogue_id
+        && receipt.sha256 == entry.sha256
+        && receipt.revision == revision
+}
+
+fn write_receipt(
+    dir: &Path,
+    catalogue_id: &str,
+    entry: Download,
+    revision: crate::platform::FileRevision,
+) -> Result<()> {
+    if !revision.is_reliable() {
+        return Ok(());
+    }
+    let receipt = VerificationReceipt {
+        version: RECEIPT_VERSION,
+        catalogue_id: catalogue_id.to_string(),
+        sha256: entry.sha256.to_string(),
+        revision,
+    };
+    let path = receipt_path(dir, entry.file_name);
+    let bytes = serde_json::to_vec_pretty(&receipt)?;
+    crate::config::atomic_write(&path, &bytes)
+        .with_context(|| format!("writing verification receipt {}", path.display()))
 }
 
 fn verify_or_remove(
@@ -584,7 +678,9 @@ fn verify_or_remove(
     mut file: File,
     entry: Download,
     progress: &mut impl FnMut(DownloadProgress) -> ControlFlow<()>,
-) -> Result<()> {
+) -> Result<crate::platform::FileRevision> {
+    #[cfg(test)]
+    VERIFY_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
     let size_matches = file.metadata()?.len() == entry.bytes;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -595,6 +691,8 @@ fn verify_or_remove(
             if read == 0 {
                 break;
             }
+            #[cfg(test)]
+            VERIFY_BYTES_READ.with(|bytes| bytes.set(bytes.get() + read as u64));
             hash.update(&buffer[..read]);
             notify(progress, entry.bytes, entry.bytes)?;
         }
@@ -608,7 +706,8 @@ fn verify_or_remove(
             entry.file_name
         );
     }
-    Ok(())
+    crate::platform::file_revision_of(&file)
+        .with_context(|| format!("reading file identity for {}", path.display()))
 }
 
 fn existing(path: &Path) -> Result<Option<File>> {
@@ -667,6 +766,7 @@ fn check_name(name: &str) -> Result<()> {
             && !name.starts_with('.')
             && !name.ends_with('.')
             && !name.ends_with(".part")
+            && !name.ends_with(RECEIPT_SUFFIX)
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
@@ -1018,6 +1118,7 @@ mod tests {
                 home.path(),
                 Storage::Unity,
                 entry,
+                None,
                 Some(SourceRange {
                     offset: offset as u64,
                     source_bytes,
@@ -1158,5 +1259,318 @@ mod tests {
         symlink(home.path(), &dir).unwrap();
         assert!(store.remove_model("keep.gguf").is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), MODEL);
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::runtime::tests::TestHome;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    const MODEL: &[u8] = b"synthetic catalogue model fixture";
+    const CATALOGUE_ID: &str = "plamo-3-translate-0-8b";
+
+    fn reset_counters() {
+        VERIFY_HASH_CALLS.with(|c| c.set(0));
+        VERIFY_BYTES_READ.with(|b| b.set(0));
+    }
+
+    fn hash_calls() -> usize {
+        VERIFY_HASH_CALLS.with(|c| c.get())
+    }
+
+    fn bytes_read() -> u64 {
+        VERIFY_BYTES_READ.with(|b| b.get())
+    }
+
+    fn entry_for(url: String) -> Download {
+        Download {
+            file_name: "fixture-model.gguf",
+            url: url.leak(),
+            bytes: MODEL.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(MODEL)).leak(),
+        }
+    }
+
+    fn accepting(_: DownloadProgress) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn verify_catalogue_file(dir: &Path, entry: Download) -> Result<VerifiedDownload> {
+        DownloadStore::download_in(
+            dir,
+            Storage::Models,
+            entry,
+            Some(CATALOGUE_ID),
+            None,
+            accepting,
+            None::<fn(&Path) -> Result<u64>>,
+        )
+    }
+
+    #[test]
+    fn second_start_on_unchanged_verified_file_skips_hashing() {
+        let home = TestHome::new();
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let entry = entry_for("https://example.invalid/fixture-model.gguf".into());
+        let path = dir.join(entry.file_name);
+        fs::write(&path, MODEL).unwrap();
+
+        reset_counters();
+        let first = verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(first.path(), path);
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(receipt_path(&dir, entry.file_name).is_file());
+
+        reset_counters();
+        let mut saw_progress = false;
+        let second = DownloadStore::download_in(
+            &dir,
+            Storage::Models,
+            entry,
+            Some(CATALOGUE_ID),
+            None,
+            |progress| {
+                saw_progress = progress.received == entry.bytes && progress.total == entry.bytes;
+                ControlFlow::Continue(())
+            },
+            None::<fn(&Path) -> Result<u64>>,
+        )
+        .unwrap();
+        assert_eq!(second.path(), path);
+        assert!(saw_progress);
+        assert_eq!(hash_calls(), 0);
+        assert_eq!(bytes_read(), 0);
+    }
+
+    #[test]
+    fn fresh_download_writes_receipt_so_next_start_skips_hashing() {
+        let home = TestHome::new();
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let entry = entry_for(format!("http://127.0.0.1:{port}/fixture-model.gguf"));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MODEL.len()
+            )
+            .unwrap();
+            stream.write_all(MODEL).unwrap();
+        });
+
+        reset_counters();
+        let first = verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(fs::read(first.path()).unwrap(), MODEL);
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(receipt_path(&dir, entry.file_name).is_file());
+        server.join().unwrap();
+
+        reset_counters();
+        let second = verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(second.path(), first.path());
+        assert_eq!(hash_calls(), 0);
+        assert_eq!(bytes_read(), 0);
+    }
+
+    #[test]
+    fn changing_bytes_length_or_mtime_forces_full_hash() {
+        let home = TestHome::new();
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let entry = entry_for("https://example.invalid/fixture-model.gguf".into());
+        let path = dir.join(entry.file_name);
+
+        // 1. Changing mtime (same valid bytes) forces a full hash and refreshes the receipt.
+        fs::write(&path, MODEL).unwrap();
+        verify_catalogue_file(&dir, entry).unwrap();
+        let old_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime + Duration::from_secs(5))
+            .unwrap();
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        // Refreshed receipt makes the next start skip hashing again.
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 0);
+        assert_eq!(bytes_read(), 0);
+
+        // 2. Changing length forces a full hash check, fails, and deletes the file.
+        fs::write(&path, b"short").unwrap();
+        reset_counters();
+        let err = verify_catalogue_file(&dir, entry).unwrap_err();
+        assert!(err.to_string().contains("deleted unverified file"), "{err}");
+        assert_eq!(hash_calls(), 1);
+        assert!(!path.exists());
+
+        // 3. Changing bytes (same length) forces a full hash, fails, and deletes the file.
+        fs::write(&path, MODEL).unwrap();
+        verify_catalogue_file(&dir, entry).unwrap();
+        let mut tampered = MODEL.to_vec();
+        tampered[0] ^= 0xff;
+        // Shift mtime forward to ensure modified timestamp changes even on coarse filesystems.
+        fs::write(&path, &tampered).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_mtime + Duration::from_secs(10))
+            .unwrap();
+        reset_counters();
+        let err = verify_catalogue_file(&dir, entry).unwrap_err();
+        assert!(err.to_string().contains("deleted unverified file"), "{err}");
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tampered_file_with_same_size_and_mtime_but_different_identity_forces_hash_and_is_removed() {
+        let home = TestHome::new();
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let entry = entry_for("https://example.invalid/fixture-model.gguf".into());
+        let path = dir.join(entry.file_name);
+        fs::write(&path, MODEL).unwrap();
+        verify_catalogue_file(&dir, entry).unwrap();
+
+        let original_meta = fs::metadata(&path).unwrap();
+        let original_mtime = original_meta.modified().unwrap();
+        let original_rev = crate::platform::file_revision(&path).unwrap().unwrap();
+
+        // Create the replacement while the original still exists so the OS
+        // assigns a distinct inode (Linux) or file index (Windows).
+        let replacement = dir.join("tampered-replacement.tmp");
+        let mut tampered = MODEL.to_vec();
+        tampered[0] ^= 0x55;
+        assert_eq!(tampered.len(), MODEL.len());
+        fs::write(&replacement, &tampered).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let new_meta = fs::metadata(&path).unwrap();
+        assert_eq!(new_meta.len(), original_meta.len());
+        assert_eq!(new_meta.modified().unwrap(), original_mtime);
+        let new_rev = crate::platform::file_revision(&path).unwrap().unwrap();
+        assert_ne!(new_rev, original_rev);
+
+        reset_counters();
+        let err = verify_catalogue_file(&dir, entry).unwrap_err();
+        assert!(err.to_string().contains("deleted unverified file"), "{err}");
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn receipt_with_different_catalogue_pin_or_invalid_metadata_forces_full_hash() {
+        let home = TestHome::new();
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let entry = entry_for("https://example.invalid/fixture-model.gguf".into());
+        let path = dir.join(entry.file_name);
+        let receipt = receipt_path(&dir, entry.file_name);
+        fs::write(&path, MODEL).unwrap();
+        verify_catalogue_file(&dir, entry).unwrap();
+
+        // 1. Different SHA-256 than the catalogue pin forces a full hash.
+        let mut parsed: VerificationReceipt =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        parsed.sha256 = "0".repeat(64);
+        fs::write(&receipt, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(path.exists());
+        // Fresh receipt was written with the pinned SHA-256.
+        let refreshed: VerificationReceipt =
+            serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(refreshed.sha256, entry.sha256);
+
+        // 2. Unknown receipt version forces a full hash and never deletes the valid file.
+        parsed.sha256 = entry.sha256.to_string();
+        parsed.version = RECEIPT_VERSION + 1;
+        fs::write(&receipt, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(path.exists());
+
+        // 3. Corrupt JSON receipt forces a full hash and never deletes the valid file.
+        fs::write(&receipt, b"{not valid json").unwrap();
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(path.exists());
+
+        // 4. Receipt for a different catalogue id forces a full hash.
+        parsed.version = RECEIPT_VERSION;
+        parsed.catalogue_id = "other-model-id".into();
+        fs::write(&receipt, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        reset_counters();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert_eq!(hash_calls(), 1);
+        assert_eq!(bytes_read(), MODEL.len() as u64);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn removing_a_model_removes_its_receipt() {
+        let home = TestHome::new();
+        let store = DownloadStore::new(home.path());
+        let dir = managed_directory(home.path(), Storage::Models).unwrap();
+        let entry = entry_for("https://example.invalid/fixture-model.gguf".into());
+        let path = dir.join(entry.file_name);
+        let receipt = receipt_path(&dir, entry.file_name);
+        fs::write(&path, MODEL).unwrap();
+        verify_catalogue_file(&dir, entry).unwrap();
+        assert!(receipt.exists());
+
+        store.remove_model(entry.file_name).unwrap();
+        assert!(!path.exists());
+        assert!(!receipt.exists());
+
+        // Bundle removal also removes receipts for every file in the bundle.
+        let bundle_entry = crate::runtime::catalogue_model("quickmt-ja-en-v2").unwrap();
+        let bundle_dir = managed_directory(
+            home.path(),
+            Storage::ModelBundle(bundle_entry.bundle_id().unwrap()),
+        )
+        .unwrap();
+        for file in bundle_entry.files() {
+            fs::write(bundle_dir.join(&file.file_name), b"x").unwrap();
+            fs::write(receipt_path(&bundle_dir, &file.file_name), b"{}").unwrap();
+        }
+        store.remove_catalogue_model(bundle_entry).unwrap();
+        for file in bundle_entry.files() {
+            assert!(!bundle_dir.join(&file.file_name).exists());
+            assert!(!receipt_path(&bundle_dir, &file.file_name).exists());
+        }
     }
 }

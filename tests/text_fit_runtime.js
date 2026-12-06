@@ -968,7 +968,7 @@ optionalFallbackFont().catch(error => {
                 };
             },
             setInterval(callback, milliseconds) {
-                assert.equal(milliseconds, 2500);
+                assert.equal(milliseconds, 500);
                 poll = callback;
                 return 1;
             },
@@ -2030,4 +2030,83 @@ for (const mz of [false, true]) {
 }
 console.log("TextFit fits live answers inside the visible window for MV and MZ.");
 console.log("TextFit live redraw fixtures passed for MV and MZ.");
+}
+
+// Live table polling: picks up a new answer within 600 ms and does no file
+// read when nothing changed.
+{
+    const os = require("os");
+    const root = fs.mkdtempSync(join(os.tmpdir(), "rpgt-live-poll-"));
+    fs.mkdirSync(join(root, "www"));
+    fs.writeFileSync(join(root, ".rpgmrt-source"), '{"original":"/tmp/original"}\n');
+    const table = join(root, "rpgmrt-live.jsonl");
+    fs.writeFileSync(table, "");
+    let stats = 0;
+    let opens = 0;
+    let reads = 0;
+    let timerId = null;
+    const run = runtime(true, {}, "", {
+        Buffer,
+        process: { cwd: () => join(root, "www"), versions: {} },
+        require(name) {
+            if (name !== "fs") return require(name);
+            return {
+                ...fs,
+                lstatSync(file) {
+                    if (file === table) stats++;
+                    return fs.lstatSync(file);
+                },
+                openSync(file, flags) {
+                    if (file === table) opens++;
+                    return fs.openSync(file, flags);
+                },
+                readSync(fd, buffer, start, count, offset) {
+                    reads++;
+                    return fs.readSync(fd, buffer, start, count, offset);
+                },
+            };
+        },
+        setInterval(callback, milliseconds) {
+            assert.equal(milliseconds, 500, "live table must poll every 500 ms");
+            timerId = setInterval(callback, milliseconds);
+            return timerId;
+        },
+        clearInterval(id) { clearInterval(id); },
+    });
+    // Initial poll saw an empty file: stat only, no open/read.
+    assert.ok(stats >= 1);
+    assert.equal(opens, 0, "unchanged empty file must not be opened");
+    assert.equal(reads, 0, "unchanged empty file must not be read");
+
+    const started = Date.now();
+    fs.appendFileSync(table, JSON.stringify({ v: 1, exact: ["Quick answer", "Réponse rapide"] }) + "\n");
+    (async () => {
+        try {
+            let pickedUpAt = null;
+            while (Date.now() - started < 2000) {
+                run("drawn.length = 0; new Window_Base().drawText('Quick answer', 0, 0, 440)");
+                if (run("drawn[0].text") === "Réponse rapide") {
+                    pickedUpAt = Date.now() - started;
+                    break;
+                }
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }
+            assert.ok(pickedUpAt !== null && pickedUpAt <= 600,
+                "new live answer must be picked up within 600 ms, took " + pickedUpAt + " ms");
+            const opensAfter = opens;
+            const readsAfter = reads;
+            const statsBeforeQuiet = stats;
+            // Wait through at least one unchanged poll cycle: stat runs, no open/read.
+            await new Promise(resolve => setTimeout(resolve, 650));
+            assert.ok(stats > statsBeforeQuiet, "unchanged poll must still stat");
+            assert.equal(opens, opensAfter, "unchanged poll must not open the file");
+            assert.equal(reads, readsAfter, "unchanged poll must not read the file");
+        } finally {
+            if (timerId !== null) clearInterval(timerId);
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    })().catch(err => {
+        console.error(err);
+        process.exit(1);
+    });
 }

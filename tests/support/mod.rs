@@ -33,6 +33,7 @@ pub struct Reply {
     body: String,
     retry_after: Option<u64>,
     delay: Duration,
+    before_send: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Reply {
@@ -42,6 +43,7 @@ impl Reply {
             body: body.into(),
             retry_after: None,
             delay: Duration::ZERO,
+            before_send: None,
         }
     }
 
@@ -85,7 +87,16 @@ impl Reply {
         self
     }
 
+    #[allow(dead_code)]
+    pub fn wait(mut self, before_send: impl FnOnce() + Send + 'static) -> Self {
+        self.before_send = Some(Box::new(before_send));
+        self
+    }
+
     fn write(self, mut stream: TcpStream) -> std::io::Result<()> {
+        if let Some(before_send) = self.before_send {
+            before_send();
+        }
         thread::sleep(self.delay);
         write!(
             stream,
