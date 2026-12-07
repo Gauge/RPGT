@@ -31,11 +31,29 @@ look for problems:
 - **API keys.** Keys for translation services are stored in the operating
   system's keychain (Secret Service on Linux, Credential Manager on Windows)
   and are never written to `config.json` or to logs.
-- **Network.** RPGT only connects to the translator you chose, the standard
-  local AI ports on this computer, a private-network scan when you press
-  **Scan network**, and pinned download addresses for catalogue models,
-  the llama.cpp server and, on Windows, Microsoft's Visual C++ runtime files. There are no update checks and no telemetry uploads.
-  The managed llama.cpp server binds to `127.0.0.1` on a random port.
+- **Network.** RPGT only connects to:
+  - the translator you chose;
+  - standard local AI ports on this computer;
+  - a private-network scan when you press **Scan network**;
+  - pinned download addresses for catalogue models, the `llama.cpp` server and,
+    on Windows, Microsoft's Visual C++ runtime files
+    (`download.visualstudio.microsoft.com`);
+  - for Unity games, pinned and hash-checked tools from `github.com` and
+    `builds.bepinex.dev`, Unity's IL2CPP base libraries from `unity.bepinex.dev`
+    when **Unity IL2CPP games** is enabled, and a pinned byte range of the Unity
+    Windows Editor installer from `download.unity3d.com` for Mono runtime
+    libraries on stripped releases;
+  - one start-up release check from the GUI to `api.github.com` for `Gauge/RPGT`
+    (`releases/latest`), which can be turned off with **Check for updates at
+    start-up** (`check_for_updates` in `config.json`) for zero update requests
+    (the CLI never checks);
+  - GitHub release hosts (`github.com/Gauge/RPGT/releases/download/`,
+    `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) to
+    download the release archive and its `SHA256SUMS` only when you press
+    **Install**.
+  There are no telemetry uploads. The managed `llama.cpp` server binds to
+  `127.0.0.1` on a random port, and Unity's in-game translation server binds to
+  `127.0.0.1` with a fresh token per session.
 - **Model output is untrusted.** Answers from any model are validated as plain
   display strings before they are written into a game's working copy. A
   model answer that could change game code or data structure is a bug.
