@@ -27,27 +27,8 @@ pub(crate) const MAX_TRIES: u32 = 2;
 /// The file name, beside the coverage `queue.json`.
 pub(crate) use crate::game_store::SEEN_FILE as FILE_NAME;
 
-/// One queued line and how it maps to the game.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SeenEntry {
-    /// The text as seen, or the extracted line queued for its area.
-    pub text: String,
-    /// The extracted line the drawn text resolved to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    /// Drawn text that matches no extracted line.
-    #[serde(default)]
-    pub runtime_only: bool,
-    /// The player saw it, rather than it being queued with its area.
-    #[serde(default)]
-    pub seen: bool,
-    /// Times the model was asked and the answer failed the checks.
-    #[serde(default)]
-    pub tries: u32,
-    /// Where the player saw it: the window kind, the scene, the speaker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shown: Option<super::shown::Shown>,
-}
+pub use crate::game_store::Stretch;
+pub(crate) use crate::game_store::{SeenEntry, SeenRecord};
 
 impl SeenEntry {
     pub(crate) fn item(&self) -> Item {
@@ -70,21 +51,6 @@ impl SeenEntry {
             "extracted"
         }
     }
-}
-
-/// How far the last stretch of work got before it stopped, so a paused card
-/// comes back as it was.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Stretch {
-    pub done: usize,
-    pub total: usize,
-}
-
-/// What a store holds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SeenRecord {
-    pub entries: Vec<SeenEntry>,
-    pub stretch: Option<Stretch>,
 }
 
 /// Where a seen list is kept.
@@ -486,6 +452,16 @@ impl SeenList {
         self.tidied.take()
     }
 
+    /// The path to this game and pair's `seen.json` sidecar.
+    pub fn file_path(game: &Path, source: &str, target: &str) -> Result<PathBuf> {
+        crate::game_store::pair_file(game, source, target, FILE_NAME)
+    }
+
+    /// The path to this game and pair's `queue.json` sidecar.
+    pub fn queue_path(game: &Path, source: &str, target: &str) -> Result<PathBuf> {
+        crate::game_store::pair_file(game, source, target, crate::game_store::QUEUE_FILE)
+    }
+
     /// What a game and pair still has, without holding the list: the line
     /// count and the paused stretch, for the game page.
     pub fn peek(
@@ -573,9 +549,14 @@ impl SeenList {
     }
 
     /// Wait until every change is saved.
-    #[cfg(any(test, feature = "gui-test-support"))]
-    pub fn flush(&self) {
+    #[doc(hidden)]
+    pub fn test_flush(&self) {
         self.store.flush();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        self.test_flush();
     }
 
     pub fn len(&self) -> usize {

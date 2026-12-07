@@ -1,3 +1,9 @@
+//! Localization integrity and pseudo-locale coverage tests for GUI Fluent bundles.
+//!
+//! Verifies message keys, plural categories, placeholder parity, glossary terms,
+//! and `pseudo_locale_untranslated_texts` across shipped locales.
+//! Docs: `crates/gui/locales/glossary.md`.
+
 use super::first_run::Step;
 use super::i18n;
 use super::*;

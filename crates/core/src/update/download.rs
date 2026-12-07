@@ -35,19 +35,19 @@ pub enum DownloadOutcome {
 /// GitHub's release hosts. Tests may supply a single `127.0.0.1:<port>` origin.
 #[derive(Clone, Debug)]
 pub(crate) struct HostPolicy {
-    #[cfg(any(test, feature = "gui-test-support"))]
+    #[cfg(test)]
     test_origin: Option<String>,
 }
 
 impl HostPolicy {
     pub(crate) fn production() -> Self {
         Self {
-            #[cfg(any(test, feature = "gui-test-support"))]
+            #[cfg(test)]
             test_origin: None,
         }
     }
 
-    #[cfg(any(test, feature = "gui-test-support"))]
+    #[cfg(test)]
     pub(crate) fn for_test_origin(origin: impl Into<String>) -> Self {
         Self {
             test_origin: Some(origin.into().trim_end_matches('/').to_owned()),
@@ -55,11 +55,11 @@ impl HostPolicy {
     }
 
     fn is_test_origin(&self) -> bool {
-        #[cfg(any(test, feature = "gui-test-support"))]
+        #[cfg(test)]
         {
             self.test_origin.is_some()
         }
-        #[cfg(not(any(test, feature = "gui-test-support")))]
+        #[cfg(not(test))]
         {
             false
         }
@@ -67,7 +67,7 @@ impl HostPolicy {
 
     /// Validate an initial release download URL or a redirect target.
     pub(crate) fn validate_url(&self, raw_url: &str, is_redirect: bool) -> Result<()> {
-        #[cfg(any(test, feature = "gui-test-support"))]
+        #[cfg(test)]
         if let Some(origin) = &self.test_origin {
             let prefix = format!("{origin}/");
             ensure!(
@@ -115,20 +115,20 @@ impl HostPolicy {
 }
 
 fn build_agent(https_only: bool, timeout: Option<Duration>) -> ureq::Agent {
-    let mut cfg = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .https_only(https_only)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(15)));
-    if let Some(global) = timeout {
-        cfg = cfg.timeout_global(Some(global));
-    }
-    if !https_only {
-        cfg = cfg.proxy(None);
-    }
-    cfg.build().new_agent()
+    crate::http::external(crate::http::ExternalOpts {
+        proxy: if https_only {
+            crate::http::ProxyPolicy::System
+        } else {
+            crate::http::ProxyPolicy::None
+        },
+        max_redirects: Some(0),
+        https_only,
+        http_status_as_error: false,
+        timeout_global: timeout,
+        timeout_connect: Some(Duration::from_secs(10)),
+        timeout_recv_response: Some(Duration::from_secs(15)),
+        timeout_per_read: Some(Duration::from_secs(15)),
+    })
 }
 
 /// Resolve a redirect `Location` header against the current URL.

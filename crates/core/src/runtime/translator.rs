@@ -1,3 +1,9 @@
+//! Managed translator lookup, hardware-based recommendations, and session lifecycle.
+//!
+//! Owns `ManagedSession`, `catalogue_model`, `recommendation`, and
+//! `recommendation_for_pair` over `catalogue/recommendations.json`.
+//! Docs: `docs/model-catalogue.md`, `docs/local-hosting.md`.
+
 use super::{
     catalogue_models, prompt_profile, CatalogueEntry, DeviceKind, DownloadProgress, Fit, Hardware,
     LanguagePair, ManagedModel,
@@ -154,7 +160,7 @@ fn pick_recommendation(
 #[derive(Default)]
 pub struct ManagedSession {
     state: Mutex<SessionState>,
-    #[cfg(all(any(test, feature = "gui-test-support"), target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fixture: Option<std::path::PathBuf>,
 }
 
@@ -201,7 +207,7 @@ impl ManagedSession {
             cancel,
             |model| model.health(Duration::ZERO),
             || {
-                #[cfg(all(any(test, feature = "gui-test-support"), target_os = "linux"))]
+                #[cfg(target_os = "linux")]
                 if let Some(executable) = &self.fixture {
                     return ManagedModel::start_fixture(home, entry, executable, cancel);
                 }
@@ -210,8 +216,9 @@ impl ManagedSession {
         )
     }
 
-    #[cfg(all(any(test, feature = "gui-test-support"), target_os = "linux"))]
-    pub fn with_fake_server(executable: std::path::PathBuf) -> Self {
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn with_fixture_server(executable: std::path::PathBuf) -> Self {
         Self {
             fixture: Some(executable),
             ..Self::default()
@@ -351,7 +358,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/bash\nprintf RCT1\nIFS= read -r command\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let entry = catalogue_model("quickmt-ja-en-v2").unwrap();
-        let session = Arc::new(ManagedSession::with_fake_server(script));
+        let session = Arc::new(ManagedSession::with_fixture_server(script));
         let hardware = Hardware::default();
         thread::scope(|scope| {
             scope
@@ -661,7 +668,7 @@ mod flow_tests {
             ("cpu_only".into(), true.into()),
         ]);
         let game = crate::detect::Game::detect(game.to_str().unwrap()).unwrap();
-        let session = ManagedSession::with_fake_server(launcher);
+        let session = ManagedSession::with_fixture_server(launcher);
         let hardware = Hardware::preview("cpu");
         let mut automatic = cfg.clone();
         automatic.insert("source_language".into(), "auto".into());
@@ -831,7 +838,7 @@ mod flow_tests {
             ("cpu_only".into(), true.into()),
         ]);
         let game = crate::detect::Game::detect(game.to_str().unwrap()).unwrap();
-        let session = ManagedSession::with_fake_server(launcher);
+        let session = ManagedSession::with_fixture_server(launcher);
         let (stats, injected) = crate::flow::translate_with_session(
             &game,
             &mut cfg,
@@ -976,7 +983,7 @@ mod flow_tests {
             crate::config::Translator::Managed(SWITCH_TO).setting(),
         );
         let game = crate::detect::Game::detect(game.to_str().unwrap()).unwrap();
-        let session = ManagedSession::with_fake_server(launcher);
+        let session = ManagedSession::with_fixture_server(launcher);
         let hardware = Hardware::preview("cpu");
         let ctl = crate::pipeline::Ctl::silent();
         let replace_failed = scenario == "replace-failed";

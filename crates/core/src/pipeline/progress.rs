@@ -6,28 +6,8 @@ use crate::{cache::TranslationCache, engine::EngineKind, extract::Extraction};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum Section {
-    OnScreen,
-    Menus,
-    Story,
-    Other,
-    Area,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Rank {
-    pub section: Section,
-    pub weight: u8,
-}
-
-impl Rank {
-    pub(crate) const fn base(section: Section) -> Self {
-        Self { section, weight: 1 }
-    }
-}
+pub use crate::extract::Section;
+pub(crate) use crate::extract::SectionRank as Rank;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SectionProgress {

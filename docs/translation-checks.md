@@ -142,5 +142,4 @@ A cached answer that exactly matches a different source in the current game
 is rechecked unless the answer passed the batch check or a reviewer approved it.
 
 The detector is Lingua, limited to the supported languages. Whatlang was compared
-and misread short French and Portuguese lines
-([comparison](records-2026-11.md#language-identifier-comparison)).
+and misread short French and Portuguese lines.

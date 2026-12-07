@@ -16,12 +16,15 @@ use crate::workdir;
 #[cfg(test)]
 use serde_json::Value;
 
+mod selection;
+
 pub use crate::engine::scan_cfg;
-pub use crate::lang::selection::PICK_SOURCE;
+pub use crate::lang::selection::{already_in_language, same_language};
 pub const TRANSLATE_DURING_PLAY: &str = "The game's text will be translated during play.";
-pub use crate::lang::selection::{
-    already_in_language, effective_source_language, game_source_language, pin_game_source,
-    same_language, source_language, target_language, SOURCE_NOT_DETECTED,
+pub(crate) use selection::save_detected_source;
+pub use selection::{
+    effective_source_language, game_chosen_source, game_source_language, pin_game_source,
+    source_language, target_language, PICK_SOURCE, SOURCE_NOT_DETECTED,
 };
 
 /// What `rpgt literals` answers: every sink a Script command in this game

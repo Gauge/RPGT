@@ -5,6 +5,7 @@ pub(super) mod bundle;
 mod endian;
 mod error;
 pub(super) mod file_type;
+pub(super) mod layout_cache;
 pub(super) mod monobehaviour;
 pub(super) mod serialized;
 mod serialized_file;

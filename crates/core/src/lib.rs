@@ -18,9 +18,11 @@ pub mod diagnostics;
 pub mod engine;
 pub mod extract;
 pub mod flow;
+pub mod fonts;
 pub mod game_mode;
 pub mod game_store;
 pub mod harness;
+pub mod http;
 pub mod improve;
 pub mod jslex;
 mod keychain;
@@ -39,19 +41,30 @@ pub mod runtime;
 pub mod scriptcheck;
 pub mod sinks;
 pub mod telemetry;
+pub mod text;
 pub mod update;
 pub mod workdir;
 
 pub use anyhow::Result;
 
+static BUILD_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Record the full build version string (including the Git revision) from the
+/// entry binary so `rpgt-core` does not recompile on every commit.
+pub fn set_version(version: &'static str) {
+    let _ = BUILD_VERSION.set(version);
+}
+
 /// App version, including the Git revision when available.
-pub const VERSION: &str = env!("RPGT_VERSION");
+pub fn version() -> &'static str {
+    BUILD_VERSION
+        .get()
+        .copied()
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../../tests/support/mod.rs"]
-pub(crate) mod test_server;
+pub(crate) use rpgt_test_support as test_server;
 
 #[cfg(test)]
-#[path = "../../../tests/support/gguf.rs"]
-mod test_gguf;
+pub(crate) use rpgt_test_support::gguf as test_gguf;

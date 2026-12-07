@@ -9,7 +9,9 @@ Before Play, RPGT checks readable `mscorlib.dll` metadata for
 If RPGT cannot read that metadata, it tries the normal loader.
 For a verified stripped release, RPGT caches an 11.4 MB byte range from
 the [Unity 2022.3.62f2 Windows Editor installer](https://unity.com/releases/editor/whats-new/2022.3.62f2)
-in the app's `unity/` directory. The [BepInEx UnityMono archive](https://unity.bepinex.dev/)
+(`download.unity3d.com`) in the app's `unity/` directory (see
+[the security policy](../SECURITY.md#what-rpgt-touches) for the full list of
+network hosts). The [BepInEx UnityMono archive](https://unity.bepinex.dev/)
 for 2022.3.62 was built for Linux and breaks this Windows player under Proton.
 The Windows range starts at byte 290,504,853 and covers selected
 `MonoBleedingEdge/lib/mono/unityjit-win32` entries. RPGT checks its length

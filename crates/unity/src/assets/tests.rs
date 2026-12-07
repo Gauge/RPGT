@@ -1,3 +1,9 @@
+//! Synthetic unit tests for Unity asset scanning and string extraction.
+//!
+//! Exercises `read_game`, locale grouping, serialized asset parsing, and safety
+//! limits on constructed binary fixtures.
+//! Docs: `crates/unity/src/assets/README.md`.
+
 use std::fs;
 use std::io::Write;
 
@@ -1466,4 +1472,525 @@ fn staged_scan_matches_direct_locale_scan_for_all_table_kinds() {
         assert_eq!(finished.locales, direct.locales, "object locale={selected}");
         assert_eq!(finished.issues, direct.issues, "object locale={selected}");
     }
+}
+
+fn assert_reports_identical(serial: &super::Report, parallel: &super::Report) {
+    assert_eq!(parallel.serialized_files, serial.serialized_files);
+    assert_eq!(parallel.output_limited, serial.output_limited);
+    assert_eq!(parallel.lines, serial.lines);
+    assert_eq!(parallel.issues, serial.issues);
+    assert_eq!(parallel.locales, serial.locales);
+    assert_eq!(parallel.plain_artifacts, serial.plain_artifacts);
+    assert_eq!(parallel.display.len(), serial.display.len());
+    for (source, s_stats) in &serial.display {
+        let p_stats = parallel
+            .display
+            .get(source)
+            .expect("missing display source in parallel report");
+        assert_eq!(p_stats.found, s_stats.found);
+        assert_eq!(p_stats.decoded, s_stats.decoded);
+        assert_eq!(p_stats.rejected, s_stats.rejected);
+        assert_eq!(p_stats.retained, s_stats.retained);
+        assert_eq!(p_stats.failed, s_stats.failed);
+    }
+}
+
+fn run_with_workers(
+    root: &std::path::Path,
+    opts: Options<'_>,
+    workers: usize,
+    limits: super::containers::ScanLimits,
+) -> (super::Report, usize) {
+    let mut scan = super::Scan::new(opts, &|| false, false);
+    let builds = super::containers::scan_game_configured_for_test(root, &mut scan, workers, limits);
+    (scan.into_report().0, builds)
+}
+
+fn tmp_tree_nodes() -> Vec<TreeNode> {
+    vec![
+        TreeNode("MonoBehaviour", "Base", 0, -1, false),
+        TreeNode("PPtr<GameObject>", "m_GameObject", 1, 12, false),
+        TreeNode("int", "m_FileID", 2, 4, false),
+        TreeNode("SInt64", "m_PathID", 2, 8, false),
+        TreeNode("UInt8", "m_Enabled", 1, 1, true),
+        TreeNode("PPtr<MonoScript>", "m_Script", 1, 12, false),
+        TreeNode("int", "m_FileID", 2, 4, false),
+        TreeNode("SInt64", "m_PathID", 2, 8, false),
+        TreeNode("string", "m_Name", 1, -1, false),
+        TreeNode("Array", "Array", 2, -1, true),
+        TreeNode("int", "size", 3, 4, false),
+        TreeNode("char", "data", 3, 1, false),
+        TreeNode("string", "m_text", 1, -1, false),
+        TreeNode("Array", "Array", 2, -1, true),
+        TreeNode("int", "size", 3, 4, false),
+        TreeNode("char", "data", 3, 1, false),
+    ]
+}
+
+fn dialogue_tree_nodes() -> Vec<TreeNode> {
+    vec![
+        TreeNode("MonoBehaviour", "Base", 0, -1, false),
+        TreeNode("PPtr<GameObject>", "m_GameObject", 1, 12, false),
+        TreeNode("int", "m_FileID", 2, 4, false),
+        TreeNode("SInt64", "m_PathID", 2, 8, false),
+        TreeNode("UInt8", "m_Enabled", 1, 1, true),
+        TreeNode("PPtr<MonoScript>", "m_Script", 1, 12, false),
+        TreeNode("int", "m_FileID", 2, 4, false),
+        TreeNode("SInt64", "m_PathID", 2, 8, false),
+        TreeNode("string", "m_Name", 1, -1, false),
+        TreeNode("Array", "Array", 2, -1, true),
+        TreeNode("int", "size", 3, 4, false),
+        TreeNode("char", "data", 3, 1, false),
+        TreeNode("string", "speaker", 1, -1, false),
+        TreeNode("Array", "Array", 2, -1, true),
+        TreeNode("int", "size", 3, 4, false),
+        TreeNode("char", "data", 3, 1, false),
+        TreeNode("string", "line", 1, -1, false),
+        TreeNode("Array", "Array", 2, -1, true),
+        TreeNode("int", "size", 3, 4, false),
+        TreeNode("char", "data", 3, 1, false),
+    ]
+}
+
+fn multi_entry_bundle_lz4(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut offsets = Vec::new();
+    for (name, data) in entries {
+        let start = raw.len() as u64;
+        raw.extend_from_slice(data);
+        offsets.push((*name, start, data.len() as u64));
+    }
+    let chunks: Vec<_> = raw
+        .chunks(4096)
+        .map(|chunk| (chunk.len(), compressed(2, chunk)))
+        .collect();
+    let mut table = vec![0; 16];
+    table.extend((chunks.len() as u32).to_be_bytes());
+    for (len, block) in &chunks {
+        table.extend((*len as u32).to_be_bytes());
+        table.extend((block.len() as u32).to_be_bytes());
+        table.extend(2_u16.to_be_bytes());
+    }
+    table.extend((offsets.len() as u32).to_be_bytes());
+    for (name, offset, size) in offsets {
+        table.extend(offset.to_be_bytes());
+        table.extend(size.to_be_bytes());
+        table.extend(4_u32.to_be_bytes());
+        table.extend(name.as_bytes());
+        table.push(0);
+    }
+    let directory = compressed(2, &table);
+    let mut bytes = b"UnityFS\0".to_vec();
+    bytes.extend(7_u32.to_be_bytes());
+    bytes.extend(b"5.x.x\x002022.3.10f1\0");
+    let size_pos = bytes.len();
+    bytes.extend([0; 8]);
+    bytes.extend((directory.len() as u32).to_be_bytes());
+    bytes.extend((table.len() as u32).to_be_bytes());
+    bytes.extend(0x42_u32.to_be_bytes());
+    pad(&mut bytes, 16);
+    bytes.extend(&directory);
+    for (_, block) in chunks {
+        bytes.extend(block);
+    }
+    let len = bytes.len() as u64;
+    bytes[size_pos..size_pos + 8].copy_from_slice(&len.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn parallel_and_serial_scans_produce_identical_reports_on_synthetic_player() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = root.join("Player_Data");
+    let streaming = data.join("StreamingAssets");
+    fs::create_dir_all(&streaming).unwrap();
+
+    let tmp_tree = tmp_tree_nodes();
+    let dlg_tree = dialogue_tree_nodes();
+
+    for f in 0..12 {
+        let mut objects = vec![
+            (
+                1,
+                0,
+                mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+            ),
+            (2, 0, mono_script("Game", "Dialogue", "Assembly-CSharp.dll")),
+        ];
+        let mut next_id = 10_i64;
+        for i in 0..20 {
+            let mut fields = Vec::new();
+            s(
+                &mut fields,
+                &format!("Label from file {f} item {i} ready to play."),
+            );
+            objects.push((next_id, 1, mono_behaviour(1, 0, &fields)));
+            next_id += 1;
+        }
+        // Shared line across files to exercise origin order & deduplication.
+        let mut shared_fields = Vec::new();
+        s(&mut shared_fields, "Shared UI button across files.");
+        objects.push((next_id, 1, mono_behaviour(1, 0, &shared_fields)));
+        next_id += 1;
+
+        for i in 0..5 {
+            let mut fields = Vec::new();
+            s(&mut fields, "Guide");
+            s(
+                &mut fields,
+                &format!("Dialogue line {f}-{i} waiting at the gate."),
+            );
+            objects.push((next_id, 2, mono_behaviour(2, 0, &fields)));
+            next_id += 1;
+        }
+        let csv = format!(
+            "key,en,ja\nrow_{f}_a,\"English line {f}.\",\"日本語の台詞{f}。\"\nrow_{f}_b,\"Second English {f}.\",\"次の台詞{f}。\"\n"
+        );
+        objects.push((next_id, 3, asset(&format!("table_{f}.csv"), &csv)));
+        next_id += 1;
+        let json = format!(r#"[{{"id":"k{f}","text":"Story entry {f} in JSON."}}]"#);
+        objects.push((next_id, 3, asset(&format!("story_{f}.json"), &json)));
+
+        let bytes = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree), (114, &dlg_tree), (49, &[])],
+            &objects,
+            None,
+        );
+        fs::write(data.join(format!("sharedassets{f:02}.assets")), bytes).unwrap();
+    }
+    // Include one corrupt loose file to verify identical issue accounting.
+    fs::write(data.join("sharedassets99.assets"), b"not-a-valid-asset").unwrap();
+
+    for b in 0..6 {
+        let mut objects = vec![(
+            1,
+            0,
+            mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+        )];
+        for i in 0..25 {
+            let mut fields = Vec::new();
+            s(
+                &mut fields,
+                &format!("Bundle {b} prompt {i}: open the ancient door."),
+            );
+            objects.push((10 + i as i64, 1, mono_behaviour(1, 0, &fields)));
+        }
+        let raw = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree)],
+            &objects,
+            None,
+        );
+        fs::write(
+            streaming.join(format!("pack_{b:02}.bundle")),
+            bundle(&raw, 2, false, false),
+        )
+        .unwrap();
+    }
+    fs::write(streaming.join("corrupt.bundle"), b"not-a-bundle").unwrap();
+
+    let limits = super::containers::ScanLimits::default();
+    let (serial, _) = run_with_workers(root, options(Some("en")), 1, limits);
+    let (parallel, _) = run_with_workers(root, options(Some("en")), 4, limits);
+    assert_eq!(serial.serialized_files, 18);
+    assert!(!serial.lines.is_empty());
+    assert!(!serial.issues.is_empty());
+    assert!(!serial.locales.is_empty());
+    assert_reports_identical(&serial, &parallel);
+
+    // Also verify single multi-entry UnityFS bundle (data.unity3d path).
+    let bundle_dir = tempfile::tempdir().unwrap();
+    let mut raw_entries = Vec::new();
+    for e in 0..6 {
+        let mut objects = vec![(
+            1,
+            0,
+            mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+        )];
+        for i in 0..10 {
+            let mut fields = Vec::new();
+            s(
+                &mut fields,
+                &format!("Entry {e} line {i} inside data bundle."),
+            );
+            objects.push((10 + i as i64, 1, mono_behaviour(1, 0, &fields)));
+        }
+        raw_entries.push((
+            format!("CAB-entry-{e:02}"),
+            serialized(
+                22,
+                "2022.3.10f1",
+                &[(115, &[]), (114, &tmp_tree)],
+                &objects,
+                None,
+            ),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = raw_entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    fs::write(
+        bundle_dir.path().join("data.unity3d"),
+        multi_entry_bundle_lz4(&refs),
+    )
+    .unwrap();
+    let (single_serial, _) = run_with_workers(bundle_dir.path(), options(Some("en")), 1, limits);
+    let (single_parallel, _) = run_with_workers(bundle_dir.path(), options(Some("en")), 4, limits);
+    assert_eq!(single_serial.serialized_files, 6);
+    assert_reports_identical(&single_serial, &single_parallel);
+}
+
+#[test]
+fn parallel_and_serial_scans_hit_limits_at_identical_truncation_point() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = root.join("Player_Data");
+    let streaming = data.join("StreamingAssets");
+    fs::create_dir_all(&streaming).unwrap();
+
+    let tmp_tree = tmp_tree_nodes();
+    for f in 0..10 {
+        let mut objects = vec![
+            (
+                1,
+                0,
+                mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+            ),
+            (2, 0, mono_script("Game", "Extra", "Assembly-CSharp.dll")),
+        ];
+        for i in 0..8 {
+            let mut fields = Vec::new();
+            s(
+                &mut fields,
+                &format!("Bounded file {f} line {i} before truncation."),
+            );
+            objects.push((10 + i as i64, 1, mono_behaviour(1, 0, &fields)));
+        }
+        let bytes = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree)],
+            &objects,
+            None,
+        );
+        fs::write(data.join(format!("sharedassets{f:02}.assets")), bytes).unwrap();
+    }
+    for b in 0..4 {
+        let mut objects = vec![(
+            1,
+            0,
+            mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+        )];
+        let mut fields = Vec::new();
+        s(&mut fields, &format!("Bundle {b} text after file cap."));
+        objects.push((10, 1, mono_behaviour(1, 0, &fields)));
+        let raw = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree)],
+            &objects,
+            None,
+        );
+        fs::write(
+            streaming.join(format!("pack_{b:02}.bundle")),
+            bundle(&raw, 2, false, false),
+        )
+        .unwrap();
+    }
+
+    // 1. Hit serialized-file and script-count limits.
+    let tight = super::containers::ScanLimits {
+        max_serialized_files: 5,
+        max_bundle_entries: 4,
+        max_script_count: 3,
+    };
+    let (serial, _) = run_with_workers(root, options(None), 1, tight);
+    let (parallel, _) = run_with_workers(root, options(None), 4, tight);
+    assert!(serial.hit_limit());
+    assert_eq!(serial.serialized_files, 5);
+    assert_reports_identical(&serial, &parallel);
+
+    // 2. Hit per-tier output byte limit mid-scan across multiple files.
+    let mut serial_scan = super::Scan::new(options(None), &|| false, false);
+    serial_scan.remaining[0] = 2048;
+    super::containers::scan_game_configured_for_test(
+        root,
+        &mut serial_scan,
+        1,
+        super::containers::ScanLimits::default(),
+    );
+    let serial_out = serial_scan.into_report().0;
+
+    let mut parallel_scan = super::Scan::new(options(None), &|| false, false);
+    parallel_scan.remaining[0] = 2048;
+    super::containers::scan_game_configured_for_test(
+        root,
+        &mut parallel_scan,
+        4,
+        super::containers::ScanLimits::default(),
+    );
+    let parallel_out = parallel_scan.into_report().0;
+
+    assert!(serial_out.output_limited);
+    assert!(serial_out.hit_limit());
+    assert_reports_identical(&serial_out, &parallel_out);
+}
+
+#[test]
+fn type_tree_layouts_are_built_once_per_type_not_per_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = root.join("Player_Data");
+    let streaming = data.join("StreamingAssets");
+    fs::create_dir_all(&streaming).unwrap();
+
+    let tmp_tree = tmp_tree_nodes();
+    let dlg_tree = dialogue_tree_nodes();
+
+    // 4 loose files + 2 bundles, each with 30 TMP objects + 20 Dialogue objects
+    // = 300 typed objects across 6 files, using only 2 distinct type tree shapes.
+    for f in 0..4 {
+        let mut objects = vec![
+            (
+                1,
+                0,
+                mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+            ),
+            (2, 0, mono_script("Game", "Dialogue", "Assembly-CSharp.dll")),
+        ];
+        let mut next_id = 10_i64;
+        for i in 0..30 {
+            let mut fields = Vec::new();
+            s(&mut fields, &format!("Memo TMP {f}-{i} visible text."));
+            objects.push((next_id, 1, mono_behaviour(1, 0, &fields)));
+            next_id += 1;
+        }
+        for i in 0..20 {
+            let mut fields = Vec::new();
+            s(&mut fields, "Hero");
+            s(&mut fields, &format!("Memo dialogue {f}-{i} spoken text."));
+            objects.push((next_id, 2, mono_behaviour(2, 0, &fields)));
+            next_id += 1;
+        }
+        let bytes = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree), (114, &dlg_tree)],
+            &objects,
+            None,
+        );
+        fs::write(data.join(format!("sharedassets{f}.assets")), bytes).unwrap();
+    }
+    for b in 0..2 {
+        let mut objects = vec![
+            (
+                1,
+                0,
+                mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+            ),
+            (2, 0, mono_script("Game", "Dialogue", "Assembly-CSharp.dll")),
+        ];
+        let mut next_id = 10_i64;
+        for i in 0..30 {
+            let mut fields = Vec::new();
+            s(&mut fields, &format!("Bundle memo TMP {b}-{i} text."));
+            objects.push((next_id, 1, mono_behaviour(1, 0, &fields)));
+            next_id += 1;
+        }
+        for i in 0..20 {
+            let mut fields = Vec::new();
+            s(&mut fields, "Hero");
+            s(&mut fields, &format!("Bundle memo dialogue {b}-{i} text."));
+            objects.push((next_id, 2, mono_behaviour(2, 0, &fields)));
+            next_id += 1;
+        }
+        let raw = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree), (114, &dlg_tree)],
+            &objects,
+            None,
+        );
+        fs::write(
+            streaming.join(format!("pack_{b}.bundle")),
+            bundle(&raw, 2, false, false),
+        )
+        .unwrap();
+    }
+
+    let limits = super::containers::ScanLimits::default();
+    let (serial_report, serial_builds) = run_with_workers(root, options(None), 1, limits);
+    assert_eq!(serial_report.serialized_files, 6);
+    // Built exactly once per distinct type tree across all 6 files and 300 objects.
+    assert_eq!(serial_builds, 2);
+
+    let (parallel_report, parallel_builds) = run_with_workers(root, options(None), 4, limits);
+    assert_reports_identical(&serial_report, &parallel_report);
+    // Even if all 4 workers race on the initial miss, builds stay bounded by
+    // at most types * workers (never 300 objects).
+    assert!(
+        (2..=8).contains(&parallel_builds),
+        "expected memoised layout builds (<= 8), got {parallel_builds}"
+    );
+}
+
+#[test]
+fn parallel_scan_stops_promptly_when_cancelled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = root.join("Player_Data");
+    fs::create_dir_all(&data).unwrap();
+    let tmp_tree = tmp_tree_nodes();
+    for f in 0..16 {
+        let mut objects = vec![(
+            1,
+            0,
+            mono_script("TMPro", "TextMeshProUGUI", "Unity.TextMeshPro.dll"),
+        )];
+        for i in 0..10 {
+            let mut fields = Vec::new();
+            s(&mut fields, &format!("Cancel test {f}-{i} text."));
+            objects.push((10 + i as i64, 1, mono_behaviour(1, 0, &fields)));
+        }
+        let bytes = serialized(
+            22,
+            "2022.3.10f1",
+            &[(115, &[]), (114, &tmp_tree)],
+            &objects,
+            None,
+        );
+        fs::write(data.join(format!("sharedassets{f:02}.assets")), bytes).unwrap();
+    }
+
+    // Cancel immediately: parallel scan must return with zero serialized files merged.
+    let mut scan_now = super::Scan::new(options(None), &|| true, false);
+    super::containers::scan_game_configured_for_test(
+        root,
+        &mut scan_now,
+        4,
+        super::containers::ScanLimits::default(),
+    );
+    let cancelled_report = scan_now.into_report().0;
+    assert_eq!(cancelled_report.serialized_files, 0);
+    assert!(cancelled_report.lines.is_empty());
+
+    // Cancel mid-scan after a few checks: fewer than all 16 files are merged.
+    let polls = AtomicUsize::new(0);
+    let cancel_after = || polls.fetch_add(1, Ordering::Relaxed) >= 40;
+    let mut scan_mid = super::Scan::new(options(None), &cancel_after, false);
+    super::containers::scan_game_configured_for_test(
+        root,
+        &mut scan_mid,
+        4,
+        super::containers::ScanLimits::default(),
+    );
+    let partial = scan_mid.into_report().0;
+    assert!(partial.serialized_files < 16);
 }

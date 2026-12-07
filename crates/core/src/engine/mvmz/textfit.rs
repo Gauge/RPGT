@@ -446,9 +446,9 @@ fn backstop(
     cache: &TranslationCache,
     actor_names: &BTreeSet<&str>,
 ) -> Value {
-    let mut exact = Vec::new();
-    let mut patterns = Vec::new();
-    let mut numeric = Vec::new();
+    use std::collections::HashSet;
+    let (mut exact, mut patterns, mut numeric) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut seen_patterns, mut seen_numeric) = (HashSet::new(), HashSet::new());
     let candidates: BTreeSet<_> = seen
         .iter()
         .map(String::as_str)
@@ -472,7 +472,7 @@ fn backstop(
             if whole && plain_display(source) && runtime_answer(source, answer) {
                 exact.push([source, answer]);
                 if let Some(row) = numeric_pattern(source, answer) {
-                    if !numeric.contains(&row) {
+                    if seen_numeric.insert(row.to_string()) {
                         numeric.push(row);
                     }
                 }
@@ -482,7 +482,7 @@ fn backstop(
                     .then(|| named_pattern(source, answer, actor_names))
                     .flatten()
             }) {
-                if !patterns.contains(&pattern) {
+                if seen_patterns.insert(pattern.to_string()) {
                     patterns.push(pattern);
                 }
             }
@@ -535,30 +535,30 @@ struct Font {
     scripts: &'static [&'static str],
 }
 
-const FONTS: &[Font] = &[
+static FONTS: &[Font] = &[
     Font {
         file: "RPGMrtLatin.ttf",
-        bytes: include_bytes!("../../../../../assets/fonts/RPGMrtLatin.ttf"),
+        bytes: &crate::fonts::LATIN,
         scripts: &["Latin", "Cyrillic"],
     },
     Font {
         file: "RPGMrtCJK.ttf",
-        bytes: include_bytes!("../../../../../assets/fonts/RPGMrtCJK.ttf"),
+        bytes: &crate::fonts::CJK,
         scripts: &["Han", "Hangul"],
     },
     Font {
         file: "RPGMrtThai.ttf",
-        bytes: include_bytes!("../../../../../assets/fonts/RPGMrtThai.ttf"),
+        bytes: &crate::fonts::THAI,
         scripts: &["Thai"],
     },
     Font {
         file: "RPGMrtArabic.ttf",
-        bytes: include_bytes!("../../../../../assets/fonts/RPGMrtArabic.ttf"),
+        bytes: &crate::fonts::ARABIC,
         scripts: &["Arabic"],
     },
     Font {
         file: "RPGMrtHebrew.ttf",
-        bytes: include_bytes!("../../../../../assets/fonts/RPGMrtHebrew.ttf"),
+        bytes: &crate::fonts::HEBREW,
         scripts: &["Hebrew"],
     },
 ];
@@ -587,7 +587,7 @@ pub(crate) fn display_font(language: &str) -> Option<(&'static [u8], &'static [u
     Some((font.bytes, FONT_LICENSE))
 }
 
-const FONT_LICENSE: &[u8] = include_bytes!("../../../../../assets/fonts/OFL.txt");
+static FONT_LICENSE: &[u8] = &crate::fonts::LICENSE;
 const FONT_DIR: &str = "rpgmrt-fonts";
 
 /// All install paths are checked here, including the nested asset directory.
@@ -1194,3 +1194,6 @@ mod backstop_tests {
         assert!(numeric_pattern("灯台10号", "Lighthouse 10").is_none());
     }
 }
+#[cfg(test)]
+#[path = "textfit_tests.rs"]
+mod dedup_tests;

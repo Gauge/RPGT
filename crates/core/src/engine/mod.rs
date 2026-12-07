@@ -43,7 +43,7 @@ pub trait AssetIndex: Send + Sync {
 }
 
 /// An engine's configured data reader and cross-file scan rules.
-pub trait ScanCfg {
+pub trait ScanCfg: Sync {
     fn classify_script_literals(&mut self);
     fn scan_file(&self, game: &Game, file: &str, ex: &mut Extraction);
     fn finish_scan(&self, game: &Game, ex: &mut Extraction);
@@ -186,15 +186,7 @@ pub(crate) trait RuntimeAdapter: Sync {
 
 /// Shared operations without a detected game (e.g. cache validation) use the
 /// text conventions of the currently supported engine.
-pub(crate) trait TextCodes: Sync {
-    fn token_pattern(&self) -> &'static regex::Regex;
-    fn comparison_token<'a>(&self, code: &'a str) -> std::borrow::Cow<'a, str>;
-    fn could_contain_code(&self, text: &str) -> bool;
-    fn is_choice_prefix(&self, code: &str) -> bool;
-    fn is_movable(&self, code: &str) -> bool;
-    fn is_timing(&self, code: &str) -> bool;
-    fn is_position(&self, code: &str) -> bool;
-}
+pub(crate) use crate::codes::TextCodes;
 
 pub(crate) fn text_codes() -> &'static dyn TextCodes {
     default_data().text_codes()

@@ -57,7 +57,10 @@ fn walk(root: &Path) -> Vec<Seen> {
 
 /// The engine a folder's names point to, as the list shows it.
 pub(crate) fn engine_of(root: &Path) -> Option<EngineKind> {
-    let seen = walk(root);
+    engine_of_seen(&walk(root))
+}
+
+fn engine_of_seen(seen: &[Seen]) -> Option<EngineKind> {
     let file = |test: &dyn Fn(&str) -> bool| seen.iter().any(|s| !s.dir && test(&s.name));
     let dir = |test: &dyn Fn(&str) -> bool| seen.iter().any(|s| s.dir && test(&s.name));
     let ext = |e: &str| {
@@ -98,8 +101,8 @@ pub(crate) fn engine_of(root: &Path) -> Option<EngineKind> {
 }
 
 /// Whether the folder holds something a player would start.
-pub(crate) fn has_executable(root: &Path) -> bool {
-    walk(root).iter().any(|s| {
+fn has_executable_seen(seen: &[Seen]) -> bool {
+    seen.iter().any(|s| {
         s.depth <= 2
             && if s.dir {
                 s.name.ends_with(".app")
@@ -114,13 +117,14 @@ pub(crate) fn has_executable(root: &Path) -> bool {
 /// "Unity — not supported", or "Not a game" for a folder with no engine
 /// markers and nothing to start.
 pub(crate) fn label(root: &Path) -> (EngineKind, String) {
-    match engine_of(root) {
+    let seen = walk(root);
+    match engine_of_seen(&seen) {
         Some(EngineKind::Unity) => (
             EngineKind::Unity,
             crate::engine::unity::refusal(root).unwrap_or_else(|| "Unity — not supported".into()),
         ),
         Some(engine) => (engine, format!("{engine} — not supported")),
-        None if has_executable(root) => {
+        None if has_executable_seen(&seen) => {
             (EngineKind::Unknown, "Unknown engine — not supported".into())
         }
         None => (EngineKind::Unknown, "Not a game".into()),

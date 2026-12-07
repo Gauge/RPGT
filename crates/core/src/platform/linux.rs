@@ -1,3 +1,9 @@
+//! Linux platform layer for game launches, Proton discovery, and session cleanup.
+//!
+//! Owns `find_protons`, `game_command`, `spawn_game`, `wait_game`, `InterruptFlag`,
+//! and Linux-specific gamescope, execstack, fontconfig, and isolation helpers.
+//! Docs: `docs/platforms.md`.
+
 mod display;
 mod execstack;
 mod fontconfig;

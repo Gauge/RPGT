@@ -45,7 +45,9 @@ struct Storage {
     input: Region,
     blocks: Vec<Block>,
     lzma_kib: u32,
-    cache: Mutex<Option<(usize, Vec<u8>)>>,
+    /// Shared single-block cache for solid (1-block) bundles so concurrent
+    /// entries do not decompress the same solid LZMA/LZ4 block repeatedly.
+    solid_cache: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
 impl UnityFsBundle {
@@ -179,7 +181,7 @@ impl UnityFsBundle {
                 input: region.clone(),
                 blocks,
                 lzma_kib: limits.max_lzma_memory_kib,
-                cache: Mutex::new(None),
+                solid_cache: Mutex::new(None),
             }),
         })
     }
@@ -194,6 +196,7 @@ impl UnityFsBundle {
                 storage: Arc::clone(&self.storage),
                 start: entry.offset,
                 size: entry.size,
+                cache: Mutex::new(None),
             }),
             0,
             entry.size,
@@ -205,6 +208,9 @@ struct Entry {
     storage: Arc<Storage>,
     start: u64,
     size: u64,
+    /// At most one decompressed block per open entry (so at most one per
+    /// worker thread) when reading multi-block bundles concurrently.
+    cache: Mutex<Option<(usize, Vec<u8>)>>,
 }
 
 impl Source for Entry {
@@ -235,8 +241,36 @@ impl Source for Entry {
                     .input
                     .read_exact_at(block.packed + start as u64, target)
                     .map_err(into_io)?;
+            } else if storage.blocks.len() == 1 {
+                let block_data = {
+                    let mut cache = storage
+                        .solid_cache
+                        .lock()
+                        .map_err(|_| io::Error::other("bundle cache was poisoned"))?;
+                    if let Some(existing) = cache.as_ref() {
+                        Arc::clone(existing)
+                    } else {
+                        let region = storage
+                            .input
+                            .subregion(block.packed, u64::from(block.packed_size))
+                            .map_err(into_io)?;
+                        let input = region
+                            .read_to_vec(u64::from(block.packed_size))
+                            .map_err(into_io)?;
+                        let decoded = Arc::new(
+                            decode(input, block.codec, block.size, storage.lzma_kib)
+                                .map_err(into_io)?,
+                        );
+                        *cache = Some(Arc::clone(&decoded));
+                        decoded
+                    }
+                };
+                let data = block_data
+                    .get(start..start + take)
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                target.copy_from_slice(data);
             } else {
-                let mut cache = storage
+                let mut cache = self
                     .cache
                     .lock()
                     .map_err(|_| io::Error::other("bundle cache was poisoned"))?;

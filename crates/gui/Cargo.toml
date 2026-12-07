@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+full-tests = []
+
 [dependencies]
 rpgt-core = { path = "../core" }
 serde_json.workspace = true
@@ -25,7 +28,7 @@ ureq = { version = "3.5.1", default-features = false, features = ["json", "rustl
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
@@ -34,5 +37,5 @@ rfd = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 fluent-syntax = "=0.12.0"
-rpgt-core = { path = "../core", features = ["gui-test-support"] }
-ttf-parser = "=0.25.1"
+rpgt-test-support = { path = "../test-support" }
+ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }

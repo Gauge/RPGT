@@ -130,7 +130,8 @@ fn affected_files(
     ex: &crate::extract::Extraction<'_>,
     answered: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
-    ex.locations
+    let candidates: BTreeSet<&str> = ex
+        .locations
         .iter()
         .filter(|(_, _, source)| answered.contains(source.as_str()))
         .map(|(file, _, _)| file.as_str())
@@ -147,12 +148,15 @@ fn affected_files(
                 .map(|(file, _, _)| file.as_str()),
         )
         .filter(|file| is_data_file(game, file))
+        .collect();
+    candidates
+        .into_iter()
         // A data file wrapped in a script assignment is written into the
         // copy by Inject; nothing is written mid-game.
         .filter(|file| {
             matches!(
-                data::load_data_file(&layout::data_path(game, file)),
-                Ok((_, None))
+                data::load_data_file_shared(&layout::data_path(game, file)),
+                Ok(cached) if cached.var_name.is_none()
             )
         })
         .map(str::to_owned)
@@ -173,6 +177,113 @@ pub(crate) fn write_live_calls() -> usize {
     WRITE_LIVE_CALLS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[cfg(test)]
+pub(crate) type WriteLiveHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static WRITE_LIVE_HOOK: Mutex<Option<WriteLiveHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_write_live_hook(hook: Option<WriteLiveHook>) -> Option<WriteLiveHook> {
+    std::mem::replace(
+        &mut *WRITE_LIVE_HOOK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        hook,
+    )
+}
+
+type FileLiveResult = (String, Vec<loadtime::Op>, loadtime::Labels);
+
+fn live_file_entry(
+    game: &Game,
+    copy: &Path,
+    ex: &crate::extract::Extraction<'_>,
+    cache: &TranslationCache,
+    file: &str,
+) -> Result<FileLiveResult> {
+    let single = BTreeSet::from([file.to_owned()]);
+    let mut quiet = |_: &str| {};
+    let ((), captured) = data::capture_data_files(|| {
+        crate::workdir::apply_data_files(game, ex, cache, copy, &single, &mut quiet)
+    })?;
+    let original;
+    let translated = match captured.data.get(file) {
+        Some(value) => value,
+        None => {
+            original = data::load_data_file_shared(&layout::data_path(game, file))?;
+            &original.value
+        }
+    };
+    let mut file_labels = loadtime::Labels::default();
+    let (_, ops) = loadtime::file_entry(game, file, translated, &mut file_labels)?;
+    Ok((file.to_owned(), ops, file_labels))
+}
+
+fn collect_live_files(
+    game: &Game,
+    copy: &Path,
+    ex: &crate::extract::Extraction<'_>,
+    cache: &TranslationCache,
+    files: &BTreeSet<String>,
+    parallel: bool,
+) -> Result<(BTreeMap<String, Value>, loadtime::Labels)> {
+    let mut ops_by_file = BTreeMap::new();
+    let mut labels = loadtime::Labels::default();
+    if files.is_empty() {
+        return Ok((ops_by_file, labels));
+    }
+    let entries: Vec<FileLiveResult> = if !parallel || files.len() == 1 {
+        files
+            .iter()
+            .map(|file| live_file_entry(game, copy, ex, cache, file))
+            .collect::<Result<_>>()?
+    } else {
+        let file_list: Vec<&String> = files.iter().collect();
+        let active_snap = crate::engine::snapshot::for_root(&game.path);
+        let workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .clamp(1, file_list.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<Result<FileLiveResult>>>> =
+            Mutex::new((0..file_list.len()).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let file_list = &file_list;
+                let next_idx = &next_idx;
+                let results = &results;
+                let active_snap = active_snap.clone();
+                scope.spawn(move || {
+                    let _guard = active_snap.map(crate::engine::snapshot::enter);
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&file) = file_list.get(idx) else {
+                            break;
+                        };
+                        let outcome = live_file_entry(game, copy, ex, cache, file);
+                        results.lock().unwrap_or_else(|poison| poison.into_inner())[idx] =
+                            Some(outcome);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .into_iter()
+            .map(|slot| slot.expect("every file processed"))
+            .collect::<Result<_>>()?
+    };
+    for (file, ops, file_labels) in entries {
+        ops_by_file.insert(
+            format!("data/{file}"),
+            Value::Array(ops.iter().map(loadtime::Op::to_json).collect()),
+        );
+        labels.merge(file_labels);
+    }
+    Ok((ops_by_file, labels))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_live(
     game: &Game,
@@ -183,32 +294,24 @@ pub(crate) fn write_live(
     rows: &[Value],
     log: &mut dyn FnMut(&str),
 ) -> Result<LiveWritten> {
+    let started = std::time::Instant::now();
     #[cfg(test)]
-    WRITE_LIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let files = affected_files(game, ex, answered);
-    let mut ops_by_file = BTreeMap::new();
-    let mut labels = loadtime::Labels::default();
-    if !files.is_empty() {
-        let mut quiet = |_: &str| {};
-        let ((), captured) = data::capture_data_files(|| {
-            crate::workdir::apply_data_files(game, ex, cache, copy, &files, &mut quiet)
-        })?;
-        for file in &files {
-            let original;
-            let translated = match captured.data.get(file) {
-                Some(value) => value,
-                None => {
-                    original = data::load_data_file(&layout::data_path(game, file))?.0;
-                    &original
-                }
-            };
-            let (_, ops) = loadtime::file_entry(game, file, translated, &mut labels)?;
-            ops_by_file.insert(
-                format!("data/{file}"),
-                Value::Array(ops.iter().map(loadtime::Op::to_json).collect()),
-            );
+    {
+        WRITE_LIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hook = WRITE_LIVE_HOOK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(&game.path);
         }
     }
+    // Reuse a single parsed copy of each affected data file across
+    // affected_files, apply_data_files, and loadtime::file_entry (and across
+    // publishes when the caller holds an outer snapshot for the run).
+    let _snapshot = crate::engine::snapshot::enter_for_game(game);
+    let files = affected_files(game, ex, answered);
+    let (ops_by_file, mut labels) = collect_live_files(game, copy, ex, cache, &files, true)?;
     if answered
         .iter()
         .any(|text| ex.backstop_names.contains(*text))
@@ -251,8 +354,12 @@ pub(crate) fn write_live(
     })?;
     if written != LiveWritten::default() {
         log(&format!(
-            "  load-time live: {} file(s), {} label(s), {} drawn row(s)",
-            written.files, written.labels, written.drawn
+            "  load-time live: {} file(s), {} answer(s), {} label(s), {} drawn row(s) in {} ms",
+            written.files,
+            answered.len(),
+            written.labels,
+            written.drawn,
+            started.elapsed().as_millis()
         ));
     }
     Ok(written)

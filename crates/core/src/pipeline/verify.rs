@@ -1,21 +1,22 @@
 //! Check cache entries and model replies before they can reach a sink.
 
+pub(super) use super::assess::assess_with;
+use super::assess::is_echo;
+pub(crate) use super::assess::{
+    assess, assess_game_locations, assess_locations, assess_locations_for,
+    assess_locations_for_with_threads,
+};
 use super::plan::{BatchPrompt, SceneBatch};
 use super::request::RequestedBatch;
 use crate::activity;
-use crate::cache::{location_key, TranslationCache};
-use crate::characters;
 use crate::codes::{looks_like_meta, BatchLiterals, PreparedLine};
-use crate::detect::Game;
 use crate::engine::mvmz::textfit;
-use crate::extract::{self, Extraction};
 use crate::llm::{self, Llm, ServiceRefusal};
 use crate::scriptcheck::{
     answer_defect, can_keep_unchanged, completeness, leftover_count, repair_json_separator,
     translation_ok_with_speaker, without_kept_names,
 };
-use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 /// Appended to the retry context when a translation came back with words of
 /// the source language still in it: naming the failure is what makes a small
@@ -23,153 +24,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const NO_FOREIGN_NOTE: &str = "COMPLETE TRANSLATION REQUIRED: localize any words, \
     interjections and sound effects still in the source language. Keep proper names \
     unchanged when appropriate and preserve control codes.";
-
-/// Whether a cache entry is usable and whether a person signed it off.
-pub(crate) fn assess(entry: Option<(&str, &Map<String, Value>)>, s: &str) -> (bool, bool) {
-    assess_with(
-        entry,
-        s,
-        &crate::codes::EscapeBoundaries::default(),
-        ("", ""),
-        &[],
-    )
-}
-
-pub(super) fn assess_with(
-    entry: Option<(&str, &Map<String, Value>)>,
-    s: &str,
-    boundaries: &crate::codes::EscapeBoundaries,
-    pair: (&str, &str),
-    terms: &[&str],
-) -> (bool, bool) {
-    let Some((v, meta)) = entry else {
-        return (false, false);
-    };
-    let reviewed = meta
-        .get("reviewed")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false)
-        || crate::cache::explicit_keep(meta);
-    let partial = meta
-        .get("partial")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let kept = meta.get("kept").and_then(|x| x.as_bool()).unwrap_or(false);
-    let usable = !partial
-        && boundaries.safe(s, v)
-        && (reviewed
-            || if kept {
-                s == v && can_keep_unchanged(s, pair.0, pair.1, terms)
-            } else {
-                !is_echo(s, v)
-            });
-    (usable, reviewed)
-}
-
-/// Cache status per unique source whose game has overrides. When a source
-/// occurs more than once, every occurrence must have a usable (or reviewed)
-/// answer before the corresponding flag can be true.
-pub(crate) fn assess_game_locations<'a>(
-    game: &Game,
-    cache: &TranslationCache,
-    ex: &'a Extraction<'_>,
-) -> anyhow::Result<HashMap<&'a str, (bool, bool)>> {
-    let file = characters::keep_resources(game, (&cache.source_lang, &cache.target_lang))?;
-    Ok(assess_locations(cache, ex, &characters::kept_names(&file)))
-}
-
-pub(crate) fn assess_locations<'a>(
-    cache: &TranslationCache,
-    ex: &'a Extraction<'_>,
-    terms: &[&str],
-) -> HashMap<&'a str, (bool, bool)> {
-    assess_locations_for(cache, ex, terms, None)
-}
-
-/// Assess cached answers for extracted locations. When `only` is `Some`, only
-/// sources in `only` are assessed, avoiding O(whole game) work on live rounds.
-pub(crate) fn assess_locations_for<'a>(
-    cache: &TranslationCache,
-    ex: &'a Extraction<'_>,
-    terms: &[&str],
-    only: Option<&HashSet<String>>,
-) -> HashMap<&'a str, (bool, bool)> {
-    let assess_entry = |entry: Option<(&str, &Map<String, Value>)>, source: &str| {
-        let (mut usable, reviewed) = assess_with(
-            entry,
-            source,
-            ex.escape_scopes.for_source(source),
-            (&cache.source_lang, &cache.target_lang),
-            terms,
-        );
-        if !reviewed
-            && entry.is_some_and(|(answer, meta)| {
-                let answer = answer.trim();
-                meta.get("batch_checked") != Some(&Value::Bool(true))
-                    && source.trim() != answer
-                    && ex.seen.contains(answer)
-            })
-        {
-            usable = false;
-        }
-        (usable, reviewed)
-    };
-    let mut location_flags = HashMap::<&str, (bool, bool)>::new();
-    match only {
-        Some(wanted) => {
-            for source in wanted {
-                if let Some(source) = ex.seen.get(source) {
-                    let entry = cache.get_with_meta(source);
-                    if entry.is_some() {
-                        location_flags.insert(source.as_str(), assess_entry(entry, source));
-                    }
-                }
-            }
-        }
-        None => {
-            for source in &ex.unique {
-                let entry = cache.get_with_meta(source);
-                if entry.is_some() {
-                    location_flags.insert(source, assess_entry(entry, source));
-                }
-            }
-        }
-    }
-    if cache.has_overrides() {
-        let assess_at = |file: &str, path: &[extract::Seg], offset, source: &str| {
-            assess_entry(
-                cache
-                    .override_at(&location_key(file, path, offset), source)
-                    .or_else(|| cache.get_with_meta(source)),
-                source,
-            )
-        };
-        let mut overrides = HashMap::new();
-        for (file, path, source) in &ex.locations {
-            if only.is_some_and(|wanted| !wanted.contains(source.as_str())) {
-                continue;
-            }
-            let flags = overrides.entry(source.as_str()).or_insert((true, true));
-            let (usable, reviewed) = assess_at(file, path, None, source);
-            *flags = (flags.0 && usable, flags.1 && reviewed);
-        }
-        for lit in &ex.script_lits {
-            if only.is_some_and(|wanted| !wanted.contains(lit.value.as_str())) {
-                continue;
-            }
-            let flags = overrides.entry(lit.value.as_str()).or_insert((true, true));
-            let (usable, reviewed) =
-                assess_at(&lit.relfile, &lit.path, Some(lit.start), &lit.value);
-            *flags = (flags.0 && usable, flags.1 && reviewed);
-        }
-        location_flags.extend(overrides);
-    }
-    location_flags
-}
-
-fn is_echo(source: &str, answer: &str) -> bool {
-    source == answer && crate::rpgmaker::has_letter(&crate::codes::display_text(source))
-}
 
 /// The same checked result is used by the game pipeline and benchmark.
 pub enum CheckedAnswer {
@@ -734,6 +588,7 @@ impl Verify<'_> {
         items: &[PreparedLine<'_>],
         results: &[anyhow::Result<Option<String>>],
         other_sources: &BatchLiterals<'_>,
+        released_slot: bool,
         rejected: &mut dyn FnMut(usize, &str, Option<&str>),
     ) -> Vec<(usize, RowAnswer)> {
         use std::sync::{
@@ -856,13 +711,18 @@ impl Verify<'_> {
         }
 
         // Current thread always runs work inline so a full pool cannot deadlock.
-        loop {
-            let pos = shared.next.fetch_add(1, Ordering::AcqRel);
-            if pos >= shared.indices.len() {
-                break;
+        // If this worker released its initial slot before verify, acquire a slot
+        // while running inline re-asks and drop it before waiting on subtasks.
+        if shared.next.load(Ordering::Acquire) < shared.indices.len() {
+            let _slot_guard = released_slot.then(|| pool.acquire_slot());
+            loop {
+                let pos = shared.next.fetch_add(1, Ordering::AcqRel);
+                if pos >= shared.indices.len() {
+                    break;
+                }
+                let (row, note) = run_one(&shared, pos, llm);
+                finish_one(&shared, pos, Ok((row, note, None)));
             }
-            let (row, note) = run_one(&shared, pos, llm);
-            finish_one(&shared, pos, Ok((row, note, None)));
         }
 
         let (lock, cvar) = &shared.remaining;
@@ -895,6 +755,7 @@ impl Verify<'_> {
         llm: &Llm,
         prompt: &BatchPrompt,
         requested: RequestedBatch<'_>,
+        released_slot: bool,
         mut rejected: impl FnMut(usize, &str, Option<&str>),
     ) -> VerifiedBatch {
         let batch = &scene_batch.texts;
@@ -917,7 +778,9 @@ impl Verify<'_> {
                 .and_then(|reply| reply.as_deref())
                 .and_then(|reply| items[idx].restore(reply))
         };
-        let pool = (items.len() > 1).then(|| llm.work_pool()).flatten();
+        let pool = (items.len() > 1 || released_slot)
+            .then(|| llm.work_pool())
+            .flatten();
         let mut shift = ShiftCounts::default();
         let mut answers: Vec<RowAnswer> = if let Some(pool) = &pool {
             let mut slots: Vec<Option<RowAnswer>> = (0..items.len()).map(|_| None).collect();
@@ -969,6 +832,7 @@ impl Verify<'_> {
                     &items,
                     &results,
                     &other_sources,
+                    released_slot,
                     &mut rejected,
                 ) {
                     if other_sources.shifted(idx) {
@@ -979,7 +843,8 @@ impl Verify<'_> {
                     }
                     slots[idx] = Some(checked);
                 }
-            } else {
+            } else if !to_retry.is_empty() {
+                let _slot_guard = released_slot.then(|| pool.acquire_slot());
                 for idx in to_retry {
                     let checked = self.check_row(
                         idx,
@@ -1058,6 +923,7 @@ impl Verify<'_> {
                         &items,
                         &results,
                         &other_sources,
+                        released_slot,
                         &mut rejected,
                     ) {
                         let before = &finals[idx].0;
@@ -1065,7 +931,8 @@ impl Verify<'_> {
                         shift.changed += usize::from(checked.0.text() != *before);
                         answers[idx] = checked;
                     }
-                } else {
+                } else if !shifted_indices.is_empty() {
+                    let _slot_guard = released_slot.then(|| pool.acquire_slot());
                     for idx in shifted_indices {
                         let before = &finals[idx].0;
                         answers[idx] = self.check_row(

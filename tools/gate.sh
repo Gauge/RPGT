@@ -39,6 +39,28 @@ step() {
   "$@"
 }
 
+warn_large_files() {
+  local hits count
+  hits=$(find src crates/*/src -type f -name '*.rs' \
+    ! -path '*/tests/*' \
+    ! -path 'src/bin/*' \
+    ! -name 'tests.rs' \
+    ! -name '*_tests.rs' \
+    ! -name 'test_*.rs' \
+    ! -path 'crates/gui/src/gui/screenshots.rs' \
+    -print0 \
+    | xargs -0 -r wc -l \
+    | awk '$2 != "total" && $1 > 1200 { printf "  %5d  %s\n", $1, $2 }' \
+    | sort -rn)
+  if [ -n "$hits" ]; then
+    count=$(printf '%s\n' "$hits" | wc -l)
+    printf 'gate(%s): warning: %s production .rs files exceed 1200 lines (baseline in tests/file_size_baseline.txt):\n%s\n' \
+      "$mode" "$count" "$hits" >&2
+  fi
+}
+
+step bash tools/check-public-guard.sh
+warn_large_files
 step cargo fmt --all --check
 step cargo clippy --workspace --all-targets --features full-tests -- -D warnings
 step cargo test --workspace --no-fail-fast "${tier[@]}" "$@"

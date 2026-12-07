@@ -5,7 +5,7 @@
 use super::lines::Coded;
 use crate::config::Settings;
 use crate::detect::Game;
-use crate::lang::selection as language;
+use crate::flow as language;
 use crate::pipeline::Ctl;
 use crate::scriptcheck;
 use anyhow::Result;

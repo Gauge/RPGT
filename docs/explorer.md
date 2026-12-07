@@ -190,6 +190,3 @@ can evade this sweep. A native modal dialog, a script that blocks the JS
 thread or an engine crash can stop the run; the parent process bounds that
 case. A completed sweep measures the surfaces it exercised. Counts are
 comparable across runs only with the same game revision and run settings.
-
-The 1.0 sweep of the sample library is in the
-[records](records-2026-11.md#explorer-sweep-for-10).

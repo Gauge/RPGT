@@ -155,13 +155,11 @@ impl Managed {
         }
     }
 
-    pub fn read(
+    fn resolve_shape(
         &mut self,
         script: &MonoScript,
-        region: Region,
-        big_endian: bool,
         through: Option<&'static str>,
-    ) -> Result<TypeValue> {
+    ) -> Result<Arc<Shape>> {
         if self.dirs.is_empty() {
             return Err(MissingManagedSchema);
         }
@@ -214,18 +212,49 @@ impl Managed {
             }
             self.schemas.insert(identity.clone(), result);
         }
-        let shape = self
-            .schemas
+        self.schemas
             .get(&identity)
             .ok_or(MissingManagedSchema)?
-            .as_ref()
-            .map_err(|kind| *kind)?;
+            .clone()
+    }
+
+    fn decode_shape(
+        shape: &Shape,
+        region: Region,
+        big_endian: bool,
+        through: Option<&'static str>,
+    ) -> Result<TypeValue> {
         let decoder = Decoder::new(region, big_endian);
         if through.is_some() {
             decoder.display(shape)
         } else {
             decoder.decode(shape)
         }
+    }
+
+    pub fn read_locked(
+        managed: &std::sync::Mutex<Self>,
+        script: &MonoScript,
+        region: Region,
+        big_endian: bool,
+        through: Option<&'static str>,
+    ) -> Result<TypeValue> {
+        let shape = {
+            let mut guard = managed.lock().map_err(|_| InvalidData)?;
+            guard.resolve_shape(script, through)?
+        };
+        Self::decode_shape(&shape, region, big_endian, through)
+    }
+
+    pub fn read(
+        &mut self,
+        script: &MonoScript,
+        region: Region,
+        big_endian: bool,
+        through: Option<&'static str>,
+    ) -> Result<TypeValue> {
+        let shape = self.resolve_shape(script, through)?;
+        Self::decode_shape(&shape, region, big_endian, through)
     }
 
     fn load_assembly(&mut self, name: &str) -> Result<Arc<Assembly>> {

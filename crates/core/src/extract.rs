@@ -3,6 +3,7 @@
 use crate::detect::Game;
 use crate::engine::{AssetIndex, ScanCfg};
 use anyhow::Result;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Default)]
@@ -120,11 +121,34 @@ pub fn format_location(path: &[Seg], command: Option<(usize, usize)>) -> String 
     out
 }
 
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum Section {
+    OnScreen,
+    Menus,
+    Story,
+    Other,
+    Area,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SectionRank {
+    pub section: Section,
+    pub weight: u8,
+}
+
+impl SectionRank {
+    pub(crate) const fn base(section: Section) -> Self {
+        Self { section, weight: 1 }
+    }
+}
+
 pub struct Extraction<'a> {
     pub locations: Vec<(String, Vec<Seg>, String)>,
     pub unique: Vec<String>,
     pub(crate) seen: HashSet<String>,
-    pub(crate) sections: HashMap<String, crate::pipeline::SectionRank>,
+    pub(crate) sections: HashMap<String, SectionRank>,
     pub stats: BTreeMap<String, usize>,
     pub skipped_assets: usize,
     pub skipped_code: usize,
@@ -220,6 +244,69 @@ impl<'a> Extraction<'a> {
 
     pub fn total(&self) -> usize {
         self.locations.len()
+    }
+
+    /// Merge a per-file shard into `self` in deterministic file order.
+    fn merge_shard(&mut self, shard: Extraction<'a>) {
+        self.locations.extend(shard.locations);
+        for s in shard.unique {
+            if self.seen.insert(s.clone()) {
+                self.unique.push(s);
+            }
+        }
+        for (k, rank) in shard.sections {
+            self.sections
+                .entry(k)
+                .and_modify(|e| {
+                    if (rank.section, rank.weight) < (e.section, e.weight) {
+                        *e = rank;
+                    }
+                })
+                .or_insert(rank);
+        }
+        for (k, v) in shard.stats {
+            *self.stats.entry(k).or_insert(0) += v;
+        }
+        self.skipped_assets += shard.skipped_assets;
+        self.skipped_code += shard.skipped_code;
+        self.skipped_params += shard.skipped_params;
+        self.plugin_params_typed_accepted += shard.plugin_params_typed_accepted;
+        self.plugin_params_typed_refused += shard.plugin_params_typed_refused;
+        self.plugin_command_args += shard.plugin_command_args;
+        self.actor_changes += shard.actor_changes;
+        self.actor_names.extend(shard.actor_names);
+        self.name_box_names.extend(shard.name_box_names);
+        self.name_box_locations.extend(shard.name_box_locations);
+        for (k, v) in shard.escape_scopes.show_text {
+            *self.escape_scopes.show_text.entry(k).or_insert(0) += v;
+        }
+        self.skipped_scripts += shard.skipped_scripts;
+        self.script_literals.extend(shard.script_literals);
+        self.backstop_names.extend(shard.backstop_names);
+        self.font_names.extend(shard.font_names);
+        self.script_lits.extend(shard.script_lits);
+        self.ordered_dialogue_files
+            .extend(shard.ordered_dialogue_files);
+        self.script_seen += shard.script_seen;
+        self.script_display += shard.script_display;
+        self.script_refused += shard.script_refused;
+        self.script_broken += shard.script_broken;
+        for (k, v) in shard.script_sinks {
+            *self.script_sinks.entry(k).or_insert(0) += v;
+        }
+        for (k, exs) in shard.script_examples {
+            let entry = self.script_examples.entry(k).or_default();
+            for one in exs {
+                if entry.len() < 3 && !entry.contains(&one) {
+                    entry.push(one);
+                }
+            }
+        }
+        for (k, (seen, display)) in shard.script_files {
+            let entry = self.script_files.entry(k).or_insert((0, 0));
+            entry.0 += seen;
+            entry.1 += display;
+        }
     }
 
     /// A copy that outlives the asset index it was scanned with. The index
@@ -332,20 +419,277 @@ pub(crate) fn extract_with_step<'a>(
     let mut ex = Extraction::new(assets);
     let files = engine.data_files(g);
     let total = files.len();
-    for (i, fname) in files.iter().enumerate() {
-        // A file this reader cannot open (encrypted, corrupted) is still a step:
-        // skipping it would leave the bar short of its own total for a reason
-        // the user can neither see nor act on.
-        cfg.scan_file(g, fname, &mut ex);
-        if let Some(p) = progress.as_mut() {
-            p(&ExtractStep {
-                done: i + 1,
-                total,
-                file: fname.clone(),
-                strings: ex.unique.len(),
-            })?;
+    if total <= 1 {
+        for (i, fname) in files.iter().enumerate() {
+            // A file this reader cannot open (encrypted, corrupted) is still a step:
+            // skipping it would leave the bar short of its own total for a reason
+            // the user can neither see nor act on.
+            cfg.scan_file(g, fname, &mut ex);
+            if let Some(p) = progress.as_mut() {
+                p(&ExtractStep {
+                    done: i + 1,
+                    total,
+                    file: fname.clone(),
+                    strings: ex.unique.len(),
+                })?;
+            }
+        }
+    } else if progress.is_none() {
+        let shards: Vec<Extraction<'a>> = files
+            .par_iter()
+            .map(|fname| {
+                let mut shard = Extraction::new(assets);
+                cfg.scan_file(g, fname, &mut shard);
+                shard
+            })
+            .collect();
+        for shard in shards {
+            ex.merge_shard(shard);
+        }
+    } else {
+        // Scan in parallel chunks and merge in walk order so the progress hook
+        // receives every file in order and cancellation stops promptly.
+        let chunk_size = (rayon::current_num_threads().max(1) * 4).max(32);
+        for (chunk_idx, chunk) in files.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            let shards: Vec<Extraction<'a>> = chunk
+                .par_iter()
+                .map(|fname| {
+                    let mut shard = Extraction::new(assets);
+                    cfg.scan_file(g, fname, &mut shard);
+                    shard
+                })
+                .collect();
+            for (offset, shard) in shards.into_iter().enumerate() {
+                let i = base + offset;
+                ex.merge_shard(shard);
+                if let Some(p) = progress.as_mut() {
+                    p(&ExtractStep {
+                        done: i + 1,
+                        total,
+                        file: files[i].clone(),
+                        strings: ex.unique.len(),
+                    })?;
+                }
+            }
         }
     }
     cfg.finish_scan(g, &mut ex);
     Ok(ex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical_extraction(ex: &Extraction<'_>) -> String {
+        let mut sections: Vec<_> = ex
+            .sections
+            .iter()
+            .map(|(k, r)| (k.clone(), r.section, r.weight))
+            .collect();
+        sections.sort();
+        let mut seen: Vec<_> = ex.seen.iter().cloned().collect();
+        seen.sort();
+        let mut script_literals: Vec<_> = ex.script_literals.iter().cloned().collect();
+        script_literals.sort();
+        let mut font_names: Vec<_> = ex.font_names.iter().cloned().collect();
+        font_names.sort();
+        let script_lits: Vec<_> = ex
+            .script_lits
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "relfile": l.relfile,
+                    "path": format!("{:?}", l.path),
+                    "command": l.command,
+                    "command_source": l.command_source.as_deref(),
+                    "start": l.start,
+                    "end": l.end,
+                    "quote": l.quote,
+                    "source": l.source.as_ref(),
+                    "value": l.value,
+                    "sink": l.sink,
+                })
+            })
+            .collect();
+        let locations: Vec<_> = ex
+            .locations
+            .iter()
+            .map(|(f, p, v)| (f, format!("{p:?}"), v))
+            .collect();
+        let name_box_locations: Vec<_> = ex
+            .name_box_locations
+            .iter()
+            .map(|(f, p, v)| (f, format!("{p:?}"), v))
+            .collect();
+        serde_json::to_string(&serde_json::json!({
+            "locations": locations,
+            "unique": ex.unique,
+            "seen": seen,
+            "sections": sections,
+            "stats": ex.stats,
+            "skipped_assets": ex.skipped_assets,
+            "skipped_code": ex.skipped_code,
+            "skipped_params": ex.skipped_params,
+            "plugin_params_typed_accepted": ex.plugin_params_typed_accepted,
+            "plugin_params_typed_refused": ex.plugin_params_typed_refused,
+            "plugin_command_args": ex.plugin_command_args,
+            "actor_changes": ex.actor_changes,
+            "actor_names": ex.actor_names,
+            "name_box_names": ex.name_box_names,
+            "name_box_locations": name_box_locations,
+            "escape_show_text": ex.escape_scopes.show_text,
+            "skipped_scripts": ex.skipped_scripts,
+            "script_literals": script_literals,
+            "backstop_names": ex.backstop_names,
+            "font_names": font_names,
+            "script_lits": script_lits,
+            "ordered_dialogue_files": ex.ordered_dialogue_files,
+            "script_seen": ex.script_seen,
+            "script_display": ex.script_display,
+            "script_refused": ex.script_refused,
+            "script_broken": ex.script_broken,
+            "script_sinks": ex.script_sinks,
+            "script_examples": ex.script_examples,
+            "script_files": ex.script_files,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parallel_and_serial_extraction_are_identical() {
+        let dir = std::env::temp_dir().join(format!("rpgt-extract-det-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("js")).unwrap();
+        std::fs::write(dir.join("js/rmmz_core.js"), "//").unwrap();
+        std::fs::write(
+            dir.join("data/System.json"),
+            r#"{"gameTitle":"Test Title","currencyUnit":"G","terms":{"basic":["LV","HP"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("data/Actors.json"),
+            r#"[null,{"id":1,"name":"Hero","nickname":"Brave","profile":"A traveler."}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("data/CommonEvents.json"),
+            r#"[null,{"id":1,"name":"CE1","list":[
+                {"code":101,"indent":0,"parameters":["",0,0,2,"Speaker"]},
+                {"code":401,"indent":0,"parameters":["Shared line across files."]},
+                {"code":355,"indent":0,"parameters":["$gameMessage.add('Script display line');"]},
+                {"code":355,"indent":0,"parameters":["if (x === 'Refused token') {}"]},
+                {"code":0,"indent":0,"parameters":[]}
+            ]}]"#,
+        )
+        .unwrap();
+
+        let mut map_infos = vec![serde_json::Value::Null];
+        for id in 1..=20 {
+            map_infos.push(serde_json::json!({"id": id, "name": format!("Map {id}"), "order": id}));
+            let map = serde_json::json!({
+                "displayName": format!("Area {id}"),
+                "events": [null, {
+                    "id": 1,
+                    "name": "EV001",
+                    "pages": [{
+                        "list": [
+                            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2, "Guide"]},
+                            {"code": 401, "indent": 0, "parameters": [format!("Line from map {id}.")]},
+                            {"code": 401, "indent": 0, "parameters": ["Shared line across files."]},
+                            {"code": 102, "indent": 0, "parameters": [[format!("Go to {id}"), "Cancel"], 1, 0, 2, 0]},
+                            {"code": 355, "indent": 0, "parameters": [format!("$gameMessage.add('Map {id} script');")]},
+                            {"code": 0, "indent": 0, "parameters": []}
+                        ]
+                    }]
+                }]
+            });
+            std::fs::write(
+                dir.join(format!("data/Map{id:03}.json")),
+                serde_json::to_string(&map).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("data/MapInfos.json"),
+            serde_json::to_string(&map_infos).unwrap(),
+        )
+        .unwrap();
+
+        let game = Game::detect(dir.to_str().unwrap()).unwrap();
+        let cfg = crate::engine::scan_cfg(&crate::config::Settings::default(), &game).unwrap();
+        let assets = game.assets();
+
+        let serial_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let parallel_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let ex_serial = serial_pool
+            .install(|| extract(&game, cfg.as_ref(), assets.as_ref()))
+            .unwrap();
+        let ex_parallel = parallel_pool
+            .install(|| extract(&game, cfg.as_ref(), assets.as_ref()))
+            .unwrap();
+
+        // Reference: single-loop serial walk without sharding or merging.
+        let mut ex_direct = Extraction::new(assets.as_ref());
+        for fname in crate::engine::data_for(&game).data_files(&game) {
+            cfg.scan_file(&game, &fname, &mut ex_direct);
+        }
+        cfg.finish_scan(&game, &mut ex_direct);
+
+        assert!(ex_direct.unique.len() > 40);
+        assert!(!ex_direct.script_lits.is_empty());
+        let direct_canon = canonical_extraction(&ex_direct);
+        assert_eq!(
+            direct_canon,
+            canonical_extraction(&ex_serial),
+            "direct serial and 1-thread sharded extractions must be identical"
+        );
+        assert_eq!(
+            direct_canon,
+            canonical_extraction(&ex_parallel),
+            "1-thread and 4-thread extractions must be byte-for-byte identical"
+        );
+
+        let mut steps_serial = Vec::new();
+        let ex_step_serial = serial_pool
+            .install(|| {
+                extract_with_progress(
+                    &game,
+                    cfg.as_ref(),
+                    assets.as_ref(),
+                    Some(&mut |st: &ExtractStep| {
+                        steps_serial.push((st.done, st.total, st.file.clone(), st.strings));
+                    }),
+                )
+            })
+            .unwrap();
+        let mut steps_parallel = Vec::new();
+        let ex_step_parallel = parallel_pool
+            .install(|| {
+                extract_with_progress(
+                    &game,
+                    cfg.as_ref(),
+                    assets.as_ref(),
+                    Some(&mut |st: &ExtractStep| {
+                        steps_parallel.push((st.done, st.total, st.file.clone(), st.strings));
+                    }),
+                )
+            })
+            .unwrap();
+        assert_eq!(steps_serial, steps_parallel);
+        assert_eq!(
+            canonical_extraction(&ex_step_serial),
+            canonical_extraction(&ex_step_parallel)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

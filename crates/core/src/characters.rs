@@ -52,7 +52,7 @@ pub struct Row {
     pub mentioned: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct Candidate {
     profile: String,
     spoken: usize,
@@ -64,6 +64,7 @@ struct Candidate {
 /// Character candidates and per-line mentions derived from the game's scan.
 /// Depends only on the game files, not on the per-pair resource file, so a
 /// play session builds it once and shares it across Auto fix rounds.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Scanned {
     candidates: BTreeMap<String, Candidate>,
     names_by_line: HashMap<String, Vec<String>>,
@@ -71,6 +72,18 @@ pub(crate) struct Scanned {
 
 impl Scanned {
     pub(crate) fn new(game: &Game, scenes: &[Scene], labels: &BTreeSet<String>) -> Result<Self> {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        Self::new_with_threads(game, scenes, labels, threads)
+    }
+
+    pub(crate) fn new_with_threads(
+        game: &Game,
+        scenes: &[Scene],
+        labels: &BTreeSet<String>,
+        threads: usize,
+    ) -> Result<Self> {
         let mut candidates = BTreeMap::<String, Candidate>::new();
         let mut aliases = BTreeMap::<String, BTreeSet<String>>::new();
         let mut actors_by_id = HashMap::new();
@@ -115,51 +128,123 @@ impl Scanned {
         let matcher = regex::RegexSet::new(patterns).context("building character name index")?;
         let mut names_by_line = HashMap::new();
         let actor_codes = regex::Regex::new(r"\\[Nn]\[([0-9]+)\]").expect("actor code pattern");
-        for line in scenes
+        let lines: Vec<&scene::Line> = scenes
             .iter()
             .flat_map(|scene| &scene.lines)
             .filter(|line| !line.name)
-        {
+            .collect();
+        let workers = threads.clamp(1, 16);
+        fn match_line<'a>(
+            line: &'a scene::Line,
+            matcher: &regex::RegexSet,
+            aliases: &'a [(String, BTreeSet<String>)],
+            actor_codes: &regex::Regex,
+            actors_by_id: &'a HashMap<usize, String>,
+        ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
             let speaker = line
                 .speaker
                 .as_ref()
-                .and_then(|speaker| speaker.name.as_ref());
-            let mentioned: BTreeSet<_> = matcher
+                .and_then(|speaker| speaker.name.as_deref());
+            let mentioned: BTreeSet<&'a str> = matcher
                 .matches(&line.source)
                 .iter()
-                .flat_map(|index| &aliases[index].1)
+                .flat_map(|index| aliases[index].1.iter().map(String::as_str))
                 .chain(
                     actor_codes
                         .captures_iter(&line.source)
-                        .filter_map(|capture| actors_by_id.get(&capture[1].parse::<usize>().ok()?)),
+                        .filter_map(|capture| {
+                            actors_by_id
+                                .get(&capture[1].parse::<usize>().ok()?)
+                                .map(String::as_str)
+                        }),
                 )
                 .collect();
-            let people: BTreeSet<_> = mentioned.iter().copied().chain(speaker).collect();
-            for name in &people {
-                let candidate = candidates.get_mut(*name).expect("known character");
-                let speaking = speaker == Some(*name);
-                candidate.spoken += usize::from(speaking);
-                candidate.mentioned += usize::from(mentioned.contains(name));
-                let excerpt: String = line.source.chars().take(200).collect();
-                if speaking {
-                    if candidate.spoken_examples.len() < 4
-                        && !candidate.spoken_examples.contains(&excerpt)
-                    {
-                        candidate.spoken_examples.push(excerpt);
-                    }
-                } else if candidate.mentioned_examples.len() < 8
-                    && !candidate
-                        .mentioned_examples
-                        .iter()
-                        .any(|(_, text)| text == &excerpt)
-                {
-                    candidate
-                        .mentioned_examples
-                        .push((speaker.cloned(), excerpt));
+            let people: BTreeSet<&'a str> = mentioned.iter().copied().chain(speaker).collect();
+            (mentioned, people)
+        }
+        let mut apply_match =
+            |line: &scene::Line, mentioned: BTreeSet<&str>, people: BTreeSet<&str>| {
+                if people.is_empty() {
+                    return;
                 }
+                let speaker = line
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| speaker.name.as_deref());
+                for &name in &people {
+                    let candidate = candidates.get_mut(name).expect("known character");
+                    let speaking = speaker == Some(name);
+                    candidate.spoken += usize::from(speaking);
+                    candidate.mentioned += usize::from(mentioned.contains(name));
+                    let excerpt: String = line.source.chars().take(200).collect();
+                    if speaking {
+                        if candidate.spoken_examples.len() < 4
+                            && !candidate.spoken_examples.contains(&excerpt)
+                        {
+                            candidate.spoken_examples.push(excerpt);
+                        }
+                    } else if candidate.mentioned_examples.len() < 8
+                        && !candidate
+                            .mentioned_examples
+                            .iter()
+                            .any(|(_, text)| text == &excerpt)
+                    {
+                        candidate
+                            .mentioned_examples
+                            .push((speaker.map(str::to_owned), excerpt));
+                    }
+                }
+                names_by_line.insert(
+                    line.key.clone(),
+                    people.into_iter().map(str::to_owned).collect(),
+                );
+            };
+
+        if workers <= 1 || lines.len() < 512 {
+            for line in lines {
+                let (mentioned, people) =
+                    match_line(line, &matcher, &aliases, &actor_codes, &actors_by_id);
+                apply_match(line, mentioned, people);
             }
-            if !people.is_empty() {
-                names_by_line.insert(line.key.clone(), people.into_iter().cloned().collect());
+        } else {
+            let chunk_size = lines.len().div_ceil(workers);
+            let matcher_ref = &matcher;
+            let aliases_ref = &aliases;
+            let codes_ref = &actor_codes;
+            let actors_ref = &actors_by_id;
+            let chunks: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = lines
+                    .chunks(chunk_size)
+                    .enumerate()
+                    .map(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * chunk_size;
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            for (offset, &line) in chunk.iter().enumerate() {
+                                let (mentioned, people) = match_line(
+                                    line,
+                                    matcher_ref,
+                                    aliases_ref,
+                                    codes_ref,
+                                    actors_ref,
+                                );
+                                if !people.is_empty() {
+                                    out.push((base + offset, mentioned, people));
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("characters scan worker"))
+                    .collect()
+            });
+            for chunk in chunks {
+                for (line_idx, mentioned, people) in chunk {
+                    apply_match(lines[line_idx], mentioned, people);
+                }
             }
         }
         Ok(Self {

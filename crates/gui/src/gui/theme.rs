@@ -14,23 +14,11 @@ pub(super) const WARN: Color32 = Color32::from_rgb(245, 192, 92);
 pub(super) const ERROR: Color32 = Color32::from_rgb(255, 154, 154);
 pub(super) const TOUCH: f32 = 36.0;
 
-pub(super) const FONT_BYTES: &[(&str, &[u8])] = &[
-    (
-        "latin",
-        include_bytes!("../../../../assets/fonts/RPGMrtLatin.ttf"),
-    ),
-    (
-        "cjk",
-        include_bytes!("../../../../assets/fonts/RPGMrtCJK.ttf"),
-    ),
-    (
-        "symbols",
-        include_bytes!("../../../../assets/fonts/RPGMrtSymbols.ttf"),
-    ),
-    (
-        "thai",
-        include_bytes!("../../../../assets/fonts/RPGMrtThai.ttf"),
-    ),
+pub(super) static FONT_BYTES: &[(&str, &[u8])] = &[
+    ("latin", &rpgt_core::fonts::LATIN),
+    ("cjk", &rpgt_core::fonts::CJK),
+    ("symbols", &rpgt_core::fonts::SYMBOLS),
+    ("thai", &rpgt_core::fonts::THAI),
 ];
 
 pub(super) fn install(ctx: &egui::Context) {

@@ -254,3 +254,44 @@ fn a_mode_switch_aborts_when_data_in_the_copy_cannot_be_read() {
     assert!(outside_changes(&game, &copy).is_err());
     assert!(record_written(&game, &copy, &BTreeSet::new()).is_err());
 }
+
+#[test]
+fn read_written_pins_version_and_parse_errors() {
+    let dir = Scratch::new("written-pin");
+    let copy = dir.0.join("copy");
+    let path = crate::game_store::copy_path(&copy, WRITTEN);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // Valid v1 — parsed once without an intermediate Value map
+    std::fs::write(&path, br#"{"v":1,"files":{"Map001.json":"abc"}}"#).unwrap();
+    let (written, parses, map_parses) =
+        crate::config::count_json_record_parses(|| read_written(&copy));
+    let written = written.unwrap();
+    assert_eq!((parses, map_parses), (1, 0));
+    assert_eq!(written.v, 1);
+    assert_eq!(
+        written.files.get("Map001.json").map(String::as_str),
+        Some("abc")
+    );
+
+    // Missing version -> None
+    std::fs::write(&path, br#"{"files":{"Map001.json":"abc"}}"#).unwrap();
+    assert!(read_written(&copy).is_none());
+
+    // Newer format version (same schema and changed schema) -> None
+    for payload in [
+        br#"{"v":2,"files":{"Map001.json":"abc"}}"#.as_slice(),
+        br#"{"v":2}"#.as_slice(),
+    ] {
+        std::fs::write(&path, payload).unwrap();
+        assert!(read_written(&copy).is_none());
+    }
+
+    // Corrupt JSON -> None
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(read_written(&copy).is_none());
+
+    // Empty file -> None
+    std::fs::write(&path, b"").unwrap();
+    assert!(read_written(&copy).is_none());
+}

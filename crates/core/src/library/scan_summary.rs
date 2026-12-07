@@ -361,7 +361,7 @@ fn fingerprint(
     let source = match source {
         Some(source) => Some(source),
         None => {
-            discovered = crate::lang::selection::effective_source_language(cfg, None, &game.path)?;
+            discovered = crate::flow::effective_source_language(cfg, None, &game.path)?;
             discovered.as_deref()
         }
     };

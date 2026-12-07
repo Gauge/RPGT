@@ -156,7 +156,7 @@ settings! {
         endpoint_translation_only: bool,
         connection_key_warning: String,
         timeout: i64,
-        accepted_licences: Vec<crate::runtime::LicenceAcceptance>,
+        accepted_licences: Vec<crate::config::LicenceAcceptance>,
     },
     playing: PlayingSettings {
         games: BTreeMap<String, GameSettings>,

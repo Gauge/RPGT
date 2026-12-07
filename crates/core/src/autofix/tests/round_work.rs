@@ -741,3 +741,101 @@ fn glossary_and_providers_child() {
         "round 3 must not rewrite providers.json when the profile did not change (counts: {writes_after_round:?})"
     );
 }
+
+#[test]
+fn prewarm_scan_makes_first_batch_reuse_memo_with_fast_setup() {
+    run_isolated_child("autofix::tests::round_work::prewarm_scan_first_batch_child");
+}
+
+#[test]
+#[ignore = "runs as a child with an isolated app home"]
+fn prewarm_scan_first_batch_child() {
+    let mut script = Script::default();
+    script.respond(|request: &Request| {
+        let user = request.user();
+        if user.starts_with("Reply with exactly: OK") {
+            return Reply::chat("OK");
+        }
+        if user.contains("Hello") && user.contains("world") {
+            return Reply::chat(r#"["uno","dos","tres","cuatro"]"#);
+        }
+        if user.contains("JSON object") || user.contains("{\"a\":") {
+            return Reply::chat(r#"{"a":"ok"}"#);
+        }
+        if let Some(line) = user
+            .lines()
+            .find_map(|line| line.strip_prefix("STRING TO TRANSLATE: "))
+        {
+            return Reply::chat(&translate_fixture(line.trim()));
+        }
+        let last = user.lines().last().unwrap_or_default();
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(last) {
+            let answers: Vec<Value> = items
+                .iter()
+                .map(|v| Value::String(translate_fixture(v.as_str().unwrap_or(""))))
+                .collect();
+            return Reply::chat(&Value::Array(answers).to_string());
+        }
+        Reply::chat("Translated.")
+    });
+    let server = script.start();
+
+    let dir = crate::runtime::tests::TestHome::new();
+    let lines = ["扉を開けてください。", "鍵は机の上にあります。"];
+    let game = synthetic_game(dir.path(), &lines);
+    let copy = crate::workdir::prepare_with_mode(
+        &game,
+        "English",
+        "English",
+        crate::workdir::CopyMode::Reuse,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let mut cfg = Settings::default();
+    cfg.connection.api_url = Some(server.url());
+    cfg.connection.model = Some("test-model".into());
+    cfg.connection.api_key = Some("test-key".into());
+    cfg.translation.source_language = Some("Japanese".into());
+    cfg.translation.target_language = Some("English".into());
+
+    let memo = Arc::new(pipeline::scan_memo::ScanMemo::default());
+    let prewarm_reused =
+        prewarm_scan(&game, &cfg, ("Japanese", "English"), &memo, &Ctl::default()).unwrap();
+    assert!(!prewarm_reused, "prewarm must build the initial scan");
+    assert_eq!(memo.extractions(), 1);
+
+    let mut ctl = Ctl::default();
+    ctl.live_copy = Some(copy);
+    ctl.scan = Some(memo.clone());
+    let mut logs = Vec::new();
+    let result = run_batch(
+        &game,
+        &cfg,
+        ("Japanese", "English"),
+        &[item(lines[0])],
+        &ctl,
+        None,
+        &mut |line| logs.push(line.to_owned()),
+    )
+    .unwrap();
+
+    assert!(result.scan_reused, "first batch must reuse prewarmed scan");
+    assert_eq!(
+        memo.extractions(),
+        1,
+        "first batch must not run a second scan"
+    );
+    assert!(
+        result.setup_seconds < 0.100,
+        "warm first-batch setup must stay under 100 ms, took {:.3} s",
+        result.setup_seconds
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|l| l.contains("read the game for this play session")),
+        "warm first batch must not log a cold scan: {logs:?}"
+    );
+    assert_eq!(result.fixed.len(), 1);
+}

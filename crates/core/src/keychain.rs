@@ -144,4 +144,25 @@ mod tests {
         );
         assert_eq!(credentials.get("profile-b").unwrap(), None);
     }
+
+    /// Live OS keychain round-trip check under a test-only service name.
+    ///
+    /// Never touches real RPGT entries (`RPGMrt`). Run explicitly on a machine with
+    /// an unlocked Secret Service (Linux) or Credential Manager (Windows):
+    ///
+    ///     cargo test -p rpgt-core --lib keychain::tests::live_keychain_round_trip -- --ignored --nocapture
+    #[test]
+    #[ignore = "requires a live OS keychain (Secret Service on Linux, Credential Manager on Windows)"]
+    fn live_keychain_round_trip() {
+        const SERVICE: &str = "rpgt-keyring-migration-test";
+        const ACCOUNT: &str = "round-trip-check";
+        const SECRET: &str = "rpgt-round-trip-fixture-value";
+
+        let entry = keyring::Entry::new(SERVICE, ACCOUNT).expect("create test keyring entry");
+        entry.set_password(SECRET).expect("store test key");
+        let read_back = entry.get_password().expect("read back test key");
+        assert_eq!(read_back, SECRET);
+        entry.delete_credential().expect("delete test key");
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+    }
 }

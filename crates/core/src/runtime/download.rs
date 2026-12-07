@@ -1,3 +1,9 @@
+//! Pinned HTTPS download, resume, and SHA-256 verification for managed assets.
+//!
+//! Owns `DownloadStore`, `Download`, `DownloadProgress`, `VerifiedDownload`,
+//! `ModelState`, `Storage`, and verification receipts under `<app dir>/models/`.
+//! Docs: `docs/local-hosting.md`.
+
 use super::platform;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -9,6 +15,143 @@ use std::time::Duration;
 
 const RECEIPT_VERSION: u32 = 1;
 const RECEIPT_SUFFIX: &str = ".verified.json";
+const MAX_REDIRECTS: usize = 5;
+
+enum RedirectHost {
+    Exact(&'static str),
+    /// Matches `<subdomain><suffix>` where `suffix` starts with `.`.
+    Suffix(&'static str),
+}
+
+/// Origin -> known file-storage redirect targets for pinned downloads.
+/// Starting hosts not listed here may only redirect to themselves.
+const ALLOWED_REDIRECT_HOSTS: &[(&str, &[RedirectHost])] = &[
+    (
+        "huggingface.co",
+        &[
+            // Regional/cloud CDN subdomains (observed: `us.aws.cdn.hf.co`),
+            // Xet CAS storage, and LFS storage hosts.
+            RedirectHost::Suffix(".cdn.hf.co"),
+            RedirectHost::Suffix(".xethub.hf.co"),
+            RedirectHost::Exact("cdn-lfs.hf.co"),
+            RedirectHost::Exact("cdn-lfs-us-1.hf.co"),
+            RedirectHost::Exact("cdn-lfs-eu-1.hf.co"),
+        ],
+    ),
+    (
+        "github.com",
+        &[
+            RedirectHost::Exact("objects.githubusercontent.com"),
+            RedirectHost::Exact("release-assets.githubusercontent.com"),
+        ],
+    ),
+];
+
+fn is_allowed_redirect_host(start_host: &str, target_host: &str) -> bool {
+    target_host == start_host
+        || ALLOWED_REDIRECT_HOSTS
+            .iter()
+            .find(|(origin, _)| *origin == start_host)
+            .is_some_and(|(_, patterns)| {
+                patterns.iter().any(|p| match p {
+                    RedirectHost::Exact(exact) => target_host == *exact,
+                    RedirectHost::Suffix(s) => {
+                        target_host.len() > s.len() && target_host.ends_with(s)
+                    }
+                })
+            })
+}
+
+fn resolve_redirect(current: &str, location: &str) -> Result<String> {
+    if location
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || location
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        return Ok(location.to_owned());
+    }
+    let base: ureq::http::Uri = current
+        .parse()
+        .with_context(|| format!("invalid base URL: {current}"))?;
+    let scheme = base.scheme_str().unwrap_or("https");
+    if location.starts_with("//") {
+        return Ok(format!("{scheme}:{location}"));
+    }
+    let authority = base
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("missing authority in {current}"))?;
+    if location.starts_with('/') {
+        Ok(format!("{scheme}://{authority}{location}"))
+    } else {
+        let dir = base.path().rsplit_once('/').map_or("", |(d, _)| d);
+        Ok(format!("{scheme}://{authority}{dir}/{location}"))
+    }
+}
+
+fn validate_redirect_target(start_url: &str, next_url: &str) -> Result<()> {
+    let start_uri: ureq::http::Uri = start_url
+        .parse()
+        .with_context(|| format!("invalid download URL: {start_url}"))?;
+    let next_uri: ureq::http::Uri = next_url
+        .parse()
+        .with_context(|| format!("invalid redirect URL: {next_url}"))?;
+    let start_host = start_uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("download URL missing host: {start_url}"))?
+        .to_ascii_lowercase();
+    let next_host = next_uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("redirect URL missing host: {next_url}"))?
+        .to_ascii_lowercase();
+    let allow_http = cfg!(test)
+        && start_uri.scheme_str() == Some("http")
+        && crate::http::is_loopback_url(start_url);
+    ensure!(
+        next_uri.scheme_str() == Some("https")
+            || (allow_http && next_uri.scheme_str() == Some("http")),
+        "refusing non-HTTPS download redirect to {next_host}"
+    );
+    ensure!(
+        is_allowed_redirect_host(&start_host, &next_host),
+        "refusing download redirect from {start_host} to disallowed host {next_host}"
+    );
+    Ok(())
+}
+
+fn get_checked_download(
+    agent: &ureq::Agent,
+    entry: Download,
+    range_header: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let mut current = entry.url.to_owned();
+    for hop in 0..=MAX_REDIRECTS {
+        let mut request = agent.get(&current).header("Accept-Encoding", "identity");
+        if let Some(range) = range_header {
+            request = request.header("Range", range);
+        }
+        let response = request.call().context("requesting pinned download")?;
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            ensure!(
+                hop < MAX_REDIRECTS,
+                "too many redirects downloading {}",
+                entry.file_name
+            );
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow::anyhow!("download redirect missing Location header"))?;
+            let next = resolve_redirect(&current, location)?;
+            validate_redirect_target(entry.url, &next)?;
+            current = next;
+            continue;
+        }
+        return Ok(response);
+    }
+    bail!("too many redirects downloading {}", entry.file_name)
+}
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -491,27 +634,29 @@ impl DownloadStore {
                     entry.bytes - received,
                 );
             }
-            let mut http = ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .https_only(entry.url.starts_with("https://"))
-                .timeout_connect(Some(Duration::from_secs(10)))
-                .timeout_recv_response(Some(Duration::from_secs(10)))
-                .timeout_per_read(Some(Duration::from_secs(5)));
-            if entry.url.starts_with("http://127.0.0.1:") {
-                http = http.proxy(None);
-            }
-            let agent = http.build().new_agent();
-            let mut request = agent.get(entry.url).header("Accept-Encoding", "identity");
+            let agent = crate::http::external(crate::http::ExternalOpts {
+                proxy: if crate::http::is_loopback_url(entry.url) {
+                    crate::http::ProxyPolicy::None
+                } else {
+                    crate::http::ProxyPolicy::System
+                },
+                max_redirects: Some(0),
+                https_only: entry.url.starts_with("https://"),
+                http_status_as_error: false,
+                timeout_connect: Some(Duration::from_secs(10)),
+                timeout_recv_response: Some(Duration::from_secs(10)),
+                timeout_per_read: Some(Duration::from_secs(5)),
+                ..Default::default()
+            });
             let response_start = source.offset + received;
-            if range.is_some() {
-                request = request.header(
-                    "Range",
-                    format!("bytes={response_start}-{}", source_end - 1),
-                );
+            let range_header = if range.is_some() {
+                Some(format!("bytes={response_start}-{}", source_end - 1))
             } else if received > 0 {
-                request = request.header("Range", format!("bytes={received}-"));
-            }
-            let response = request.call().context("requesting pinned download")?;
+                Some(format!("bytes={received}-"))
+            } else {
+                None
+            };
+            let response = get_checked_download(&agent, entry, range_header.as_deref())?;
             notify(&mut progress, received, entry.bytes)?;
             ensure!(
                 response
@@ -752,9 +897,10 @@ pub(super) fn check_pin(file_name: &str, url: &str, bytes: u64, sha256: &str) ->
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "invalid pinned SHA-256"
     );
-    // Plain HTTP is available only to the test server.
+    // Plain HTTP is available only to loopback test servers.
     ensure!(
-        url.starts_with("https://") || cfg!(test) && url.starts_with("http://127.0.0.1:"),
+        url.starts_with("https://")
+            || (cfg!(test) && url.starts_with("http://") && crate::http::is_loopback_url(url)),
         "pinned downloads require HTTPS"
     );
     Ok(())
@@ -1574,3 +1720,7 @@ mod receipt_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "download_tests.rs"]
+mod redirect_tests;

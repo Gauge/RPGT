@@ -15,20 +15,7 @@ fn identifier(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
 }
 
-/// Where a line was drawn.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Shown {
-    /// The kind of window: `message`, `menu item`, `battle log`, `log`,
-    /// `help text`, `name box` or `label`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    /// The scene's class name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scene: Option<String>,
-    /// The name a message's name box shows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
-}
+pub use crate::game_store::Shown;
 
 /// The longest speaker name sent; a longer name box holds something else.
 const SPEAKER_CHARS: usize = 24;

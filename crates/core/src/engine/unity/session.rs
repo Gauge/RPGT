@@ -9,7 +9,8 @@ use crate::cache::TranslationCache;
 use crate::config::{self, Settings};
 use crate::detect::Game;
 use crate::engine::EngineKind;
-use crate::lang::{self, selection as language};
+use crate::flow as language;
+use crate::lang;
 use crate::pipeline::{Ctl, Guest, Guests, TurnWait};
 use crate::runtime::{DownloadStore, Hardware, ManagedSession};
 use anyhow::{Context, Result};
@@ -455,6 +456,7 @@ impl Worker {
         loop {
             if waiting.is_empty() {
                 let Ok(batch) = self.batches.recv() else {
+                    let _ = self.cache.flush_sync();
                     if self.source.is_unclear() {
                         activity::problem(
                             Some(&GameRef::from(&self.game)),
@@ -473,6 +475,9 @@ impl Worker {
             let lines = waiting.split_off(waiting.len().saturating_sub(BATCH));
             if lines.is_empty() || self.ctl.cancelled() {
                 self.place = None;
+                if self.ctl.cancelled() {
+                    let _ = self.cache.flush_sync();
+                }
                 continue;
             }
             // Lines left without an answer are dropped, so the game asks again.
@@ -563,6 +568,9 @@ impl Worker {
         }
         let model = format!("{} {source}", crate::flow::translator_name(&cfg));
         if model != self.failed_with {
+            if !self.failed_with.is_empty() {
+                self.cache.flush_sync()?;
+            }
             self.failed.clear();
             self.failed_with = model;
             self.ctl.model_checked = false;
@@ -581,7 +589,10 @@ impl Worker {
                 Err(_) => false,
             },
         ) {
-            TurnWait::Cancelled => return Ok(Vec::new()),
+            TurnWait::Cancelled => {
+                let _ = self.cache.flush_sync();
+                return Ok(Vec::new());
+            }
             TurnWait::Interrupted => {
                 self.place = Some(place);
                 let left = waiting.into_iter().map(|(line, _, _)| line);
@@ -619,6 +630,7 @@ impl Worker {
         ctl.answered = Some(Arc::new(move |cache| {
             answer_known(&mut lock(&open), cache);
         }));
+        let session_cache = self.cache.session_mut(&self.game.path, &source, &target)?;
         let stats = crate::flow::translate_set_with_scan(
             &self.game,
             &cfg,
@@ -630,13 +642,15 @@ impl Worker {
             hardware
                 .as_deref()
                 .map(|hardware| (self.translator.session.as_ref(), hardware)),
-            None,
+            Some(session_cache),
         );
         ctl.clear_current_section();
-        let stats = stats?;
         if self.ctl.cancelled() {
+            let _ = self.cache.flush_sync();
             return Ok(Vec::new());
         }
+        self.cache.schedule_flush()?;
+        let stats = stats?;
         if stats.pending > 0 {
             self.noted_pair = Some((source.clone(), target.clone()));
         }
@@ -685,6 +699,11 @@ fn answer_known(waiting: &mut Vec<(Line, Coded, Option<usize>)>, cache: &Transla
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::test_server::{Reply, Script};
+    use serde_json::{json, Value};
+    use std::fs;
+
     #[test]
     fn the_plugin_gets_the_text_fitting_settings() {
         let cfg = serde_json::json!({ "text_fit_enabled": false, "text_fit_min_font_size": 14 });
@@ -695,5 +714,352 @@ mod tests {
                 "enabled": false, "minFontSize": 14, "fitSingleLine": true, "fitMultiLine": true
             })
         );
+    }
+
+    fn run_child(name: &str) {
+        let home = crate::runtime::tests::TestHome::new();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg(format!("engine::unity::session::tests::{name}"))
+            .env("RPGMRT_HOME", home.path())
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .output()
+            .unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+    }
+
+    fn make_unity_game(root: &Path) {
+        let mut program = vec![0; 64];
+        program[..2].copy_from_slice(b"MZ");
+        program[60] = 64;
+        program.extend_from_slice(b"PE\0\0\x64\x86");
+        for (name, bytes) in [
+            ("Game.exe", program.as_slice()),
+            ("UnityPlayer.dll", b"MZ".as_slice()),
+            ("Game_Data/globalgamemanagers", b"2022.3.62f2".as_slice()),
+            ("Game_Data/level0", b"scene".as_slice()),
+            ("Game_Data/app.info", b"Company\nA Small Game".as_slice()),
+            ("Game_Data/Managed/a.dll", b"MZ".as_slice()),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    fn write_settings(url: &str, model: &str) {
+        let cfg = json!({
+            "config_version": 4,
+            "connections": [{"id": "mt", "name": "MT", "address": url, "model": model}],
+            "active_connection": "mt",
+            "source_language": "Japanese",
+            "target_language": "English",
+        });
+        fs::write(
+            crate::config::app_dir().join("config.json"),
+            cfg.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn start_mock_model() -> crate::test_server::Server {
+        let mut script = Script::default();
+        script.chat(Reply::chat(r#"["uno","dos","tres","cuatro"]"#));
+        script.chat(Reply::chat(r#"{"a":"ok"}"#));
+        script.respond(|request| {
+            let answer = |text: &str| {
+                // Preserve any masked placeholder token (e.g. `§1§`) so `codes_ok`
+                // accepts the reply and `Coded::restore` substitutes the original number.
+                let mut codes = String::new();
+                let mut rest = text;
+                while let Some(pos) = rest.find('§') {
+                    let after = &rest[pos + '§'.len_utf8()..];
+                    if let Some(end) = after.find('§') {
+                        if !codes.is_empty() {
+                            codes.push(' ');
+                        }
+                        codes.push_str(&rest[pos..pos + '§'.len_utf8() + end + '§'.len_utf8()]);
+                        rest = &after[end + '§'.len_utf8()..];
+                    } else {
+                        break;
+                    }
+                }
+                if !codes.is_empty() {
+                    return format!("Translated live line {codes}.");
+                }
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                if digits.is_empty() {
+                    "Translated line.".to_owned()
+                } else {
+                    format!("Translated live line {digits}.")
+                }
+            };
+            let user = request.user();
+            if user.starts_with("Reply with exactly: OK") {
+                return Reply::chat("OK");
+            }
+            if let Some(text) = user
+                .lines()
+                .find_map(|line| line.strip_prefix("STRING TO TRANSLATE: "))
+            {
+                return Reply::chat(&answer(text.trim()));
+            }
+            let last = user.lines().last().unwrap_or_default();
+            let items: Vec<Value> = serde_json::from_str(last).unwrap_or_default();
+            let answers: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let text = item.as_str().or(item["t"].as_str()).unwrap_or_default();
+                    answer(text)
+                })
+                .collect();
+            Reply::chat(&json!(answers).to_string())
+        });
+        script.start()
+    }
+
+    fn ask(session: &Session, lines: &[&str]) -> Vec<(u64, String)> {
+        let connection = session.bridge.as_ref().unwrap().connection();
+        let payload: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(id, text)| json!({"id": id, "text": text, "codes": rpgt_unity::codes(text)}))
+            .collect();
+        let mut reply = ureq::post(&connection.url)
+            .header("Authorization", format!("Bearer {}", connection.token))
+            .header("Content-Type", "application/json")
+            .send(json!({"v": 1, "from": "ja", "to": "en", "lines": payload}).to_string())
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&reply.body_mut().read_to_string().unwrap()).unwrap();
+        let mut answers: Vec<_> = reply["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                (
+                    line["id"].as_u64().unwrap(),
+                    line["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        answers.sort();
+        answers
+    }
+
+    #[test]
+    fn fifty_seen_lines_coalesce_shared_cache_writes_and_bridge_sees_each_answer_immediately() {
+        run_child("fifty_seen_lines_child");
+    }
+
+    #[test]
+    #[ignore = "runs as a child with an isolated app home"]
+    fn fifty_seen_lines_child() {
+        let model = start_mock_model();
+        let home = crate::config::app_dir();
+        write_settings(&model.url(), "mt");
+        let original = home.join("library/FiftyLines");
+        make_unity_game(&original);
+        let detected = Game::detect(original.to_str().unwrap()).unwrap();
+        let cache_path =
+            crate::config::cache_dir().join(crate::lang::cache_file_name("Japanese", "English"));
+
+        let session = Session::listen(
+            &detected,
+            &home,
+            Translator {
+                source: Some("Japanese".into()),
+                target: Some("English".into()),
+                ..Translator::default()
+            },
+        )
+        .unwrap();
+
+        let lines: Vec<String> = (1..=50)
+            .map(|i| format!("古い森の奥で{i}番目の石碑を見つけました。"))
+            .collect();
+        for (i, line) in lines.iter().enumerate() {
+            let expected = format!("Translated live line {}.", i + 1);
+            let got = ask(&session, &[line.as_str()]);
+            assert_eq!(
+                got,
+                [(0, expected)],
+                "bridge must receive line {} immediately before the next line arrives",
+                i + 1
+            );
+        }
+
+        let writes_during = crate::cache::body_write_count(&cache_path);
+        assert!(
+            writes_during <= 5,
+            "50 seen lines should coalesce into at most a handful of writes during play, got {writes_during}"
+        );
+
+        // Session end / game exit flushes every answer synchronously.
+        drop(session);
+        let writes_after = crate::cache::body_write_count(&cache_path);
+        assert!(
+            (1..=5).contains(&writes_after),
+            "expected 1..=5 total shared-cache writes for 50 seen lines, got {writes_after}"
+        );
+
+        let disk = TranslationCache::for_game(&original, "Japanese", "English").unwrap();
+        for (i, line) in lines.iter().enumerate() {
+            let expected = format!("Translated live line {}.", i + 1);
+            assert_eq!(
+                disk.get(line),
+                Some(expected.as_str()),
+                "line {} must be persisted on disk after session end",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
+    fn stop_and_model_switch_leave_every_answer_on_disk() {
+        run_child("stop_and_model_switch_child");
+    }
+
+    #[test]
+    #[ignore = "runs as a child with an isolated app home"]
+    fn stop_and_model_switch_child() {
+        let model = start_mock_model();
+        let home = crate::config::app_dir();
+        write_settings(&model.url(), "model-a");
+        let original = home.join("library/StopAndSwitch");
+        make_unity_game(&original);
+        let detected = Game::detect(original.to_str().unwrap()).unwrap();
+
+        let session = Session::listen(
+            &detected,
+            &home,
+            Translator {
+                source: Some("Japanese".into()),
+                target: Some("English".into()),
+                ..Translator::default()
+            },
+        )
+        .unwrap();
+
+        let first_batch: Vec<String> = (1..=5)
+            .map(|i| format!("切り替え前の{i}番目の台詞です。"))
+            .collect();
+        for (i, line) in first_batch.iter().enumerate() {
+            assert_eq!(
+                ask(&session, &[line.as_str()]),
+                [(0, format!("Translated live line {}.", i + 1))]
+            );
+        }
+
+        // Switch model in config.json and ask another line: model switch must flush
+        // the previous model's answers synchronously before proceeding.
+        write_settings(&model.url(), "model-b");
+        let switch_line = "切り替え後の6番目の台詞です。";
+        assert_eq!(
+            ask(&session, &[switch_line]),
+            [(0, "Translated live line 6.".to_owned())]
+        );
+
+        let on_disk_after_switch =
+            TranslationCache::for_game(&original, "Japanese", "English").unwrap();
+        for (i, line) in first_batch.iter().enumerate() {
+            assert_eq!(
+                on_disk_after_switch.get(line),
+                Some(format!("Translated live line {}.", i + 1).as_str()),
+                "model switch must flush prior answer {} synchronously",
+                i + 1
+            );
+        }
+
+        // Translate more lines, then trigger Stop and drop session.
+        let second_batch: Vec<String> = (7..=11)
+            .map(|i| format!("停止前の{i}番目の台詞です。"))
+            .collect();
+        for (i, line) in second_batch.iter().enumerate() {
+            assert_eq!(
+                ask(&session, &[line.as_str()]),
+                [(0, format!("Translated live line {}.", i + 7))]
+            );
+        }
+
+        (session.ctl.cancel_trigger())();
+        drop(session);
+
+        let disk = TranslationCache::for_game(&original, "Japanese", "English").unwrap();
+        assert_eq!(disk.get(switch_line), Some("Translated live line 6."));
+        for (i, line) in second_batch.iter().enumerate() {
+            assert_eq!(
+                disk.get(line),
+                Some(format!("Translated live line {}.", i + 7).as_str()),
+                "Stop must leave answer {} on disk",
+                i + 7
+            );
+        }
+    }
+
+    #[test]
+    fn external_reviewed_edit_on_disk_wins_after_next_live_write() {
+        run_child("external_reviewed_edit_child");
+    }
+
+    #[test]
+    #[ignore = "runs as a child with an isolated app home"]
+    fn external_reviewed_edit_child() {
+        let model = start_mock_model();
+        let home = crate::config::app_dir();
+        write_settings(&model.url(), "mt");
+        let original = home.join("library/ExternalEdit");
+        make_unity_game(&original);
+        let detected = Game::detect(original.to_str().unwrap()).unwrap();
+
+        let session = Session::listen(
+            &detected,
+            &home,
+            Translator {
+                source: Some("Japanese".into()),
+                target: Some("English".into()),
+                ..Translator::default()
+            },
+        )
+        .unwrap();
+
+        let line_a = "編集される1番目の台詞です。";
+        let line_b = "後から追加される2番目の台詞です。";
+        assert_eq!(
+            ask(&session, &[line_a]),
+            [(0, "Translated live line 1.".to_owned())]
+        );
+
+        // External reviewed/manual edit written to disk while line_a is still
+        // buffered in the live session's debounced writer.
+        let mut external = TranslationCache::for_game(&original, "Japanese", "English").unwrap();
+        external.put_entry(
+            line_a,
+            crate::cache::Entry::new(
+                "Human reviewed translation.",
+                crate::cache::Provenance::new(crate::cache::Pass::Manual, None, true),
+            ),
+        );
+        external.flush().unwrap();
+
+        // Next live line arrives and session ends (flushing both pending entries).
+        assert_eq!(
+            ask(&session, &[line_b]),
+            [(0, "Translated live line 2.".to_owned())]
+        );
+        drop(session);
+
+        let disk = TranslationCache::for_game(&original, "Japanese", "English").unwrap();
+        let (text_a, meta_a) = disk.get_with_meta(line_a).unwrap();
+        assert_eq!(text_a, "Human reviewed translation.");
+        assert_eq!(meta_a["reviewed"], true);
+        assert_eq!(meta_a["pass"], "manual");
+        assert_eq!(disk.get(line_b), Some("Translated live line 2."));
     }
 }

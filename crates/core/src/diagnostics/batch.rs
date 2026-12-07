@@ -206,7 +206,7 @@ pub(crate) fn summary(
             .then(a["fingerprint"].as_str().cmp(&b["fingerprint"].as_str()))
     });
     json!({
-        "v": 1, "rpgmrt": env!("RPGT_VERSION"), "mode": mode.name(), "driver": driver.name(),
+        "v": 1, "rpgmrt": crate::version(), "mode": mode.name(), "driver": driver.name(),
         "minutes": minutes, "seed": seed, "games_run": results.len(), "games_skipped": skipped,
         "past_title": past, "statuses": statuses,
         "issues_by_kind": kinds.iter().map(|(kind, (issues, sightings))| {

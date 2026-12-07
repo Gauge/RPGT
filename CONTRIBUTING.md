@@ -63,9 +63,9 @@ tools/gate.sh full    # before a pull request; CI runs this
 
 Every pull request must pass the **full** gate on Linux and Windows (CI runs
 both). The fast tier only leaves tests out; it never changes what a test
-checks. The full-tier suites are listed in `Cargo.toml` under `[[test]]` with
-`required-features = ["full-tests"]`, so the fast tier does not build them
-either. A suite belongs there when it takes about 2 seconds or more on its own,
+checks. The full-tier suites live in `tests/full/` (declared in `Cargo.toml`
+under `[[test]]` with `required-features = ["full-tests"]`), so the fast tier
+does not build them either. A suite belongs there when it takes about 2 seconds or more on its own,
 or runs long end-to-end flows (game launches, large timing checks). Arguments
 after the mode go to `cargo test`, for example
 `tools/gate.sh fast -- --skip text_fit_runtime_fixtures`.
@@ -74,7 +74,7 @@ Test prerequisites:
 
 - **Node.js 22 LTS** runs the headless text-fit fixtures inside `cargo test`.
 - **Python 3** on Linux: `cargo test` also runs the Python unit tests of the
-  developer tools (`tests/python_tools.rs`).
+  developer tools (`tests/full/python_tools.rs`).
 - End-to-end tests drive the compiled binary, so rebuild before trusting them.
 
 A compiler cache such as [sccache](https://github.com/mozilla/sccache) speeds
@@ -290,14 +290,9 @@ plugin are checked on real games you own with the
 
 ## H. Privacy and network
 
-**H1. Network calls are a closed list:** the endpoint the user chose; probing
-standard local AI ports on this machine; a network scan when the user presses
-the button; downloads from pinned catalogue addresses, plus the pinned
-Microsoft Visual C++ runtime redistributable on Windows for the managed
-`llama-server`; the GUI start-up release check to `api.github.com` for
-`Gauge/RPGT` (off when `check_for_updates` is false); and downloading the
-release archive and `SHA256SUMS` from GitHub release hosts only when the user
-presses Install. Nothing else: no telemetry upload.
+**H1. Network calls are a closed list:** see
+[the security policy](SECURITY.md#what-rpgt-touches) for the full list of hosts
+RPGT contacts. Nothing else: no telemetry upload.
 
 **H2. Telemetry is local.** It is written under `<app dir>/telemetry/` and never
 uploaded. Game text and model answers are logged only when the user turns on

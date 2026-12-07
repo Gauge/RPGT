@@ -448,6 +448,70 @@ pub fn legacy_cache_file_name(source_lang: &str, target_lang: &str) -> String {
     format!("{}_{}.json", slugify(source_lang), slugify(target_lang))
 }
 
+const LANG_NAMES: &[(&str, &str)] = &[
+    ("english", "English"),
+    ("japanese", "Japanese"),
+    ("chinese", "Chinese"),
+    ("chinese-simplified", "Chinese Simplified"),
+    ("chinese-traditional", "Chinese Traditional"),
+    ("korean", "Korean"),
+    ("russian", "Russian"),
+    ("spanish", "Spanish"),
+    ("french", "French"),
+    ("german", "German"),
+    ("italian", "Italian"),
+    ("portuguese", "Portuguese"),
+    ("polish", "Polish"),
+    ("turkish", "Turkish"),
+    ("arabic", "Arabic"),
+    ("hindi", "Hindi"),
+    ("thai", "Thai"),
+    ("vietnamese", "Vietnamese"),
+    ("greek", "Greek"),
+    ("ukrainian", "Ukrainian"),
+    ("czech", "Czech"),
+    ("swedish", "Swedish"),
+    ("dutch", "Dutch"),
+    ("indonesian", "Indonesian"),
+];
+
+fn title(w: &str) -> String {
+    w.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Canonical display name for a free-form language-detection answer.
+pub fn detect_display_name(raw: &str) -> String {
+    let raw = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '.' | '!'))
+        .trim();
+    let key = canonical_lang_key(raw);
+    if let Some((_, n)) = LANG_NAMES.iter().find(|(k, _)| *k == key) {
+        return n.to_string();
+    }
+    if key == "unknown" {
+        return raw
+            .split_whitespace()
+            .map(title)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    key.replace('-', " ")
+        .split(' ')
+        .map(title)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

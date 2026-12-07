@@ -13,7 +13,7 @@ use crate::detect::Game;
 use crate::engine::mvmz::{loadtime, textfit};
 use crate::engine::scan_cfg;
 use crate::extract::{self, Extraction};
-use crate::lang::selection::{target_language, SOURCE_NOT_DETECTED};
+use crate::flow::{target_language, SOURCE_NOT_DETECTED};
 use crate::llm::ServiceRefusal;
 use crate::workdir;
 use serde_json::{json, Map, Value};
@@ -179,6 +179,15 @@ pub(crate) struct LivePublished {
     pub paused: bool,
 }
 
+impl LivePublished {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.sources.extend(other.sources);
+        self.rows.extend(other.rows);
+        self.paused |= other.paused;
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Live<'a> {
     pub game: &'a Game,
     pub cfg: &'a Settings,
@@ -297,6 +306,10 @@ pub(super) struct Batch<'a> {
 pub(super) struct Flush<'a> {
     /// The run checkpoint requires a flush even if there are no live answers.
     pub checkpoint: bool,
+    /// Flush the shared cache immediately whenever this batch produced live
+    /// answers (Auto fix). Coalesced live Translate checkpoints on the
+    /// background publisher's 10 s schedule instead.
+    pub immediate_live: bool,
     pub title: Option<&'a str>,
     pub scene_edits: &'a mut BTreeMap<String, SceneEdit>,
     pub publish_scene: bool,
@@ -313,6 +326,8 @@ pub(super) struct PublishedBatch<'a> {
     pub editor_outcomes: editor_outcomes::Run,
     pub title: Option<String>,
     pub live_answers: Vec<(&'a str, String)>,
+    pub cache_updates: Vec<&'a str>,
+    pub flushed_cache: bool,
 }
 
 impl Batch<'_> {
@@ -411,6 +426,7 @@ impl Batch<'_> {
                         meta.insert("escape_spaces".into(), json!(spaces));
                     }
                     cache.put_with_meta(s, &text, meta);
+                    published.cache_updates.push(s.as_str());
                     published.translated += 1;
                     if !retried && text == *s {
                         published.passthrough += 1;
@@ -434,6 +450,7 @@ impl Batch<'_> {
                     {
                         provenance.kept = true;
                         cache.put_entry(s, Entry::new(&text, provenance));
+                        published.cache_updates.push(s.as_str());
                     }
                     published.passthrough += 1;
                     published.translated += 1;
@@ -449,6 +466,7 @@ impl Batch<'_> {
                     {
                         provenance.partial = true;
                         cache.put_entry(s, Entry::new(&text, provenance));
+                        published.cache_updates.push(s.as_str());
                     }
                     published.partial.push(s.clone());
                     log(&format!(
@@ -475,8 +493,10 @@ impl Batch<'_> {
         if let Some(answered) = answered {
             answered(cache);
         }
-        let flush_cache =
-            flush.checkpoint || flush.title.is_some() || !published.live_answers.is_empty();
+        let flush_cache = flush.checkpoint
+            || flush.title.is_some()
+            || (flush.immediate_live && !published.live_answers.is_empty());
+        published.flushed_cache = flush_cache;
         if flush_cache && flush.publish_scene && !flush.scene_edits.is_empty() {
             published.translated += checkpoint(game, cache, flush.scene_edits, log)?;
         } else {
@@ -496,7 +516,7 @@ impl Batch<'_> {
     }
 }
 
-fn publish_scene_edits(
+pub(super) fn publish_scene_edits(
     game: &Game,
     cache: &mut TranslationCache,
     pending: &mut BTreeMap<String, SceneEdit>,
@@ -523,6 +543,49 @@ pub(super) fn checkpoint(
 ) -> anyhow::Result<usize> {
     cache.flush()?;
     publish_scene_edits(game, cache, pending, log)
+}
+
+#[cfg(test)]
+static BG_DISK_CACHE_RELOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn bg_disk_cache_reloads() -> usize {
+    BG_DISK_CACHE_RELOADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Overlay any higher-rank (reviewed/edited) entries written to `cache_path`
+/// since `last_disk_rev` onto `pub_cache`, skipping the reload altogether when
+/// the file revision is unchanged.
+pub(super) fn sync_disk_higher_rank(
+    pub_cache: &mut TranslationCache,
+    cache_path: &Path,
+    source_lang: &str,
+    target_lang: &str,
+    answers: &[(String, String)],
+    last_disk_rev: &mut Option<crate::cache::FileRevision>,
+) -> anyhow::Result<()> {
+    let current_rev = crate::cache::file_revision(cache_path)?;
+    let unchanged = match (&current_rev, last_disk_rev.as_ref()) {
+        (None, None) => true,
+        (Some(now), Some(prev)) => now.is_reliable() && now == prev,
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    #[cfg(test)]
+    BG_DISK_CACHE_RELOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let disk = TranslationCache::at(cache_path.to_path_buf(), source_lang, target_lang)?;
+    for (source, _) in answers {
+        if let Some((disk_text, disk_meta)) = disk.get_with_meta(source) {
+            if crate::cache::outranks_fast(disk_meta) {
+                pub_cache.put_with_meta(source, disk_text, disk_meta.clone());
+            }
+        }
+    }
+    *last_disk_rev = current_rev;
+    Ok(())
 }
 
 /// What an inject did.
@@ -876,6 +939,7 @@ mod tests {
             &mut cache,
             Flush {
                 checkpoint: true,
+                immediate_live: false,
                 title: None,
                 scene_edits: &mut BTreeMap::new(),
                 publish_scene: true,
@@ -965,6 +1029,7 @@ mod tests {
             &mut cache,
             Flush {
                 checkpoint: false,
+                immediate_live: false,
                 title: None,
                 scene_edits: &mut pending,
                 publish_scene: true,

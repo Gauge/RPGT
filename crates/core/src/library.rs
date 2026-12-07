@@ -10,21 +10,22 @@
 //! exception, because one `audacity-win-3.7.7-64bit` among 105 folders is
 //! normal and must not be alarming.
 
+mod check;
 pub(crate) mod engines;
 pub mod scan_summary;
+
+pub use check::check_progress;
+#[cfg(test)]
+use check::check_progress_with_workers;
 
 use crate::config::Settings;
 use crate::detect::{Game, UnsupportedEngine};
 use crate::engine::EngineKind;
 use crate::workdir;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
-/// Where to look for games when nothing else is configured: the Steam
-/// folder this tool was written around on Linux, Steam's game folder from
-/// the registry on Windows, and nothing when Steam isn't installed there.
-pub fn default_library() -> Option<String> {
-    crate::platform::default_library()
-}
+pub use crate::config::default_library;
 
 pub fn library_path(cfg: &Settings) -> PathBuf {
     library_paths(cfg).into_iter().next().unwrap_or_default()
@@ -336,13 +337,66 @@ pub fn list(cfg: &Settings) -> Vec<Entry> {
         .collect()
 }
 
+static DISCOVER_CALLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Number of full-library [`discover`] calls that included `root` (for tests).
+#[doc(hidden)]
+pub fn discover_calls_for_root(root: &Path) -> usize {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    DISCOVER_CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
 pub fn discover(cfg: &Settings) -> Vec<DiscoveredEntry> {
+    {
+        let mut counts = DISCOVER_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        for root in library_paths(cfg) {
+            let key = root.canonicalize().unwrap_or(root);
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
     discover_with_fallback(cfg, false)
+}
+
+/// Classify and mark a single game folder without scanning the rest of the library.
+pub fn discover_game(path: &Path, cfg: &Settings, unique_started: bool) -> DiscoveredEntry {
+    let tgt = crate::flow::target_language(cfg);
+    let (mut entry, game) = classify(path, &Default::default(), &tgt);
+    if entry.is_game() {
+        match crate::flow::game_source_language(cfg, None, &entry.path) {
+            Ok(Some(src)) => {
+                entry.source = Some(src.clone());
+                match crate::cache::games_seen(&src, &tgt) {
+                    Ok(games) if games.matches(&entry.path, unique_started) => {
+                        entry.status = Status::Translated;
+                        entry.started = true;
+                    }
+                    Ok(_) => (),
+                    Err(e) => entry
+                        .note
+                        .push_str(&format!(" · could not read translated games: {e}")),
+                }
+            }
+            Ok(None) => entry
+                .note
+                .push_str(&format!(" · {}", crate::flow::SOURCE_NOT_DETECTED)),
+            Err(e) => entry
+                .note
+                .push_str(&format!(" · could not read source language: {e}")),
+        }
+    }
+    (entry, game)
 }
 
 fn discover_with_fallback(cfg: &Settings, fallback_global: bool) -> Vec<DiscoveredEntry> {
     let mut seen = std::collections::HashSet::new();
-    let tgt = crate::lang::selection::target_language(cfg);
+    let tgt = crate::flow::target_language(cfg);
     let mut games: Vec<_> = library_paths(cfg)
         .iter()
         .flat_map(|root| collect_dir(root, &Default::default(), &tgt))
@@ -365,7 +419,7 @@ fn discover_with_fallback(cfg: &Settings, fallback_global: bool) -> Vec<Discover
 }
 
 pub fn list_dir_with_config(root: &Path, cfg: &Settings) -> Vec<Entry> {
-    let tgt = crate::lang::selection::target_language(cfg);
+    let tgt = crate::flow::target_language(cfg);
     let mut entries = collect_dir(root, &Default::default(), &tgt);
     mark_started(&mut entries, cfg, &tgt, false);
     sort_entries(&mut entries);
@@ -392,9 +446,9 @@ fn mark_started(entries: &mut [DiscoveredEntry], cfg: &Settings, tgt: &str, fall
     let mut by_source = std::collections::HashMap::new();
     for (entry, _) in entries.iter_mut().filter(|(entry, _)| entry.is_game()) {
         let source = if fallback_global {
-            crate::lang::selection::effective_source_language(cfg, None, &entry.path)
+            crate::flow::effective_source_language(cfg, None, &entry.path)
         } else {
-            crate::lang::selection::game_source_language(cfg, None, &entry.path)
+            crate::flow::game_source_language(cfg, None, &entry.path)
         };
         match source {
             Ok(Some(src)) => {
@@ -424,10 +478,9 @@ fn mark_started(entries: &mut [DiscoveredEntry], cfg: &Settings, tgt: &str, fall
                         .push_str(&format!(" · could not read translated games: {e}")),
                 }
             }
-            Ok(None) => entry.note.push_str(&format!(
-                " · {}",
-                crate::lang::selection::SOURCE_NOT_DETECTED
-            )),
+            Ok(None) => entry
+                .note
+                .push_str(&format!(" · {}", crate::flow::SOURCE_NOT_DETECTED)),
             Err(e) => entry
                 .note
                 .push_str(&format!(" · could not read source language: {e}")),
@@ -460,6 +513,15 @@ fn collect_dir(
     translated: &std::collections::HashSet<String>,
     target: &str,
 ) -> Vec<DiscoveredEntry> {
+    collect_dir_inner(root, translated, target, true)
+}
+
+fn collect_dir_inner(
+    root: &Path,
+    translated: &std::collections::HashSet<String>,
+    target: &str,
+    parallel: bool,
+) -> Vec<DiscoveredEntry> {
     let direct = root
         .canonicalize()
         .ok()
@@ -481,15 +543,25 @@ fn collect_dir(
             return Vec::new();
         }
     };
-    let mut out: Vec<DiscoveredEntry> = rd
+    let dirs: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .filter(|p| !is_part_of(direct.as_ref(), p))
-        .map(|p| classify(&p, translated, target))
-        // The other folders of a game are its own.
-        .filter(|(entry, _)| direct.is_none() || entry.is_game())
         .collect();
+    let mut out: Vec<DiscoveredEntry> = if parallel && dirs.len() > 1 {
+        dirs.into_par_iter()
+            .map(|p| classify(&p, translated, target))
+            // The other folders of a game are its own.
+            .filter(|(entry, _)| direct.is_none() || entry.is_game())
+            .collect()
+    } else {
+        dirs.into_iter()
+            .map(|p| classify(&p, translated, target))
+            // The other folders of a game are its own.
+            .filter(|(entry, _)| direct.is_none() || entry.is_game())
+            .collect()
+    };
     out.extend(direct);
     sort_entries(&mut out);
     out
@@ -533,211 +605,6 @@ pub enum CheckUpdate {
     Count(usize, usize),
     Game(Box<Entry>),
     Error(String),
-}
-
-/// Read each matching summary before rescanning stale games in recency order.
-/// Call from a background thread. The caller owns cancellation and priority.
-pub fn check_progress(
-    entries: Vec<DiscoveredEntry>,
-    cfg: &Settings,
-    ctl: &crate::pipeline::Ctl,
-    mut emit: impl FnMut(CheckUpdate),
-) {
-    use scan_summary::{directory, Check, PairCaches};
-    let root = directory();
-    let games = entries.iter().filter(|(_, game)| game.is_some()).count();
-    emit(CheckUpdate::Count(0, games));
-    let mut caches = PairCaches::default();
-    let mut prepared = Vec::new();
-    let mut done = 0;
-    for (mut entry, game) in entries
-        .into_iter()
-        .filter_map(|(entry, game)| game.map(|game| (entry, game)))
-    {
-        if ctl.cancelled() {
-            return;
-        }
-        let mut detected_now = false;
-        if entry.source.is_none() {
-            match detect_game_source(&game, cfg, ctl) {
-                Ok(Some(source)) => {
-                    if let Err(error) =
-                        crate::lang::selection::save_detected_source(&game.path, &source)
-                    {
-                        emit(CheckUpdate::Error(format!(
-                            "could not save detected source language for {}: {error:#}",
-                            entry.path.display()
-                        )));
-                    }
-                    entry.source = Some(source);
-                    let suffix = format!(" · {}", crate::lang::selection::SOURCE_NOT_DETECTED);
-                    if entry.note.ends_with(&suffix) {
-                        let new_len = entry.note.len() - suffix.len();
-                        entry.note.truncate(new_len);
-                    }
-                    detected_now = true;
-                }
-                Ok(None) => {}
-                Err(_) if ctl.cancelled() => return,
-                Err(error) => emit(CheckUpdate::Error(format!(
-                    "could not detect source language for {}: {error:#}",
-                    entry.path.display()
-                ))),
-            }
-        }
-        if game.engine == crate::engine::EngineKind::Unity
-            && !crate::engine::unity::shipped_file(&game).is_ok_and(|path| path.is_file())
-            && !crate::engine::unity::scanned_file(&game).is_ok_and(|path| path.is_file())
-        {
-            if detected_now {
-                emit(CheckUpdate::Game(Box::new(entry)));
-            }
-            done += 1;
-            emit(CheckUpdate::Count(done, games));
-            continue;
-        }
-        let mut scan_cfg = cfg.clone();
-        scan_cfg.insert("target_language".into(), entry.target.clone().into());
-        scan_cfg.insert(
-            "source_language".into(),
-            entry.source.as_deref().unwrap_or("auto").into(),
-        );
-        let check = Check::new(
-            &root,
-            game,
-            scan_cfg,
-            entry.source.clone(),
-            entry.target.clone(),
-        );
-        let check = match check {
-            Ok(check) => check,
-            Err(error) => {
-                emit(CheckUpdate::Error(format!(
-                    "could not prepare scan summary for {}: {error:#}",
-                    entry.path.display()
-                )));
-                if detected_now {
-                    emit(CheckUpdate::Game(Box::new(entry)));
-                }
-                done += 1;
-                emit(CheckUpdate::Count(done, games));
-                continue;
-            }
-        };
-        let previous = match check.read() {
-            Ok(Some(summary)) => {
-                // Paint existing results before touching possibly slow game
-                // storage. A changed fingerprint will replace them below.
-                match check.progress(&summary, &mut caches) {
-                    Ok(progress) => {
-                        entry.progress = Some(progress);
-                        emit(CheckUpdate::Game(Box::new(entry.clone())));
-                    }
-                    Err(error) => {
-                        emit(CheckUpdate::Error(format!(
-                            "could not read translations for {}: {error:#}",
-                            entry.path.display()
-                        )));
-                        if detected_now {
-                            emit(CheckUpdate::Game(Box::new(entry.clone())));
-                        }
-                    }
-                }
-                Some(summary.fingerprint)
-            }
-            Ok(None) => {
-                if detected_now {
-                    emit(CheckUpdate::Game(Box::new(entry.clone())));
-                }
-                None
-            }
-            Err(error) => {
-                emit(CheckUpdate::Error(format!(
-                    "could not read scan summary for {}: {error:#}",
-                    entry.path.display()
-                )));
-                if detected_now {
-                    emit(CheckUpdate::Game(Box::new(entry.clone())));
-                }
-                None
-            }
-        };
-        prepared.push((entry, check, previous));
-    }
-
-    let mut pending = Vec::new();
-    for (entry, check, previous) in prepared {
-        if ctl.cancelled() {
-            return;
-        }
-        if let Some(previous) = previous {
-            match check.fingerprint() {
-                Ok(current) if current == previous => {
-                    done += 1;
-                    emit(CheckUpdate::Count(done, games));
-                    continue;
-                }
-                Ok(_) => (),
-                Err(error) => {
-                    emit(CheckUpdate::Error(format!(
-                        "could not check scan inputs for {}: {error:#}",
-                        entry.path.display()
-                    )));
-                    done += 1;
-                    emit(CheckUpdate::Count(done, games));
-                    continue;
-                }
-            }
-        }
-        pending.push((entry, check));
-    }
-    pending.sort_by_key(|(_, check)| std::cmp::Reverse(check.recent));
-    for (mut entry, check) in pending {
-        if ctl.cancelled() {
-            return;
-        }
-        match check.scan(ctl, &mut caches) {
-            Ok(progress) => {
-                entry.progress = Some(progress);
-                emit(CheckUpdate::Game(Box::new(entry)));
-            }
-            Err(_) if ctl.cancelled() => return,
-            Err(error) => emit(CheckUpdate::Error(format!(
-                "could not measure {}: {error:#}",
-                entry.path.display()
-            ))),
-        }
-        done += 1;
-        emit(CheckUpdate::Count(done, games));
-    }
-}
-
-/// Detect a game's source language locally from a bounded sample of its text,
-/// without running a model or extracting the whole game.
-fn detect_game_source(
-    game: &Game,
-    cfg: &Settings,
-    ctl: &crate::pipeline::Ctl,
-) -> anyhow::Result<Option<String>> {
-    const SAMPLE_LIMIT: usize = 120;
-    if game.engine == EngineKind::Unity {
-        let lines = crate::engine::unity::shipped::sample_lines(game, SAMPLE_LIMIT, ctl)?;
-        return Ok(crate::scriptcheck::detect_source_from_sample(&lines));
-    }
-    let engine = crate::engine::data_for(game);
-    engine.check_scan(game)?;
-    let scan = crate::engine::scan_cfg(cfg, game)?;
-    let assets = game.assets();
-    let mut ex = crate::extract::Extraction::new(assets.as_ref());
-    for fname in engine.data_files(game) {
-        anyhow::ensure!(!ctl.cancelled(), "scan cancelled");
-        scan.scan_file(game, &fname, &mut ex);
-        if ex.unique.len() >= SAMPLE_LIMIT {
-            break;
-        }
-    }
-    anyhow::ensure!(!ctl.cancelled(), "scan cancelled");
-    Ok(crate::scriptcheck::detect_source_from_sample(&ex.unique))
 }
 
 /// Measure the current game's extracted strings and pass the positions on
@@ -1127,5 +994,131 @@ mod tests {
             assert_eq!(expand_tilde("~/x/y"), home.join("x/y"));
         }
         assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+    }
+
+    #[test]
+    fn discover_and_check_progress_match_between_serial_and_parallel() {
+        let dir = tmp("par-lib");
+        for i in 1..=8 {
+            let g = mz_game(&dir, &format!("Game{i:02}"));
+            std::fs::write(
+                g.join("www/data/System.json"),
+                format!(
+                    r#"{{"gameTitle":"Title {i}","currencyUnit":"G","terms":{{"basic":["HP","MP"]}}}}"#
+                ),
+            )
+            .unwrap();
+            let mut lines = Vec::new();
+            for j in 0..i {
+                lines.push(serde_json::json!({"code": 401, "indent": 0, "parameters": [format!("Dialogue {i}-{j}")]}));
+            }
+            lines.push(serde_json::json!({"code": 0, "indent": 0, "parameters": []}));
+            std::fs::write(
+                g.join("www/data/CommonEvents.json"),
+                serde_json::to_string(
+                    &serde_json::json!([null, {"id": 1, "name": "CE", "list": lines}]),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        mz_copy(&dir, "Game01_EN");
+        std::fs::create_dir_all(dir.join("NotAGame")).unwrap();
+        std::fs::create_dir_all(dir.join("UnknownApp")).unwrap();
+        std::fs::write(dir.join("UnknownApp/app.exe"), b"MZ").unwrap();
+
+        let empty = std::collections::HashSet::new();
+        let serial_entries = collect_dir_inner(&dir, &empty, "English", false);
+        let parallel_entries = collect_dir_inner(&dir, &empty, "English", true);
+
+        let proj = |list: &[DiscoveredEntry]| -> Vec<_> {
+            list.iter()
+                .map(|(e, g)| {
+                    (
+                        (
+                            e.path.clone(),
+                            e.name.clone(),
+                            e.engine,
+                            e.title.clone(),
+                            e.supported,
+                            e.note.clone(),
+                            e.status,
+                        ),
+                        (
+                            e.copy.clone(),
+                            e.is_copy,
+                            e.started,
+                            e.package_nw,
+                            e.native_linux,
+                            e.il2cpp,
+                            g.is_some(),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(proj(&serial_entries), proj(&parallel_entries));
+
+        let cfg = Settings::default();
+        let run_check = |workers: usize| {
+            let entries = collect_dir_inner(&dir, &empty, "English", workers > 1);
+            let ctl = crate::pipeline::Ctl::default();
+            let mut games = std::collections::BTreeMap::new();
+            let mut last_count = (0, 0);
+            let mut errors = Vec::new();
+            check_progress_with_workers(entries, &cfg, &ctl, workers, |u| match u {
+                CheckUpdate::Count(d, t) => last_count = (d, t),
+                CheckUpdate::Game(entry) => {
+                    if let Some(p) = entry.progress {
+                        games.insert(
+                            entry.name,
+                            (p.total, p.translated, p.refused, p.title, p.unscanned),
+                        );
+                    }
+                }
+                CheckUpdate::Error(e) => errors.push(e),
+            });
+            (games, last_count, errors)
+        };
+
+        let clear_summaries = |entries: &[DiscoveredEntry]| {
+            let root = scan_summary::directory();
+            for (e, g) in entries {
+                if g.is_some() {
+                    if let Ok(key) = crate::cache::game_key(&e.path) {
+                        let _ =
+                            std::fs::remove_file(crate::game_store::scan_summary_path(&root, &key));
+                    }
+                }
+            }
+        };
+
+        clear_summaries(&serial_entries);
+        let (serial_prog, serial_count, serial_errs) = run_check(1);
+        clear_summaries(&serial_entries);
+        let (parallel_cold_prog, parallel_cold_count, parallel_cold_errs) = run_check(4);
+        let (parallel_warm_prog, parallel_warm_count, parallel_warm_errs) = run_check(4);
+        assert!(serial_errs.is_empty(), "{serial_errs:?}");
+        assert!(parallel_cold_errs.is_empty(), "{parallel_cold_errs:?}");
+        assert!(parallel_warm_errs.is_empty(), "{parallel_warm_errs:?}");
+        assert_eq!(serial_count, (8, 8));
+        assert_eq!(parallel_cold_count, (8, 8));
+        assert_eq!(parallel_warm_count, (8, 8));
+        assert_eq!(serial_prog, parallel_cold_prog);
+        assert_eq!(serial_prog, parallel_warm_prog);
+        assert_eq!(serial_prog.len(), 8);
+        clear_summaries(&serial_entries);
+
+        // Cancellation stops parallel check_progress immediately.
+        let cancelled = crate::pipeline::Ctl::default();
+        cancelled.cancel_trigger()();
+        let mut updates = 0usize;
+        check_progress_with_workers(parallel_entries, &cfg, &cancelled, 4, |u| {
+            if matches!(u, CheckUpdate::Game(_)) {
+                updates += 1;
+            }
+        });
+        assert_eq!(updates, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

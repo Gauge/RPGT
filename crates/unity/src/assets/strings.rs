@@ -1,3 +1,9 @@
+//! Candidate filtering, display normalization, and locale matching for Unity assets.
+//!
+//! Owns `candidate`, `display_text`, `technical_field`, `match_locale_group`,
+//! `ObjectText`, and `member` extraction over decoded `TypeValue` trees.
+//! Docs: `crates/unity/src/assets/README.md`.
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -607,15 +613,12 @@ impl ObjectText<'_, '_> {
     }
 
     fn csv(&mut self, text: &str, delimiter: u8, numeric_keys: bool) {
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(delimiter)
-            .flexible(true)
-            .has_headers(false)
-            .from_reader(text.as_bytes());
-        let mut records = reader.records();
-        let Some(Ok(header)) = records.next() else {
-            return;
-        };
+        let mut reader = csv_builder(delimiter, true).from_reader(text.as_bytes());
+        let mut header = csv::StringRecord::new();
+        match reader.read_record(&mut header) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return,
+        }
         let paired = if numeric_keys {
             BTreeMap::new()
         } else {
@@ -688,17 +691,22 @@ impl ObjectText<'_, '_> {
         // when no header can be recognized.
         let named = !numeric_keys
             && (localized || !paired.is_empty() || header.iter().any(technical_field));
-        for (row, record) in (!named)
-            .then_some(Ok(header.clone()))
-            .into_iter()
-            .chain(records)
-            .enumerate()
-        {
-            let Ok(record) = record else {
-                self.issue(IssueKind::InvalidData);
-                return;
+        let mut record = csv::StringRecord::new();
+        let mut row = 0usize;
+        loop {
+            let current: &csv::StringRecord = if row == 0 && !named {
+                &header
+            } else {
+                match reader.read_record(&mut record) {
+                    Ok(true) => &record,
+                    Ok(false) => break,
+                    Err(_) => {
+                        self.issue(IssueKind::InvalidData);
+                        return;
+                    }
+                }
             };
-            for (column, value) in record.iter().enumerate() {
+            for (column, value) in current.iter().enumerate() {
                 let label = header.get(column);
                 let choice = label.and_then(|label| paired.get(label).copied());
                 let (guard, source) = match choice {
@@ -754,6 +762,7 @@ impl ObjectText<'_, '_> {
                     self.scan.pop_guard();
                 }
             }
+            row += 1;
         }
     }
 
@@ -1295,6 +1304,31 @@ fn grouped_word_list(text: &str) -> bool {
         && one_group * 4 >= rows * 3
 }
 
+fn csv_builder(delimiter: u8, flexible: bool) -> &'static csv::ReaderBuilder {
+    use std::sync::OnceLock;
+    static COMMA_FLEX: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+    static TAB_FLEX: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+    static SEMI_FLEX: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+    static COMMA_STRICT: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+    static TAB_STRICT: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+    static SEMI_STRICT: OnceLock<csv::ReaderBuilder> = OnceLock::new();
+
+    let make = |delim: u8, flex: bool| {
+        let mut builder = csv::ReaderBuilder::new();
+        builder.delimiter(delim).flexible(flex).has_headers(false);
+        builder
+    };
+    match (delimiter, flexible) {
+        (b',', true) => COMMA_FLEX.get_or_init(|| make(b',', true)),
+        (b'\t', true) => TAB_FLEX.get_or_init(|| make(b'\t', true)),
+        (b';', true) => SEMI_FLEX.get_or_init(|| make(b';', true)),
+        (b',', false) => COMMA_STRICT.get_or_init(|| make(b',', false)),
+        (b'\t', false) => TAB_STRICT.get_or_init(|| make(b'\t', false)),
+        (b';', false) => SEMI_STRICT.get_or_init(|| make(b';', false)),
+        _ => COMMA_FLEX.get_or_init(|| make(b',', true)),
+    }
+}
+
 fn csv_delimiter(
     text: &str,
     extension: Option<&str>,
@@ -1305,25 +1339,27 @@ fn csv_delimiter(
         Some("csv") => return Some(b','),
         _ => {}
     }
+    let bytes = text.as_bytes();
+    memchr::memchr2(b'\n', b'\r', bytes)?;
     // Unity usually strips the extension. Only infer a table if the first
     // records have a consistent shape and a recognizable header.
+    let mut record = csv::StringRecord::new();
     b",\t;".iter().copied().find(|&delimiter| {
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(delimiter)
-            .has_headers(false)
-            .from_reader(text.as_bytes());
-        let mut records = reader.records();
-        let Some(Ok(header)) = records.next() else {
+        if memchr::memchr(delimiter, bytes).is_none() {
             return false;
-        };
-        header.len() > 1
-            && (header.iter().any(technical_field)
-                || header
+        }
+        let mut reader = csv_builder(delimiter, false).from_reader(bytes);
+        if !matches!(reader.read_record(&mut record), Ok(true)) {
+            return false;
+        }
+        let valid_header = record.len() > 1
+            && (record.iter().any(technical_field)
+                || record
                     .iter()
                     .filter(|s| header_locale(s, locale_key).is_some())
                     .count()
-                    > 1)
-            && matches!(records.next(), Some(Ok(_)))
+                    > 1);
+        valid_header && matches!(reader.read_record(&mut record), Ok(true))
     })
 }
 

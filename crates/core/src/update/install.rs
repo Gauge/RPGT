@@ -90,18 +90,12 @@ pub fn manifest_path(exe_dir: &Path) -> PathBuf {
     backup_root(exe_dir).join(MANIFEST_FILE_NAME)
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(value)?;
-    fs::write(&tmp, &data)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::config::atomic_write(path, &data)
 }
 
 pub fn read_pending(app_dir: &Path) -> Result<Option<PendingUpdate>> {
@@ -122,7 +116,7 @@ pub fn read_pending(app_dir: &Path) -> Result<Option<PendingUpdate>> {
 }
 
 pub fn write_pending(app_dir: &Path, pending: &PendingUpdate) -> Result<()> {
-    write_json_atomic(&pending_path(app_dir), pending)
+    write_json(&pending_path(app_dir), pending)
 }
 
 pub fn remove_pending(app_dir: &Path) {
@@ -130,7 +124,7 @@ pub fn remove_pending(app_dir: &Path) {
 }
 
 pub fn write_failed(app_dir: &Path, failed: &FailedUpdate) -> Result<()> {
-    write_json_atomic(&failed_path(app_dir), failed)
+    write_json(&failed_path(app_dir), failed)
 }
 
 pub fn take_failed(app_dir: &Path) -> Option<FailedUpdate> {
@@ -142,7 +136,7 @@ pub fn take_failed(app_dir: &Path) -> Option<FailedUpdate> {
 }
 
 pub fn write_started(app_dir: &Path, app_version: &str) -> Result<()> {
-    write_json_atomic(
+    write_json(
         &started_path(app_dir),
         &StartedMarker {
             version: STARTED_VERSION,
@@ -397,7 +391,7 @@ pub(crate) fn swap_files_with_hook(
         backup_dir: backup_dir.clone(),
         replaced,
     };
-    if let Err(err) = write_json_atomic(&manifest_path(exe_dir), &manifest) {
+    if let Err(err) = write_json(&manifest_path(exe_dir), &manifest) {
         rollback_entries(exe_dir, &manifest.replaced, &backup_dir);
         bail!("writing update manifest failed and was rolled back: {err:#}");
     }
@@ -495,4 +489,115 @@ pub fn record_successful_start(app_dir: &Path, exe_dir: &Path, app_version: &str
     let _ = write_started(app_dir, app_version);
     cleanup_after_start(exe_dir);
     prune_old_downloads(app_dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pending(app_dir: &Path, target_version: &str) -> PendingUpdate {
+        PendingUpdate {
+            version: PENDING_VERSION,
+            target_version: target_version.to_owned(),
+            old_version: "5.0.0".to_owned(),
+            staged_dir: app_dir.join("updates").join(target_version).join("staged"),
+            exe_dir: app_dir.join("exe"),
+            exe_name: "rpgt".to_owned(),
+            html_url: None,
+        }
+    }
+
+    #[test]
+    fn updater_markers_survive_stale_temp_and_rewrite() {
+        let dir = crate::platform::tests::TestDir::new();
+        let app_dir = &dir.0;
+
+        write_pending(app_dir, &sample_pending(app_dir, "5.0.1")).unwrap();
+        write_failed(
+            app_dir,
+            &FailedUpdate {
+                version: FAILED_VERSION,
+                target_version: "5.0.1".to_owned(),
+                html_url: None,
+            },
+        )
+        .unwrap();
+        write_started(app_dir, "5.0.1").unwrap();
+
+        // A stale fixed `.json.tmp` path must not block rewrites now that
+        // `config::atomic_write` allocates unique temp files.
+        for marker in [
+            pending_path(app_dir),
+            failed_path(app_dir),
+            started_path(app_dir),
+        ] {
+            fs::create_dir_all(marker.with_extension("json.tmp")).unwrap();
+        }
+
+        write_pending(app_dir, &sample_pending(app_dir, "5.0.2")).unwrap();
+        write_failed(
+            app_dir,
+            &FailedUpdate {
+                version: FAILED_VERSION,
+                target_version: "5.0.2".to_owned(),
+                html_url: None,
+            },
+        )
+        .unwrap();
+        write_started(app_dir, "5.0.2").unwrap();
+
+        assert_eq!(
+            read_pending(app_dir).unwrap().unwrap().target_version,
+            "5.0.2"
+        );
+        assert_eq!(read_started(app_dir).unwrap().app_version, "5.0.2");
+        assert_eq!(take_failed(app_dir).unwrap().target_version, "5.0.2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updater_markers_never_disappear_during_rewrite() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = crate::platform::tests::TestDir::new();
+        let app_dir = dir.0.clone();
+        write_pending(&app_dir, &sample_pending(&app_dir, "5.0.1")).unwrap();
+        write_started(&app_dir, "5.0.1").unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let reader_dir = app_dir.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !reader_done.load(Ordering::Relaxed) || reads == 0 {
+                let pending = read_pending(&reader_dir)
+                    .expect("pending.json must never be torn during rewrite")
+                    .expect("pending.json must never disappear during rewrite");
+                assert!(
+                    matches!(pending.target_version.as_str(), "5.0.1" | "5.0.2"),
+                    "unexpected pending version: {}",
+                    pending.target_version
+                );
+                let started = read_started(&reader_dir)
+                    .expect("started.json must never disappear during rewrite");
+                assert!(
+                    matches!(started.app_version.as_str(), "5.0.1" | "5.0.2"),
+                    "unexpected started version: {}",
+                    started.app_version
+                );
+                reads += 1;
+            }
+            reads
+        });
+
+        for i in 0..250 {
+            let ver = if i % 2 == 0 { "5.0.2" } else { "5.0.1" };
+            write_pending(&app_dir, &sample_pending(&app_dir, ver)).unwrap();
+            write_started(&app_dir, ver).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        let reads = reader.join().unwrap();
+        assert!(reads > 0);
+    }
 }

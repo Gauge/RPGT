@@ -232,9 +232,7 @@ impl Metrics {
 
     pub(crate) fn fallback(size: f32) -> Metrics {
         Metrics {
-            face: Some(FaceData::new(
-                include_bytes!("../../../../../assets/fonts/RPGMrtLatin.ttf").to_vec(),
-            )),
+            face: Some(FaceData::new(crate::fonts::LATIN.to_vec())),
             size,
             source: "the bundled fallback font".into(),
         }

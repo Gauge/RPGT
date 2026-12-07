@@ -419,28 +419,7 @@ another location.
 
 ## Privacy
 
-RPGT never sends anything anywhere by itself. It makes network calls only
-for these:
-
-- the translator you chose: game text goes to that service, and the app
-  shows when the service is off this computer;
-- checking the standard AI ports on this computer (**Local**);
-- **Scan network**, only when you press it;
-- downloading a catalogue model and the llama.cpp server from their pinned
-  addresses, when you download or first use a managed model;
-- downloading BepInEx and XUnity.AutoTranslator from GitHub (about 1.4 MB), when
-  you first play or translate a Unity game;
-- a download that a [setting](docs/configuration.md) names, once you turn that
-  setting on;
-- on Windows, downloading Microsoft's Visual C++ runtime files from
-  Microsoft's pinned address, when Self Host is first set up;
-- opening a link in your web browser when you press it (for example
-  **Download from Microsoft** in the System check);
-- checking `api.github.com` once at GUI start-up for a newer published release of
-  `Gauge/RPGT` (turn it off with **Check for updates at start-up** in Settings
-  for zero update requests; the CLI never checks), and downloading the release
-  archive and its `SHA256SUMS` from GitHub release hosts only when you press
-  **Install**.
+RPGT never sends anything anywhere by itself; see [the security policy](SECURITY.md#what-rpgt-touches) for the full list of network hosts RPGT contacts. When you choose a remote translator, the app shows that game text leaves this computer. Links only open in your web browser when you press them (for example **Download from Microsoft** in the System check).
 
 There are no telemetry uploads. The System check only
 looks at files and settings on this PC. Activity history,

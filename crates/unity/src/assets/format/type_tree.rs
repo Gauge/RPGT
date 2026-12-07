@@ -1,7 +1,14 @@
+//! Unity serialized-object type-tree decoder and layout validator.
+//!
+//! Owns `TypeTreeLayout`, `TypeTreeReadLimits`, `TypeValue`, `TypeField`,
+//! `read_type_tree_from_reader_with_reference_types`, and `validate_tree_shape`.
+//! Docs: `crates/unity/src/assets/README.md`.
+
 use std::io::{Read, Seek};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::endian::{checked_length, Endian, EndianReader};
+pub(crate) use super::layout_cache::{FileLayoutCache, TypeTreeLayoutCache};
 use super::serialized::{SerializedFile, SerializedType, TypeTree, TypeTreeNode};
 use super::{Error, Result};
 
@@ -21,7 +28,7 @@ const REFERENCED_OBJECT_DATA: &str = "ReferencedObjectData";
 /// every boundary lookup constant-time while preserving preorder semantics.
 #[derive(Debug, Clone)]
 pub(crate) struct TypeTreeLayout {
-    subtree_ends: Rc<Vec<usize>>,
+    subtree_ends: Arc<Vec<usize>>,
 }
 
 impl TypeTreeLayout {
@@ -61,7 +68,7 @@ impl TypeTreeLayout {
             open.push(index);
         }
         Ok(Self {
-            subtree_ends: Rc::new(subtree_ends),
+            subtree_ends: Arc::new(subtree_ends),
         })
     }
 
@@ -78,13 +85,13 @@ impl TypeTreeLayout {
             .ok_or_else(|| Error::invalid_data("TypeTree subtree index size overflowed"))
     }
 
-    fn new_bounded(
-        nodes: &[TypeTreeNode],
+    pub(super) fn check_budget(
+        node_count: usize,
         retained_bytes: usize,
         maximum_bytes: usize,
         label: &str,
-    ) -> Result<(Self, usize)> {
-        let index_bytes = Self::retained_bytes(nodes.len())?;
+    ) -> Result<usize> {
+        let index_bytes = Self::retained_bytes(node_count)?;
         let build_bytes = index_bytes
             .checked_mul(2)
             .and_then(|bytes| retained_bytes.checked_add(bytes))
@@ -94,6 +101,16 @@ impl TypeTreeLayout {
                 "{label} would raise materialized type tree bytes to {build_bytes}, above limit {maximum_bytes}"
             )));
         }
+        Ok(index_bytes)
+    }
+
+    fn new_bounded(
+        nodes: &[TypeTreeNode],
+        retained_bytes: usize,
+        maximum_bytes: usize,
+        label: &str,
+    ) -> Result<(Self, usize)> {
+        let index_bytes = Self::check_budget(nodes.len(), retained_bytes, maximum_bytes, label)?;
         Ok((Self::new(nodes)?, index_bytes))
     }
 }
@@ -261,6 +278,104 @@ pub struct TypeMapEntry {
 }
 
 impl SerializedFile {
+    fn prepare_cached_object(
+        &self,
+        object_index: usize,
+        limits: TypeTreeReadLimits,
+        cache: &mut FileLayoutCache<'_>,
+    ) -> Result<(
+        &TypeTree,
+        TypeTreeLayout,
+        usize,
+        EndianReader<super::source::RegionCursor>,
+        u64,
+    )> {
+        let object = self.objects.get(object_index).ok_or_else(|| {
+            Error::invalid_data(format!(
+                "serialized object index {object_index} is out of range"
+            ))
+        })?;
+        let type_index = object.serialized_type_index.ok_or_else(|| {
+            Error::unsupported(format!(
+                "serialized object {} has no matching type metadata",
+                object.path_id
+            ))
+        })?;
+        let kind = self.types.get(type_index).ok_or_else(|| {
+            Error::unsupported(format!(
+                "serialized object {} has no type tree",
+                object.path_id
+            ))
+        })?;
+        let tree = kind.type_tree.as_ref().ok_or_else(|| {
+            Error::unsupported(format!(
+                "serialized object {} has no type tree",
+                object.path_id
+            ))
+        })?;
+        let (layout, layout_bytes) = cache.get_or_build(
+            type_index,
+            kind,
+            &tree.nodes,
+            limits.maximum_materialized_bytes,
+        )?;
+        let payload = self.object_region(object_index)?;
+        let endian = if self.header.endianness == 0 {
+            Endian::Little
+        } else {
+            Endian::Big
+        };
+        Ok((
+            tree,
+            layout,
+            layout_bytes,
+            EndianReader::new(payload.cursor(), endian),
+            object.byte_start,
+        ))
+    }
+
+    pub(crate) fn read_type_tree_value_with_cache(
+        &self,
+        object_index: usize,
+        limits: TypeTreeReadLimits,
+        cache: &mut FileLayoutCache<'_>,
+    ) -> Result<TypeValue> {
+        let (tree, layout, layout_bytes, reader, byte_start) =
+            self.prepare_cached_object(object_index, limits, cache)?;
+        read_type_tree_measured_with_layout(
+            tree,
+            layout,
+            layout_bytes,
+            reader,
+            byte_start,
+            limits,
+            &self.reference_types,
+        )
+        .map(|(value, _)| value)
+    }
+
+    pub(crate) fn read_type_tree_root_field_with_cache(
+        &self,
+        object_index: usize,
+        field_name: &str,
+        limits: TypeTreeReadLimits,
+        cache: &mut FileLayoutCache<'_>,
+    ) -> Result<Option<TypeValue>> {
+        let (tree, layout, layout_bytes, reader, byte_start) =
+            self.prepare_cached_object(object_index, limits, cache)?;
+        read_type_tree_root_field_with_layout(
+            tree,
+            layout,
+            layout_bytes,
+            reader,
+            byte_start,
+            limits,
+            &self.reference_types,
+            field_name,
+        )
+    }
+
+    #[allow(dead_code)]
     pub fn read_type_tree_value_with_limits(
         &self,
         object_index: usize,
@@ -309,6 +424,7 @@ impl SerializedFile {
     /// bytes are left over, an end-of-input error when it reads past the
     /// payload -- rather than returning a partial value, which also makes
     /// this usable to tell candidate layouts apart.
+    #[allow(dead_code)]
     pub fn read_type_tree_value_with_tree(
         &self,
         object_index: usize,
@@ -334,59 +450,9 @@ impl SerializedFile {
             &self.reference_types,
         )
     }
-
-    /// Reads one immediate field from an object's root record while still
-    /// walking and validating the complete `TypeTree` payload.
-    ///
-    /// This is intentionally crate-private: it is a bounded projection used by
-    /// readers that need one stable field, not a second public dynamic-object
-    /// API. Fields that are not selected are consumed without retaining their
-    /// value tree, so a small pointer field does not require materializing an
-    /// unrelated multi-million-element array.
-    pub(crate) fn read_type_tree_root_field_with_limits(
-        &self,
-        object_index: usize,
-        field_name: &str,
-        limits: TypeTreeReadLimits,
-    ) -> Result<Option<TypeValue>> {
-        let object = self.objects.get(object_index).ok_or_else(|| {
-            Error::invalid_data(format!(
-                "serialized object index {object_index} is out of range"
-            ))
-        })?;
-        let type_index = object.serialized_type_index.ok_or_else(|| {
-            Error::unsupported(format!(
-                "serialized object {} has no matching type metadata",
-                object.path_id
-            ))
-        })?;
-        let tree = self
-            .types
-            .get(type_index)
-            .and_then(|kind| kind.type_tree.as_ref())
-            .ok_or_else(|| {
-                Error::unsupported(format!(
-                    "serialized object {} has no type tree",
-                    object.path_id
-                ))
-            })?;
-        let payload = self.object_region(object_index)?;
-        let endian = if self.header.endianness == 0 {
-            Endian::Little
-        } else {
-            Endian::Big
-        };
-        read_type_tree_root_field_from_reader_with_reference_types(
-            tree,
-            EndianReader::new(payload.cursor(), endian),
-            object.byte_start,
-            limits,
-            &self.reference_types,
-            field_name,
-        )
-    }
 }
 
+#[allow(dead_code)]
 pub fn read_type_tree_from_reader_with_reference_types<R: Read + Seek>(
     tree: &TypeTree,
     reader: EndianReader<R>,
@@ -399,6 +465,7 @@ pub fn read_type_tree_from_reader_with_reference_types<R: Read + Seek>(
 }
 
 /// The full read, also returning the materialized bytes it charged.
+#[allow(dead_code)]
 fn read_type_tree_measured<R: Read + Seek>(
     tree: &TypeTree,
     reader: EndianReader<R>,
@@ -412,6 +479,26 @@ fn read_type_tree_measured<R: Read + Seek>(
         limits.maximum_materialized_bytes,
         "TypeTree subtree index",
     )?;
+    read_type_tree_measured_with_layout(
+        tree,
+        layout,
+        layout_bytes,
+        reader,
+        absolute_start,
+        limits,
+        reference_types,
+    )
+}
+
+fn read_type_tree_measured_with_layout<R: Read + Seek>(
+    tree: &TypeTree,
+    layout: TypeTreeLayout,
+    layout_bytes: usize,
+    reader: EndianReader<R>,
+    absolute_start: u64,
+    limits: TypeTreeReadLimits,
+    reference_types: &[SerializedType],
+) -> Result<(TypeValue, usize)> {
     let mut parser = TypeTreeValueReader {
         nodes: &tree.nodes,
         layout,
@@ -451,20 +538,17 @@ fn read_type_tree_measured<R: Read + Seek>(
     Ok((value, parser.materialized_bytes))
 }
 
-fn read_type_tree_root_field_from_reader_with_reference_types<R: Read + Seek>(
+#[allow(clippy::too_many_arguments)]
+fn read_type_tree_root_field_with_layout<R: Read + Seek>(
     tree: &TypeTree,
+    layout: TypeTreeLayout,
+    layout_bytes: usize,
     reader: EndianReader<R>,
     absolute_start: u64,
     limits: TypeTreeReadLimits,
     reference_types: &[SerializedType],
     field_name: &str,
 ) -> Result<Option<TypeValue>> {
-    let (layout, layout_bytes) = TypeTreeLayout::new_bounded(
-        &tree.nodes,
-        0,
-        limits.maximum_materialized_bytes,
-        "TypeTree subtree index",
-    )?;
     let mut parser = TypeTreeValueReader {
         nodes: &tree.nodes,
         layout,

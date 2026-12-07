@@ -29,11 +29,15 @@ impl std::fmt::Display for UnsupportedEngine {
 
 impl std::error::Error for UnsupportedEngine {}
 
+pub const SOURCE_MARKER: &str = ".rpgmrt-source";
+
+pub fn copy_path(root: &Path, name: &str) -> PathBuf {
+    root.join(name)
+}
+
 pub(crate) fn has_copy_marker(path: &Path) -> bool {
     // Even an older, empty or unreadable marker excludes the folder from discovery.
-    crate::game_store::copy_path(path, crate::workdir::SOURCE_MARKER)
-        .symlink_metadata()
-        .is_ok()
+    copy_path(path, SOURCE_MARKER).symlink_metadata().is_ok()
 }
 
 pub(crate) fn is_windows_installer(path: &Path) -> Result<bool> {

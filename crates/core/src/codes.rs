@@ -1,11 +1,14 @@
 //! Control-code validation and numbered placeholders for model requests.
 
 mod answer_structure;
+mod chrf;
+mod text_codes;
 
 pub use answer_structure::structural_garbage;
 pub(crate) use answer_structure::{has_structural_garbage, AnswerStructure};
+pub use chrf::score as pair_chrf;
+pub(crate) use text_codes::{text_codes, TextCodes, TEXT_CODES};
 
-use crate::engine::text_codes;
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use unicode_normalization::UnicodeNormalization;
 
@@ -494,7 +497,7 @@ pub(crate) fn scoped_code_signature(rules: &EscapeBoundaries, text: &str) -> Opt
         )
         .collect::<Vec<_>>(),
     ]);
-    Some(crate::rpgmaker::text_key(&signature.to_string()))
+    Some(crate::text::text_key(&signature.to_string()))
 }
 
 /// Decode only if each occurrence appears exactly once, with its original
@@ -1035,8 +1038,7 @@ fn shift_pairs(sources: &[String], answers: &[Option<&str>]) -> Vec<(usize, usiz
         let plain = display_text(&MARKER.replace_all(value, " "));
         (plain.chars().filter(|c| !c.is_whitespace()).count() >= SHIFT_MIN_CHARS).then_some(plain)
     };
-    let similar =
-        |a: &str, b: &str| crate::runtime::pair_chrf(a, b).min(crate::runtime::pair_chrf(b, a));
+    let similar = |a: &str, b: &str| pair_chrf(a, b).min(pair_chrf(b, a));
     let texts: Vec<_> = answers.iter().map(|answer| answer.and_then(text)).collect();
     let mut pairs = Vec::new();
     for first in 0..texts.len() {

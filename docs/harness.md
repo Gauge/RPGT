@@ -24,7 +24,7 @@ live in [`translation-checks.md`](translation-checks.md).
 
 Several lines go in one request as a JSON array. One line per request with the
 scene as chat history, and tags with a grammar, were tried and scored lower on
-human references ([experiment, November 2026](records-2026-11.md#translation-harness-experiment)).
+human references.
 
 ## Decisions
 
@@ -36,7 +36,12 @@ human references ([experiment, November 2026](records-2026-11.md#translation-har
    dispatch looks ahead up to 64 batches for independent work whose reads
    conflict with neither active nor earlier undispatched batches. Results
    reach the cache and live table in scan order, even when a later request
-   finishes first. A run reuses a bounded worker pool and a shared loopback
+   finishes first. During play-while-translating Translate, a background
+   publisher handles coalesced live updates (at most once every 2 s, with
+   parallel per-file re-injection) and 10 s shared-cache checkpoints off the
+   dispatch thread so slow publishes never starve active slots; Stop, model
+   switch, guest handoff, the title flush and run end flush synchronously
+   before proceeding. A run reuses a bounded worker pool and a shared loopback
    HTTP agent for Self Host calls; batch splits and per-row retries share that
    pool up to the current dispatch width. Self Host starts at its hardware-sized
    slot count and steps down only on errors, memory pressure, or a lower

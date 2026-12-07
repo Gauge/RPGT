@@ -39,8 +39,16 @@ type FirstPositions = HashMap<String, (String, usize)>;
 pub fn file_positions(ex: &Extraction) -> (HashMap<String, Vec<String>>, FirstPositions) {
     let mut file_positions: HashMap<String, Vec<String>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    for (relfile, _path, value) in &ex.locations {
+    type OrderedEntry<'a> = (&'a [crate::extract::Seg], Option<usize>, &'a String);
+    let mut ordered_buckets: HashMap<&str, Vec<OrderedEntry<'_>>> =
+        HashMap::with_capacity(ex.ordered_dialogue_files.len());
+    for (relfile, path, value) in &ex.locations {
         if ex.ordered_dialogue_files.contains(relfile) {
+            ordered_buckets.entry(relfile.as_str()).or_default().push((
+                path.as_slice(),
+                None,
+                value,
+            ));
             continue;
         }
         let e = file_positions.entry(relfile.clone()).or_insert_with(|| {
@@ -51,27 +59,26 @@ pub fn file_positions(ex: &Extraction) -> (HashMap<String, Vec<String>>, FirstPo
             e.push(value.clone());
         }
     }
-    for file in &ex.ordered_dialogue_files {
-        let mut entries: Vec<_> = ex
-            .locations
-            .iter()
-            .filter(|(name, _, _)| name == file)
-            .map(|(_, path, value)| (path, None, value))
-            .chain(
-                ex.script_lits
-                    .iter()
-                    .filter(|literal| &literal.relfile == file)
-                    .map(|literal| (&literal.path, Some(literal.start), &literal.value)),
-            )
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-        let mut values: Vec<_> = entries
-            .into_iter()
-            .map(|(_, _, value)| value.clone())
-            .collect();
-        values.dedup();
-        order.push(file.clone());
-        file_positions.insert(file.clone(), values);
+    if !ex.ordered_dialogue_files.is_empty() {
+        for literal in &ex.script_lits {
+            if ex.ordered_dialogue_files.contains(&literal.relfile) {
+                ordered_buckets
+                    .entry(literal.relfile.as_str())
+                    .or_default()
+                    .push((literal.path.as_slice(), Some(literal.start), &literal.value));
+            }
+        }
+        for file in &ex.ordered_dialogue_files {
+            let mut entries = ordered_buckets.remove(file.as_str()).unwrap_or_default();
+            entries.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+            let mut values: Vec<_> = entries
+                .into_iter()
+                .map(|(_, _, value)| value.clone())
+                .collect();
+            values.dedup();
+            order.push(file.clone());
+            file_positions.insert(file.clone(), values);
+        }
     }
     let mut value_pos: FirstPositions = HashMap::new();
     for fname in &order {
@@ -654,6 +661,7 @@ impl<'a> BatchDependencies<'a> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn dependencies_ready<'a, 'b: 'a>(
     batch: &BatchDependencies<'_>,
     in_flight: impl IntoIterator<Item = &'a BatchDependencies<'b>>,
@@ -725,11 +733,15 @@ impl BatchPrompt {
             })
             .collect();
 
-        let row_headers = scene_batch
-            .lines
-            .iter()
-            .map(|line| characters.header(line.map(|line| line.key.as_str()), cache))
-            .collect();
+        let row_headers = if scene_batch.lines.len() == 1 {
+            vec![header.clone()]
+        } else {
+            scene_batch
+                .lines
+                .iter()
+                .map(|line| characters.header(line.map(|line| line.key.as_str()), cache))
+                .collect()
+        };
         Self {
             speakers,
             shown,
@@ -974,8 +986,9 @@ pub(super) struct CachePlan<'a> {
 }
 
 impl<'a> CachePlan<'a> {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn read(
+    pub(super) fn read_with_threads(
         cache: &TranslationCache,
         ex: &'a Extraction<'_>,
         unique: &[&String],
@@ -984,15 +997,44 @@ impl<'a> CachePlan<'a> {
         display_only: &BTreeSet<String>,
         resume: Option<&Resume>,
         only: Option<&HashSet<String>>,
+        threads: usize,
     ) -> Self {
+        Self::read_with_options(
+            cache,
+            ex,
+            unique,
+            scenes,
+            characters,
+            display_only,
+            resume,
+            only,
+            threads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_with_options(
+        cache: &TranslationCache,
+        ex: &'a Extraction<'_>,
+        unique: &[&String],
+        scenes: &'a [Scene],
+        characters: &characters::Index,
+        display_only: &BTreeSet<String>,
+        resume: Option<&Resume>,
+        only: Option<&HashSet<String>>,
+        threads: usize,
+        precomputed_locations: Option<HashMap<&'a str, (bool, bool)>>,
+    ) -> Self {
+        let workers = threads.clamp(1, 16);
         let initial_keep_terms = characters.kept_names();
         let mut first_speakers = HashMap::new();
-        let stale: HashSet<_> = scenes
+        let candidates: Vec<(&'a Line, bool)> = scenes
             .iter()
             .flat_map(|scene| &scene.lines)
-            .filter(|line| {
+            .filter_map(|line| {
                 if only.is_some_and(|wanted| !wanted.contains(line.source.as_str())) {
-                    return false;
+                    return None;
                 }
                 let speaker = line
                     .speaker
@@ -1008,18 +1050,57 @@ impl<'a> CachePlan<'a> {
                         .get(&line.key)
                         .is_none_or(|source| source != &line.source)
                 }) {
-                    return false;
+                    return None;
                 }
-                needs_character_refresh(
-                    cache,
-                    line,
-                    characters.changed(&line.key),
-                    different_speaker,
-                    &initial_keep_terms,
-                )
+                Some((line, different_speaker))
             })
-            .map(|line| line.key.as_str())
             .collect();
+
+        let stale: HashSet<&'a str> = if workers <= 1 || candidates.len() < 512 {
+            candidates
+                .iter()
+                .filter(|&&(line, different_speaker)| {
+                    needs_character_refresh(
+                        cache,
+                        line,
+                        characters.changed(&line.key),
+                        different_speaker,
+                        &initial_keep_terms,
+                    )
+                })
+                .map(|&(line, _)| line.key.as_str())
+                .collect()
+        } else {
+            let chunk_size = candidates.len().div_ceil(workers);
+            let chunks: Vec<Vec<&'a str>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let terms = &initial_keep_terms;
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .filter(|&&(line, different_speaker)| {
+                                    needs_character_refresh(
+                                        cache,
+                                        line,
+                                        characters.changed(&line.key),
+                                        different_speaker,
+                                        terms,
+                                    )
+                                })
+                                .map(|&(line, _)| line.key.as_str())
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("cache plan stale worker"))
+                    .collect()
+            });
+            chunks.into_iter().flatten().collect()
+        };
         let stale_sources: HashSet<_> = scenes
             .iter()
             .flat_map(|scene| &scene.lines)
@@ -1028,31 +1109,90 @@ impl<'a> CachePlan<'a> {
             .collect();
 
         let pair = cache.pair_label();
-        let location_flags =
-            super::verify::assess_locations_for(cache, ex, &initial_keep_terms, only);
-        let flags: Vec<(bool, bool)> = unique
-            .iter()
-            .map(|s| {
-                if only.is_some_and(|wanted| !wanted.contains(s.as_str())) {
-                    return (false, false);
+        let location_flags = precomputed_locations.unwrap_or_else(|| {
+            super::verify::assess_locations_for_with_threads(
+                cache,
+                ex,
+                &initial_keep_terms,
+                only,
+                workers,
+            )
+        });
+        let eval_flag = |s: &String| -> ((bool, bool), Option<bool>) {
+            if only.is_some_and(|wanted| !wanted.contains(s.as_str())) {
+                return ((false, false), None);
+            }
+            let flags = if ex.name_box_names.contains(s.as_str())
+                && characters
+                    .explicit_name(s, cache)
+                    .is_some_and(crate::engine::mvmz::text_codes::is_name_box_label)
+            {
+                (true, true)
+            } else {
+                assess_source(cache, &location_flags, s, display_only.contains(s.as_str()))
+            };
+            let hit = cache.get_with_meta(s).is_some() || flags.0;
+            (flags, Some(hit))
+        };
+        let (flags, hits, misses) = if workers <= 1 || unique.len() < 512 {
+            let mut flags = Vec::with_capacity(unique.len());
+            let mut hits = 0usize;
+            let mut misses = 0usize;
+            for s in unique {
+                let (f, hit) = eval_flag(s);
+                flags.push(f);
+                match hit {
+                    Some(true) => hits += 1,
+                    Some(false) => misses += 1,
+                    None => {}
                 }
-                let flags = if ex.name_box_names.contains(s.as_str())
-                    && characters
-                        .explicit_name(s, cache)
-                        .is_some_and(crate::engine::mvmz::text_codes::is_name_box_label)
-                {
-                    (true, true)
-                } else {
-                    assess_source(cache, &location_flags, s, display_only.contains(s.as_str()))
-                };
-                if cache.get_with_meta(s).is_some() || flags.0 {
-                    telemetry::cache_hit(&pair);
-                } else {
-                    telemetry::cache_miss(&pair);
-                }
-                flags
-            })
-            .collect();
+            }
+            (flags, hits, misses)
+        } else {
+            let chunk_size = unique.len().div_ceil(workers);
+            let eval_ref = &eval_flag;
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = unique
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            let mut h = 0usize;
+                            let mut m = 0usize;
+                            for s in chunk {
+                                let (f, hit) = eval_ref(s);
+                                out.push(f);
+                                match hit {
+                                    Some(true) => h += 1,
+                                    Some(false) => m += 1,
+                                    None => {}
+                                }
+                            }
+                            (out, h, m)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("cache plan flags worker"))
+                    .collect()
+            });
+            let mut flags = Vec::with_capacity(unique.len());
+            let mut hits = 0usize;
+            let mut misses = 0usize;
+            for (part, h, m) in parts {
+                flags.extend(part);
+                hits += h;
+                misses += m;
+            }
+            (flags, hits, misses)
+        };
+        for _ in 0..hits {
+            telemetry::cache_hit(&pair);
+        }
+        for _ in 0..misses {
+            telemetry::cache_miss(&pair);
+        }
         Self {
             stale,
             stale_sources,

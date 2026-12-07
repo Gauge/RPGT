@@ -2572,7 +2572,7 @@ pub(super) fn render_all_scenes_for_test() -> Vec<(&'static str, egui::FullOutpu
     results
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full-tests"))]
 mod layout_tests {
     use super::*;
 

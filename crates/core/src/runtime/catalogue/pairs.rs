@@ -460,7 +460,7 @@ fn test_model(
                         | CheckedAnswer::Partial(text) => {
                             stats.accepted += 1;
                             stats.complete += usize::from(verdict(&text) == "complete");
-                            stats.chrf += super::chrf::score(&text, reference);
+                            stats.chrf += super::pair_chrf(&text, reference);
                         }
                         CheckedAnswer::Failed(reason) => {
                             log(&format!("Synthetic line {} failed: {reason}", row.id))

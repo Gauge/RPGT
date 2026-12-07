@@ -13,7 +13,6 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
-#[cfg(any(test, feature = "gui-test-support"))]
 use std::cell::RefCell;
 #[cfg(not(test))]
 use std::sync::OnceLock;
@@ -77,13 +76,11 @@ pub fn start_session(cfg: &crate::config::Settings) -> Option<SessionGuard> {
     )
 }
 
-#[cfg(any(test, feature = "gui-test-support"))]
 thread_local! {
     static TEST_SESSION: RefCell<Option<SessionLog>> = const { RefCell::new(None) };
 }
 
 pub fn session() -> Option<SessionLog> {
-    #[cfg(any(test, feature = "gui-test-support"))]
     if let Some(log) = TEST_SESSION.with(|current| current.borrow().clone()) {
         return Some(log);
     }
@@ -93,7 +90,7 @@ pub fn session() -> Option<SessionLog> {
     SESSION.get().cloned()
 }
 
-#[cfg(any(test, feature = "gui-test-support"))]
+#[doc(hidden)]
 pub fn with_test_session<T>(run: impl FnOnce(&ActivityLog) -> T) -> T {
     let log = Arc::new(ActivityLog::new(CAPACITY));
     scope_test_session(Some(Arc::clone(&log)), || run(&log))
@@ -106,7 +103,6 @@ pub(crate) fn inherit_test_session<T>(run: impl FnOnce() -> T) -> impl FnOnce() 
     move || scope_test_session(log, run)
 }
 
-#[cfg(any(test, feature = "gui-test-support"))]
 fn scope_test_session<T>(log: Option<SessionLog>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<SessionLog>);
     impl Drop for Restore {

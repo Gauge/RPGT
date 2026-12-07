@@ -205,7 +205,7 @@ mod tests {
             kept_names: &[],
             runtime: &Default::default(),
         })
-        .run(&batch, &llm, &prompt, requested, |_, reason, _| {
+        .run(&batch, &llm, &prompt, requested, false, |_, reason, _| {
             panic!("{reason}")
         });
         use super::super::CheckedAnswer;

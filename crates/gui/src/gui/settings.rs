@@ -1,3 +1,9 @@
+//! Settings tab UI for translation, text fitting, playing, and storage options.
+//!
+//! Renders validated controls backed by `Settings` (`config.json`), including
+//! `validated_endpoint`, GPU selection, Gamescope, Activity retention, and updates.
+//! Docs: `docs/configuration.md`, `docs/platforms.md`.
+
 use super::theme::{self, ACCENT, ERROR, TOUCH};
 use super::*;
 use crate::engine::unity::IL2CPP_KEY;
@@ -763,6 +769,9 @@ impl App {
                             }
                         });
                     }
+                    if self.data_size.is_none() && !self.data_size_requested {
+                        self.read_data_size(ui.ctx());
+                    }
                     let size = match &self.data_size {
                         Some(Ok(bytes)) => format_size(*bytes),
                         Some(Err(error)) => i18n::tr_args(
@@ -829,11 +838,24 @@ impl App {
     }
 
     pub(super) fn read_data_size(&mut self, ctx: &egui::Context) {
+        self.data_size_requested = true;
+        if self
+            .data_size_in_flight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.data_size_walks += 1;
+        }
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let in_flight = self.data_size_in_flight.clone();
         std::thread::spawn(move || {
             let size = directory_size(&config::app_dir()).map_err(|e| e.to_string());
             let _ = tx.send(Msg::DataSize(size));
+            in_flight.store(false, std::sync::atomic::Ordering::Release);
             ctx.request_repaint();
         });
     }

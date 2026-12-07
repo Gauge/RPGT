@@ -34,7 +34,7 @@ For each line:
 1. **Gather context**, all from data RPGT already has; no model call is needed:
    - the scene: up to about a dozen lines before and after, with their current translations, the speaker, and the map or menu it is on (the scene index);
    - the game's names: actor, class, item, skill, state, enemy and map names whose source appears in the line, each with its current translation. This replaces Heavy's model-built glossary, which took 37 minutes on the reference game;
-2. **Write candidates** with the selected translator. The scene's earlier lines go in as a conversation ([strategy C](records-2026-11.md#translation-harness-experiment): source as the user turn, accepted translation as the assistant turn), followed by the line itself. This gives the translator what the batch pass lacked: who is speaking, to whom, and what was just said. It produces two candidates with different sampling.
+2. **Write candidates** with the selected translator. The scene's earlier lines go in as a conversation (source as the user turn, accepted translation as the assistant turn), followed by the line itself. This gives the translator what the batch pass lacked: who is speaking, to whom, and what was just said. It produces two candidates with different sampling.
 3. **Check** every candidate with the existing checks:
    - codes intact;
    - written in the target language;
@@ -85,7 +85,7 @@ everything again**).
 
 ## Decision after measurement (2026-11-22)
 
-The Improve study measured all variants ([numbers](records-2026-11.md#improve-study)). None met the target of fewer than 1 change in 20 being worse. The judged variant (B, Gemma 4 12B) was the most reliable: in a graded sample, 7 changes were better and 2 worse. **Improve therefore suggests and the user decides** in the editor. Automatic application is re-measured once the character sheet (pronouns) feeds Improve. It is enabled only if it meets the target.
+The Improve study measured all variants. None met the target of fewer than 1 change in 20 being worse. The judged variant (B, Gemma 4 12B) was the most reliable: in a graded sample, 7 changes were better and 2 worse. **Improve therefore suggests and the user decides** in the editor. Automatic application is re-measured once the character sheet (pronouns) feeds Improve. It is enabled only if it meets the target.
 
 Auto fix does not change an existing usable translation either: it only asks
 lines with no usable answer, exactly like Translate's gap-filling run.

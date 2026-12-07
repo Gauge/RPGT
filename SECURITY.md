@@ -35,18 +35,22 @@ look for problems:
   - the translator you chose;
   - standard local AI ports on this computer;
   - a private-network scan when you press **Scan network**;
-  - pinned download addresses for catalogue models, the `llama.cpp` server and,
-    on Windows, Microsoft's Visual C++ runtime files
-    (`download.visualstudio.microsoft.com`);
+  - pinned download addresses for catalogue models (`huggingface.co`), the
+    `llama.cpp` server (`github.com`) and, on Windows, Microsoft's Visual C++
+    runtime files (`download.visualstudio.microsoft.com`). Pinned downloads
+    follow HTTPS redirects only to the starting host or its listed file hosts:
+    `huggingface.co` to `*.cdn.hf.co`, `*.xethub.hf.co`, `cdn-lfs.hf.co`,
+    `cdn-lfs-us-1.hf.co`, and `cdn-lfs-eu-1.hf.co`; `github.com` to
+    `objects.githubusercontent.com` and `release-assets.githubusercontent.com`;
   - for Unity games, pinned and hash-checked tools from `github.com` and
     `builds.bepinex.dev`, Unity's IL2CPP base libraries from `unity.bepinex.dev`
     when **Unity IL2CPP games** is enabled, and a pinned byte range of the Unity
     Windows Editor installer from `download.unity3d.com` for Mono runtime
     libraries on stripped releases;
   - one start-up release check from the GUI to `api.github.com` for `Gauge/RPGT`
-    (`releases/latest`), which can be turned off with **Check for updates at
-    start-up** (`check_for_updates` in `config.json`) for zero update requests
-    (the CLI never checks);
+    (`releases/latest`), which follows no redirects and can be turned off with
+    **Check for updates at start-up** (`check_for_updates` in `config.json`) for
+    zero update requests (the CLI never checks);
   - GitHub release hosts (`github.com/Gauge/RPGT/releases/download/`,
     `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) to
     download the release archive and its `SHA256SUMS` only when you press

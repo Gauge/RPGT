@@ -16,6 +16,7 @@ struct State {
     subtasks: VecDeque<Subtask>,
     batches: VecDeque<usize>,
     running: usize,
+    idle_workers: usize,
     limit: usize,
     closed: bool,
 }
@@ -46,10 +47,33 @@ impl WorkPool {
                 subtasks: VecDeque::new(),
                 batches: VecDeque::new(),
                 running: 0,
+                idle_workers: 0,
                 limit: limit.max(1),
                 closed: false,
             }),
             ready: Condvar::new(),
+        }
+    }
+
+    /// Number of slots currently held (running batches, subtasks, and acquired
+    /// verify re-asks) plus batches queued for dispatch.
+    pub(crate) fn in_flight(&self) -> usize {
+        let state = self.state.lock().expect("work pool lock");
+        state.running + state.batches.len()
+    }
+
+    /// Block until a slot is available within the current width limit, letting
+    /// queued subtasks go first whenever an idle pool worker can pick them up.
+    /// Returns a guard that releases the slot on drop (even on panic).
+    pub(crate) fn acquire_slot(&self) -> WorkGuard<'_> {
+        let mut state = self.state.lock().expect("work pool lock");
+        loop {
+            if state.running < state.limit && (state.subtasks.is_empty() || state.idle_workers == 0)
+            {
+                state.running += 1;
+                return WorkGuard(self);
+            }
+            state = self.ready.wait(state).expect("work pool wait");
         }
     }
 
@@ -100,7 +124,9 @@ impl WorkPool {
             if state.closed && state.subtasks.is_empty() && state.batches.is_empty() {
                 return (PoolItem::Shutdown, None);
             }
+            state.idle_workers += 1;
             state = self.ready.wait(state).expect("work pool wait");
+            state.idle_workers -= 1;
         }
     }
 

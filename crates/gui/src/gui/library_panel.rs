@@ -1,5 +1,10 @@
 use super::theme::{self, ACCENT, MUTED, TOUCH, WARN};
 use super::*;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bucket {
@@ -22,13 +27,122 @@ impl Bucket {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIBRARY_VIEW_REBUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::gui) fn library_view_rebuilds() -> usize {
+    LIBRARY_VIEW_REBUILDS.with(Cell::get)
+}
+
+/// Cached filtered and sorted indices into `App::entries`, keyed by
+/// `(entries_gen, filter, group)` so unchanged frames do zero lowercasing,
+/// sorting, or `Vec` allocation.
+pub(super) struct CachedLibraryView {
+    entries_gen: u64,
+    filter: String,
+    group: Group,
+    pub(super) translated: Vec<usize>,
+    pub(super) todo: Vec<usize>,
+    pub(super) unsupported: Vec<usize>,
+}
+
+impl CachedLibraryView {
+    fn matches(&self, entries_gen: u64, filter: &str, group: Group) -> bool {
+        self.entries_gen == entries_gen && self.filter == filter && self.group == group
+    }
+
+    fn is_empty(&self) -> bool {
+        self.translated.is_empty() && self.todo.is_empty() && self.unsupported.is_empty()
+    }
+
+    pub(super) fn build(entries: &[Entry], entries_gen: u64, filter: &str, group: Group) -> Self {
+        #[cfg(test)]
+        LIBRARY_VIEW_REBUILDS.with(|n| n.set(n.get() + 1));
+        let needle = filter.trim().to_lowercase();
+        let mut translated = Vec::new();
+        let mut todo = Vec::new();
+        let mut unsupported = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if e.is_copy {
+                continue;
+            }
+            let matched = needle.is_empty()
+                || e.name.to_lowercase().contains(&needle)
+                || e.title.to_lowercase().contains(&needle)
+                || e.progress
+                    .as_ref()
+                    .and_then(|p| p.title.as_ref())
+                    .is_some_and(|title| title.to_lowercase().contains(&needle));
+            if !matched {
+                continue;
+            }
+            match Bucket::of(e) {
+                Bucket::Translated => translated.push(i),
+                Bucket::Todo => todo.push(i),
+                Bucket::Unsupported => unsupported.push(i),
+            }
+        }
+        // The latest started game first; entries arrive sorted by name, and the
+        // stable sort keeps that order for ties and for the other sections.
+        translated.sort_by_key(|&i| std::cmp::Reverse(entries[i].last_started));
+        Self {
+            entries_gen,
+            filter: filter.to_owned(),
+            group,
+            translated,
+            todo,
+            unsupported,
+        }
+    }
+}
+
+pub(super) fn entries_generation(entries: &[Entry]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    entries.len().hash(&mut hasher);
+    for entry in entries {
+        entry.is_copy.hash(&mut hasher);
+        (Bucket::of(entry) as u8).hash(&mut hasher);
+        entry.last_started.hash(&mut hasher);
+        entry.name.hash(&mut hasher);
+        entry.title.hash(&mut hasher);
+        entry
+            .progress
+            .as_ref()
+            .and_then(|p| p.title.as_deref())
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cached_library_view(
+    ctx: &egui::Context,
+    entries: &[Entry],
+    filter: &str,
+    group: Group,
+) -> Arc<CachedLibraryView> {
+    let entries_gen = entries_generation(entries);
+    let id = egui::Id::new("library_panel_view_cache");
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedLibraryView>>(id)) {
+        if cached.matches(entries_gen, filter, group) {
+            return cached;
+        }
+    }
+    let view = Arc::new(CachedLibraryView::build(
+        entries,
+        entries_gen,
+        filter,
+        group,
+    ));
+    ctx.data_mut(|data| data.insert_temp(id, view.clone()));
+    view
+}
+
 impl App {
-    pub(super) fn library_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        entries: &[Entry],
-        selected: Option<usize>,
-    ) -> (Option<usize>, bool) {
+    pub(super) fn library_panel(&mut self, ui: &mut egui::Ui) -> (Option<usize>, bool) {
+        let selected = self.selected;
         let mut pick = None;
         let mut refresh = false;
         // Reserve the existing band rather than letting the contents set the
@@ -73,35 +187,9 @@ impl App {
                 .on_hover_text(error);
         }
 
-        let needle = self.filter.trim().to_lowercase();
-        let mut visible: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                !e.is_copy
-                    && (needle.is_empty()
-                        || e.name.to_lowercase().contains(&needle)
-                        || e.title.to_lowercase().contains(&needle)
-                        || e.progress
-                            .as_ref()
-                            .and_then(|p| p.title.as_ref())
-                            .is_some_and(|title| title.to_lowercase().contains(&needle)))
-            })
-            .collect();
-        // The latest started game first; entries arrive sorted by name, and the
-        // stable sort keeps that order for ties and for the other sections.
-        visible.sort_by_key(|(_, entry)| {
-            (Bucket::of(entry) == Bucket::Translated)
-                .then_some(std::cmp::Reverse(entry.last_started))
-        });
-        let total = |bucket| {
-            visible
-                .iter()
-                .filter(|(_, e)| Bucket::of(e) == bucket)
-                .count()
-        };
-        let done = total(Bucket::Translated);
-        let todo = total(Bucket::Todo);
+        let view = cached_library_view(ui.ctx(), &self.entries, &self.filter, self.group);
+        let done = view.translated.len();
+        let todo = view.todo.len();
         ui.horizontal_wrapped(|ui| {
             for (group, key, count) in [
                 (Group::All, "library-filter-all", done + todo),
@@ -130,19 +218,24 @@ impl App {
             .id_salt("games")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (bucket, filter, key, color) in [
+                for (indices, filter, key, color) in [
                     (
-                        Bucket::Translated,
+                        view.translated.as_slice(),
                         Group::Translated,
                         "library-section-translated",
                         ACCENT,
                     ),
-                    (Bucket::Todo, Group::Todo, "library-section-todo", MUTED),
+                    (
+                        view.todo.as_slice(),
+                        Group::Todo,
+                        "library-section-todo",
+                        MUTED,
+                    ),
                 ] {
                     if self.group != Group::All && self.group != filter {
                         continue;
                     }
-                    let count = total(bucket);
+                    let count = indices.len();
                     if count == 0 {
                         continue;
                     }
@@ -158,14 +251,14 @@ impl App {
                         .size(12.0)
                         .strong(),
                     );
-                    for &(i, entry) in &visible {
-                        if Bucket::of(entry) == bucket {
+                    for &i in indices {
+                        if let Some(entry) = self.entries.get(i) {
                             row(ui, i, entry, selected, &mut pick);
                         }
                     }
                     ui.add_space(8.0);
                 }
-                let unsupported = total(Bucket::Unsupported);
+                let unsupported = view.unsupported.len();
                 if self.group == Group::All && unsupported > 0 {
                     let header = egui::CollapsingHeader::new(i18n::tr_args(
                         "library-section-unsupported",
@@ -186,8 +279,8 @@ impl App {
                         header
                     };
                     header.show(ui, |ui| {
-                        for &(_, entry) in &visible {
-                            if Bucket::of(entry) == Bucket::Unsupported {
+                        for &i in &view.unsupported {
+                            if let Some(entry) = self.entries.get(i) {
                                 if !entry.title.is_empty() && entry.title != entry.name {
                                     ui.strong(&entry.title);
                                     ui.label(&entry.name);
@@ -199,7 +292,7 @@ impl App {
                         }
                     });
                 }
-                if visible.is_empty() {
+                if view.is_empty() {
                     let scanning =
                         self.library_ctl.is_some() && !library::library_paths(&self.cfg).is_empty();
                     ui.add_space(12.0);

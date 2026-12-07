@@ -11,7 +11,7 @@ use crate::config::Settings;
 use crate::detect::Game;
 use crate::engine::mvmz::lookahead::Candidate;
 use crate::extract::Extraction;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +61,8 @@ pub(crate) struct Scan {
     /// The lookahead candidates that are not extracted lines, for the pair
     /// in the fingerprint. Computed on first use, or seeded by the monitor scan.
     lookahead: OnceLock<Vec<Candidate>>,
+    /// Distinct texts of `lookahead`, cached once for O(1) lookup across batches.
+    lookahead_texts: OnceLock<HashSet<String>>,
     #[cfg(test)]
     lookahead_runs: AtomicUsize,
     /// Drawn text back to the extracted line it came from.
@@ -95,6 +97,7 @@ impl Scan {
             ),
             ex,
             lookahead: OnceLock::new(),
+            lookahead_texts: OnceLock::new(),
             #[cfg(test)]
             lookahead_runs: AtomicUsize::new(0),
             groups: OnceLock::new(),
@@ -246,6 +249,15 @@ impl Scan {
         })
     }
 
+    pub(crate) fn lookahead_texts(&self, candidates: &[Candidate]) -> &HashSet<String> {
+        self.lookahead_texts.get_or_init(|| {
+            candidates
+                .iter()
+                .map(|candidate| candidate.text.clone())
+                .collect()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn lookahead_runs(&self) -> usize {
         self.lookahead_runs.load(Ordering::Relaxed)
@@ -316,8 +328,7 @@ impl ScanMemo {
     }
 
     /// How many times this memo read the game.
-    #[cfg(test)]
-    pub(crate) fn extractions(&self) -> usize {
+    pub fn extractions(&self) -> usize {
         self.extractions.load(Ordering::Relaxed)
     }
 }
@@ -330,8 +341,8 @@ thread_local! {
 
 /// How many folder walks this thread has made: tests assert the UI thread
 /// makes none.
-#[cfg(any(test, feature = "gui-test-support"))]
-pub fn walks_on_this_thread() -> usize {
+#[doc(hidden)]
+pub fn test_walks_on_this_thread() -> usize {
     WALKS.with(std::cell::Cell::get)
 }
 
@@ -341,7 +352,7 @@ pub(crate) fn paired_settings(cfg: &Settings, game: &Path, src: &str, tgt: &str)
     let mut paired = cfg.clone();
     paired.insert("source_language".into(), src.into());
     paired.insert("target_language".into(), tgt.into());
-    crate::lang::selection::pin_game_source(&mut paired, game, src);
+    crate::flow::pin_game_source(&mut paired, game, src);
     paired
 }
 
@@ -364,7 +375,7 @@ pub(crate) fn fingerprint(game: &Game, cfg: &Settings) -> u64 {
     files.sort();
     files.hash(&mut hasher);
     // A source detected and saved later also changes the scan.
-    crate::lang::selection::effective_source_language(cfg, None, &game.path)
+    crate::flow::effective_source_language(cfg, None, &game.path)
         .ok()
         .flatten()
         .hash(&mut hasher);
@@ -536,7 +547,7 @@ mod tests {
                 let at = Instant::now();
                 let served = (0..100).all(|_| memo.current().is_some());
                 done_tx
-                    .send((served, walks_on_this_thread(), at.elapsed()))
+                    .send((served, test_walks_on_this_thread(), at.elapsed()))
                     .unwrap();
             });
         }
@@ -548,6 +559,65 @@ mod tests {
         assert!(took < Duration::from_millis(500), "{took:?}");
         worker.join().unwrap();
         assert_eq!(memo.extractions(), 2);
+        let _ = std::fs::remove_dir_all(&game.path);
+    }
+
+    #[test]
+    fn concurrent_batches_before_scan_finishes_run_one_scan_only() {
+        let game = fixture("concurrent");
+        let cfg = Settings::default();
+        let memo = Arc::new(ScanMemo::default());
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let t1 = {
+            let (memo, cfg, calls) = (memo.clone(), cfg.clone(), scan_calls.clone());
+            let path = game.path.to_str().unwrap().to_owned();
+            std::thread::spawn(move || {
+                let game = Game::detect(&path).unwrap();
+                memo.get_or_scan(&game, &cfg, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(empty())
+                })
+                .unwrap()
+            })
+        };
+
+        entered_rx.recv().unwrap();
+
+        let spawn_waiter = || {
+            let (memo, cfg, calls) = (memo.clone(), cfg.clone(), scan_calls.clone());
+            let path = game.path.to_str().unwrap().to_owned();
+            std::thread::spawn(move || {
+                let game = Game::detect(&path).unwrap();
+                memo.get_or_scan(&game, &cfg, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(empty())
+                })
+                .unwrap()
+            })
+        };
+        let t2 = spawn_waiter();
+        let t3 = spawn_waiter();
+
+        // Give both waiters time to reach the scan lock before releasing t1.
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+
+        let (scan1, reused1) = t1.join().unwrap();
+        let (scan2, reused2) = t2.join().unwrap();
+        let (scan3, reused3) = t3.join().unwrap();
+
+        assert!(!reused1, "first caller builds the scan");
+        assert!(reused2, "second caller must reuse the in-flight scan");
+        assert!(reused3, "third caller must reuse the in-flight scan");
+        assert!(Arc::ptr_eq(&scan1, &scan2));
+        assert!(Arc::ptr_eq(&scan1, &scan3));
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(memo.extractions(), 1);
         let _ = std::fs::remove_dir_all(&game.path);
     }
 }

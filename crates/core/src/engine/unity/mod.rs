@@ -168,7 +168,7 @@ pub(crate) fn shipped_file(game: &Game) -> Result<PathBuf> {
 
 /// Whether the game's shipped text has been scanned for this language pair.
 pub(crate) fn has_shipped(game: &Path, source: Option<&str>, target: &str) -> Result<bool> {
-    use crate::lang::selection as language;
+    use crate::flow as language;
     Ok(shipped::read(game)?.is_some_and(|record| {
         language::same_language(target, &record.target)
             && source.is_none_or(|source| {
@@ -224,7 +224,7 @@ impl Scan {
         shipped: Option<Arc<shipped::Snapshot>>,
     ) -> Result<Self> {
         let seen: Vec<_> = lines::read(&game.path)?.into_iter().enumerate().collect();
-        use crate::lang::selection as language;
+        use crate::flow as language;
         let source = language::effective_source_language(cfg, None, &game.path)?;
         let target = language::target_language(cfg);
         let shipped = shipped.filter(|record| {

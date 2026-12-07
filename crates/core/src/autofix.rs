@@ -517,6 +517,10 @@ pub struct Session {
     pub game: PathBuf,
     detected: Option<Game>,
     pub copy: PathBuf,
+    /// Whether `copy` existed on disk when the session started on its worker
+    /// thread; refreshed in the background by `PairDisk` so the UI thread
+    /// never calls `is_dir()`.
+    pub copy_exists: bool,
     pub source: String,
     pub target: String,
     pub queue: Queue,
@@ -684,9 +688,39 @@ impl Session {
         collector: &Collector,
         log: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        Self::start_with_scan(
+            game,
+            copy,
+            (source, target),
+            load_time,
+            collector,
+            Arc::default(),
+            log,
+        )
+    }
+
+    /// Like [`Session::start`], reusing a [`pipeline::scan_memo::ScanMemo`]
+    /// that Play started warming in the background.
+    pub fn start_with_scan(
+        game: &Game,
+        copy: &Path,
+        (source, target): (&str, &str),
+        load_time: bool,
+        collector: &Collector,
+        scan: Arc<pipeline::scan_memo::ScanMemo>,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<Self> {
         let mut session = Self::closed(game, copy, source, target, load_time, log);
+        session.scan = scan;
         session.attach(game, collector, log)?;
         Ok(session)
+    }
+
+    /// Replace the session's scan memo when a Play prewarm started one.
+    pub fn set_scan(&mut self, scan: Arc<pipeline::scan_memo::ScanMemo>) {
+        if self.scan.current().is_none() {
+            self.scan = scan;
+        }
     }
 
     /// A session with the game closed: Continue after the game has gone,
@@ -721,6 +755,7 @@ impl Session {
         let tidied = seen.take_tidied();
         let mut session = Self::with_list(game.path.clone(), copy, source, target, seen);
         session.detected = Some(game.clone());
+        session.copy_exists = copy.is_dir();
         session.carried = session.seen.stretch().map_or(0, |stretch| stretch.done);
         session.queue_seen_list();
         if let Some(tidied) = tidied {
@@ -753,6 +788,7 @@ impl Session {
             game,
             detected: None,
             copy: copy.to_path_buf(),
+            copy_exists: false,
             source: source.to_owned(),
             target: target.to_owned(),
             queue: Queue::default(),
@@ -1637,6 +1673,10 @@ pub struct BatchResult {
     pub slots: usize,
     /// Whether the game is now recorded in the pair's game list.
     pub game_noted: bool,
+    /// Whether this batch reused an already-warm `ScanMemo`.
+    pub scan_reused: bool,
+    /// Time spent setting up the batch before the translation request.
+    pub setup_seconds: f64,
 }
 
 /// Translate one batch through the normal pipeline and checks, then put
@@ -1675,12 +1715,13 @@ pub fn run_batch(
         skipped,
         not_needed,
     } = planner.select(items, &cache, &locations, &failures);
-    drop(locations);
     let mut result = BatchResult {
         asked: ask.len(),
         retried,
         skipped,
         not_needed,
+        scan_reused: reused,
+        setup_seconds: started.elapsed().as_secs_f64(),
         ..BatchResult::default()
     };
     let live_from = ctl
@@ -1690,7 +1731,8 @@ pub fn run_batch(
     let mut sent = HashSet::new();
     let mut deferred = HashSet::new();
     let mut live_published = pipeline::publish::LivePublished::default();
-    if !ask.is_empty() {
+    let locations = if !ask.is_empty() {
+        drop(locations);
         // Where the player saw each line, for its prompt.
         let mut shown = std::collections::HashMap::new();
         for (item, _, line) in &planned {
@@ -1732,8 +1774,10 @@ pub fn run_batch(
         sent.extend(stats.partial);
         sent.extend(stats.refused);
         deferred.extend(stats.deferred);
-    }
-    let locations = plan::locations_for(game, &scan, &cache, pair, Some(&candidate_sources));
+        plan::locations_for(game, &scan, &cache, pair, Some(&candidate_sources))
+    } else {
+        locations
+    };
     publish::Fixes {
         game,
         cfg: &chosen,
@@ -1779,6 +1823,31 @@ pub fn hardware_reason(
         "This PC can't run the game and the translation model together, so Auto fix starts \
          off. Untranslated text you see is queued for the next Translate.",
     )
+}
+
+/// Build the session's [`pipeline::scan_memo::ScanMemo`] and its derived
+/// session caches (lookahead, section map, glossary, scenes, characters) in
+/// the background when Play starts so the first Auto fix batch finds them
+/// warm. Concurrent callers sharing the same `memo` wait on the same scan
+/// rather than starting a second one.
+pub fn prewarm_scan(
+    game: &Game,
+    cfg: &Settings,
+    (source, target): (&str, &str),
+    memo: &pipeline::scan_memo::ScanMemo,
+    ctl: &Ctl,
+) -> Result<bool> {
+    let chosen = pipeline::scan_memo::paired_settings(cfg, &game.path, source, target);
+    let (scan, reused) = pipeline::session_scan(game, &chosen, ctl, memo)?;
+    let lookahead = pipeline::session_lookahead(game, &chosen, &scan, (source, target));
+    if !lookahead.is_empty() {
+        let _ = scan.lookahead_texts(lookahead);
+    }
+    let _ = scan.section_map();
+    let _ = scan.glossary(game);
+    let _ = scan.scenes(game);
+    let _ = scan.characters(game, (source, target));
+    Ok(reused)
 }
 
 /// Start the Self Host translator now, so a session's first fix does not

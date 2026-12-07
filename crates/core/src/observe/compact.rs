@@ -99,8 +99,12 @@ pub(crate) fn reconcile_pending(summary_path: &Path) -> Result<()> {
     if is_session_active(&feed_path)? {
         return Ok(());
     }
-    crate::config::parse_json_record(&raw, "pending compaction", PENDING_VERSION)?;
-    let pending: PendingCompaction = serde_json::from_slice(&raw)?;
+    let pending: PendingCompaction = crate::config::parse_json_record_as(
+        &raw,
+        "pending compaction",
+        PENDING_VERSION,
+        |pending: &PendingCompaction| pending.v,
+    )?;
 
     let feed_matches = match fs::metadata(&feed_path) {
         Ok(meta) if meta.len() == pending.feed_len => {
@@ -1495,5 +1499,66 @@ mod tests {
             temps_after.is_empty(),
             "stale temp and pending record must be cleaned up"
         );
+    }
+
+    #[test]
+    fn reconcile_pending_pins_version_and_parse_errors() {
+        let dir = std::env::temp_dir().join(format!("rpgt-compact-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let summary_path = dir.join("session-0001.json");
+        let pending_file = pending_path(&summary_path).unwrap();
+
+        // Valid v1 (feed absent -> cleans up pending record and returns Ok)
+        let valid = PendingCompaction {
+            v: PENDING_VERSION,
+            bytes: 10,
+            feed_len: 10,
+            feed_sha256: "00".into(),
+            temp_name: ".compact-test.tmp".into(),
+        };
+        fs::write(&pending_file, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let (result, parses, map_parses) =
+            crate::config::count_json_record_parses(|| reconcile_pending(&summary_path));
+        result.unwrap();
+        assert_eq!((parses, map_parses), (1, 0));
+        assert!(!pending_file.exists());
+
+        // Missing version -> rejected by typed struct (missing field `v`)
+        let mut without_v = serde_json::to_value(&valid).unwrap();
+        without_v.as_object_mut().unwrap().remove("v");
+        fs::write(&pending_file, serde_json::to_vec(&without_v).unwrap()).unwrap();
+        let err = reconcile_pending(&summary_path).unwrap_err().to_string();
+        assert!(err.contains("missing field `v`"), "unexpected error: {err}");
+
+        // Newer format version (same schema and changed schema)
+        let mut future = serde_json::to_value(&valid).unwrap();
+        future["v"] = serde_json::json!(2);
+        for payload in [serde_json::to_vec(&future).unwrap(), br#"{"v":2}"#.to_vec()] {
+            fs::write(&pending_file, payload).unwrap();
+            let err = reconcile_pending(&summary_path).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported pending compaction version 2 (supports 1 through 1)"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Corrupt JSON
+        fs::write(&pending_file, b"{not json").unwrap();
+        let err = reconcile_pending(&summary_path).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse pending compaction JSON record"),
+            "unexpected error: {err}"
+        );
+
+        // Empty file
+        fs::write(&pending_file, b"").unwrap();
+        let err = reconcile_pending(&summary_path).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse pending compaction JSON record"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -119,6 +119,7 @@ impl eframe::App for App {
             self.activity.poll(log, ctx);
         }
         self.draw(ctx);
+        self.run_deferred_startup(ctx);
         self.update.cleanup_after_first_frame();
         #[cfg(any(debug_assertions, test))]
         screenshots::after_draw(self, ctx);
@@ -173,13 +174,11 @@ impl App {
 
         let editing = self.tab == Tab::Library && self.editor.is_some();
         if self.tab == Tab::Library && !editing {
-            let entries = self.entries.clone();
-            let selected = self.selected;
             let panel = egui::SidePanel::left("library")
                 .default_width(330.0)
                 .width_range(320.0..=460.0)
                 .frame(bar_frame(8))
-                .show(ctx, |ui| self.library_panel(ui, &entries, selected));
+                .show(ctx, |ui| self.library_panel(ui));
             // Folder shortcut in the library panel uses the same navigation.
             if self.tab != Tab::Library {
                 next_tab = self.tab;
@@ -524,7 +523,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(mono(&format!("v{}", rpgt_core::VERSION)));
+                        ui.label(mono(&format!("v{}", rpgt_core::version())));
                     });
                 });
             });

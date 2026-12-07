@@ -16,6 +16,7 @@ use crate::cache::TranslationCache;
 use crate::config::Settings;
 use crate::detect::Game;
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -199,6 +200,55 @@ impl Op {
 #[cfg(test)]
 thread_local! {
     static DIFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIFF_NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn note_node_compared() {
+    DIFF_NODES_COMPARED.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn count_diff_nodes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = DIFF_NODES_COMPARED.with(std::cell::Cell::get);
+    let out = run();
+    let after = DIFF_NODES_COMPARED.with(std::cell::Cell::get);
+    (out, after - before)
+}
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Key(&'a str),
+    Idx(usize),
+}
+
+fn materialize_path(at: &[PathSeg<'_>]) -> Vec<String> {
+    at.iter()
+        .map(|seg| match seg {
+            PathSeg::Key(k) => (*k).to_owned(),
+            PathSeg::Idx(i) => i.to_string(),
+        })
+        .collect()
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    #[cfg(test)]
+    note_node_compared();
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| values_equal(u, v))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, u)| y.get(k).is_some_and(|v| values_equal(u, v)))
+        }
+        _ => false,
+    }
 }
 
 /// The operations that turn `original` into `translated`. A same-length
@@ -214,40 +264,47 @@ pub(crate) fn diff(original: &Value, translated: &Value) -> Vec<Op> {
     ops
 }
 
-fn walk(original: &Value, translated: &Value, at: &mut Vec<String>, ops: &mut Vec<Op>) {
-    if original == translated {
-        return;
-    }
+fn walk<'a>(original: &'a Value, translated: &Value, at: &mut Vec<PathSeg<'a>>, ops: &mut Vec<Op>) {
+    #[cfg(test)]
+    note_node_compared();
     match (original, translated) {
+        (Value::Null, Value::Null) => {}
+        (Value::Bool(a), Value::Bool(b)) if a == b => {}
+        (Value::Number(a), Value::Number(b)) if a == b => {}
+        (Value::String(a), Value::String(b)) if a == b => {}
         (Value::Object(a), Value::Object(b))
             if a.len() == b.len() && a.keys().all(|key| b.contains_key(key)) =>
         {
             for (key, value) in a {
-                at.push(key.clone());
+                at.push(PathSeg::Key(key));
                 walk(value, &b[key], at, ops);
                 at.pop();
             }
         }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
             for (index, (x, y)) in a.iter().zip(b).enumerate() {
-                at.push(index.to_string());
+                at.push(PathSeg::Idx(index));
                 walk(x, y, at, ops);
                 at.pop();
             }
         }
         (Value::Array(a), Value::Array(b)) => {
-            let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+            let prefix = a
+                .iter()
+                .zip(b)
+                .take_while(|(x, y)| values_equal(x, y))
+                .count();
             let room = a.len().min(b.len()) - prefix;
             let suffix = a
                 .iter()
                 .rev()
                 .zip(b.iter().rev())
                 .take(room)
-                .take_while(|(x, y)| x == y)
+                .take_while(|(x, y)| values_equal(x, y))
                 .count();
             let remove = a.len() - prefix - suffix;
             ops.push(Op::Splice {
-                at: at.clone(),
+                at: materialize_path(at),
                 index: prefix,
                 remove,
                 // The whole list: an insertion has no removed items to
@@ -257,7 +314,7 @@ fn walk(original: &Value, translated: &Value, at: &mut Vec<String>, ops: &mut Ve
             });
         }
         _ => ops.push(Op::Set {
-            at: at.clone(),
+            at: materialize_path(at),
             was: was_hash(original),
             to: translated.clone(),
         }),
@@ -385,6 +442,17 @@ impl Labels {
         }
     }
 
+    /// Merge another `Labels` (for example from a parallel per-file worker)
+    /// into `self` using [`Self::add`]'s first-wins and conflict rules.
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (original, (to, locations)) in other.rows {
+            for location in locations {
+                self.add(&original, &to, location);
+            }
+        }
+        self.conflicts += other.conflicts;
+    }
+
     pub(crate) fn to_json(&self) -> Value {
         Value::Object(
             self.rows
@@ -495,27 +563,56 @@ fn find_strings(value: &Value, at: &mut Vec<String>, found: &mut dyn FnMut(&[Str
     }
 }
 
-/// Choice texts (`102`) that the game may compare or build from labels.
-/// Translated at load time all the same; these are reported for review.
-fn choice_notes(
+/// Whether the current thread has an active data-file capture (`Some(true)` in
+/// load-time mode where disk writes are suppressed, `Some(false)` in copy-mode
+/// capture, or `None` when no capture is active).
+pub(crate) fn capture_mode() -> Option<bool> {
+    let mut active = false;
+    let suppress = data::capture(|_| {
+        active = true;
+    });
+    active.then_some(suppress)
+}
+
+/// Merge a worker thread's captured results into the calling thread's active
+/// capture.
+pub(crate) fn merge_captured(shard: data::Captured) {
+    data::capture(|files| {
+        files.data.extend(shard.data);
+        if let Some(plugins) = shard.plugins {
+            files.plugins = Some(plugins);
+        }
+        files.texts.extend(shard.texts);
+    });
+}
+
+fn collect_choices(original: &Value) -> Vec<(String, String)> {
+    let mut choices = Vec::new();
+    find_choices(original, &mut Vec::new(), &mut |at, choice| {
+        choices.push((pointer(at), choice.to_owned()));
+    });
+    choices
+}
+
+fn choice_notes_from(
     file: &str,
-    original: &Value,
+    choices: &[(String, String)],
     ex: &crate::extract::Extraction<'_>,
     labels: &Labels,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    find_choices(original, &mut Vec::new(), &mut |at, choice| {
-        let reason = if ex.script_literals.contains(choice) {
+    for (ptr, choice) in choices {
+        let reason = if ex.script_literals.contains(choice.as_str()) {
             Some("matches a string a Script command uses")
-        } else if labels.rows.contains_key(choice) {
+        } else if labels.rows.contains_key(choice.as_str()) {
             Some("is also a label")
         } else {
             None
         };
         if let Some(reason) = reason {
-            notes.push(format!("{file}:{} {reason}", pointer(at)));
+            notes.push(format!("{file}:{ptr} {reason}"));
         }
-    });
+    }
     notes
 }
 
@@ -567,29 +664,34 @@ pub(crate) struct Built {
     pub choice_notes: Vec<String>,
 }
 
-/// One captured file's operations, checked: replayed on the original they
-/// must reproduce the injected file, labels aside. Labels found join `labels`.
-pub(crate) fn file_entry(
+type LabelRow = (String, String, String);
+
+fn file_entry_collected(
     game: &Game,
     file: &str,
     translated: &Value,
-    labels: &mut Labels,
 ) -> Result<(
     std::sync::Arc<crate::engine::snapshot::CachedDataFile>,
     Vec<Op>,
+    Vec<LabelRow>,
 )> {
     let original = data::load_data_file_shared(&layout::data_path(game, file))
         .with_context(|| format!("reading the original {file}"))?;
     let all_ops = diff(&original.value, translated);
     let mut ops = Vec::with_capacity(all_ops.len());
     let mut label_paths: Vec<Vec<String>> = Vec::new();
+    let mut found_labels: Vec<LabelRow> = Vec::new();
     for op in all_ops {
         if let Op::Set { at, to, .. } = &op {
             if is_label_field(file, at) {
                 if let (Some(Value::String(source)), Value::String(answer)) =
                     (value_at(&original.value, at), to)
                 {
-                    labels.add(source, answer, format!("{file}:{}", pointer(at)));
+                    found_labels.push((
+                        source.clone(),
+                        answer.clone(),
+                        format!("{file}:{}", pointer(at)),
+                    ));
                 }
                 label_paths.push(at.clone());
                 continue;
@@ -618,6 +720,24 @@ pub(crate) fn file_entry(
         skipped.is_empty() && replayed == *expected,
         "the operations for {file} do not reproduce the injected file"
     );
+    Ok((original, ops, found_labels))
+}
+
+/// One captured file's operations, checked: replayed on the original they
+/// must reproduce the injected file, labels aside. Labels found join `labels`.
+pub(crate) fn file_entry(
+    game: &Game,
+    file: &str,
+    translated: &Value,
+    labels: &mut Labels,
+) -> Result<(
+    std::sync::Arc<crate::engine::snapshot::CachedDataFile>,
+    Vec<Op>,
+)> {
+    let (original, ops, found_labels) = file_entry_collected(game, file, translated)?;
+    for (source, answer, location) in found_labels {
+        labels.add(&source, &answer, location);
+    }
     Ok((original, ops))
 }
 
@@ -654,15 +774,38 @@ pub(crate) fn build(
     let mut files = Map::new();
     let mut operations = 0;
     let mut choice_notes_all = Vec::new();
-    for (file, translated) in &captured.data {
-        let (original, ops) = file_entry(game, file, translated, &mut labels)?;
-        choice_notes_all.extend(choice_notes(file, &original.value, ex, &labels));
-        if !ops.is_empty() {
-            operations += ops.len();
-            files.insert(
-                format!("data/{file}"),
-                Value::Array(ops.iter().map(Op::to_json).collect()),
-            );
+    let snapshot = crate::engine::snapshot::for_path(&game.path);
+    let data_entries: Vec<(&str, &Value)> =
+        captured.data.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let process_data = |&(file, translated): &(&str, &Value)| -> Result<_> {
+        let _snap = snapshot
+            .as_ref()
+            .map(|s| crate::engine::snapshot::enter(std::sync::Arc::clone(s)));
+        let (original, ops, found_labels) = file_entry_collected(game, file, translated)?;
+        let choices = collect_choices(&original.value);
+        let json_ops: Vec<Value> = ops.iter().map(Op::to_json).collect();
+        Ok((json_ops, found_labels, choices))
+    };
+    let data_results: Vec<_> = if data_entries.len() > 1 {
+        data_entries
+            .par_iter()
+            .map(process_data)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        data_entries
+            .iter()
+            .map(process_data)
+            .collect::<Result<Vec<_>>>()?
+    };
+    for ((file, _), (json_ops, found_labels, choices)) in data_entries.into_iter().zip(data_results)
+    {
+        for (source, answer, location) in found_labels {
+            labels.add(&source, &answer, location);
+        }
+        choice_notes_all.extend(choice_notes_from(file, &choices, ex, &labels));
+        if !json_ops.is_empty() {
+            operations += json_ops.len();
+            files.insert(format!("data/{file}"), Value::Array(json_ops));
         }
     }
     if let Some(translated) = &captured.plugins {
@@ -673,8 +816,28 @@ pub(crate) fn build(
             files.insert(loadtime_plugins::PLUGINS_KEY.to_owned(), Value::Array(ops));
         }
     }
-    for (file, capture) in &captured.texts {
-        let ops = loadtime_plugins::text_ops(file, capture, &mut labels)?;
+    let text_entries: Vec<(&String, &data::TextCapture)> = captured.texts.iter().collect();
+    let text_results: Vec<_> = if text_entries.len() > 1 {
+        text_entries
+            .par_iter()
+            .map(|(file, capture)| {
+                let (ops, found_labels) = loadtime_plugins::text_ops_collected(file, capture)?;
+                Ok((file.as_str(), ops, found_labels))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        text_entries
+            .iter()
+            .map(|(file, capture)| {
+                let (ops, found_labels) = loadtime_plugins::text_ops_collected(file, capture)?;
+                Ok((file.as_str(), ops, found_labels))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    for (file, ops, found_labels) in text_results {
+        for (source, answer, location) in found_labels {
+            labels.add(&source, &answer, location);
+        }
         if !ops.is_empty() {
             operations += ops.len();
             files.insert(format!("data/{file}"), Value::Array(ops));
@@ -1001,7 +1164,7 @@ pub(crate) fn restore_data_files(game: &Game, copy: &Path) -> Result<usize> {
     let Ok(entries) = std::fs::read_dir(&original_dir) else {
         return Ok(0);
     };
-    let mut restored = 0;
+    let mut files = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -1010,26 +1173,48 @@ pub(crate) fn restore_data_files(game: &Game, copy: &Path) -> Result<usize> {
         if !name.ends_with(".json") || !entry.file_type()?.is_file() {
             continue;
         }
+        files.push((name.to_owned(), entry.path()));
+    }
+    let snapshot = crate::engine::snapshot::for_path(&original_dir);
+    let restore_one = |(name, orig_path): &(String, PathBuf)| -> Result<usize> {
+        let _snap = snapshot
+            .as_ref()
+            .map(|s| crate::engine::snapshot::enter(std::sync::Arc::clone(s)));
         let relative = format!("{}/{name}", game.data_base);
-        let orig_path = entry.path();
         let target = copy.join(&relative);
-        if let Some(orig_sha) = crate::engine::snapshot::for_path(&orig_path)
-            .and_then(|s| s.data_file_sha256(&orig_path))
+        if let Some(orig_sha) =
+            crate::engine::snapshot::for_path(orig_path).and_then(|s| s.data_file_sha256(orig_path))
         {
             if let Ok(copy_bytes) = data::read_data_bytes(&target) {
                 use sha2::Digest;
                 let copy_sha: [u8; 32] = sha2::Sha256::digest(&copy_bytes).into();
                 if copy_sha == orig_sha {
-                    continue;
+                    return Ok(0);
                 }
             }
         }
-        let original = data::read_data_bytes(&orig_path)?;
+        let original = data::read_data_bytes(orig_path)?;
         if data::read_data_bytes(&target).ok().as_deref() != Some(original.as_slice()) {
             data::write_bytes(copy, &relative, &original)?;
-            restored += 1;
+            return Ok(1);
         }
-    }
+        Ok(0)
+    };
+    let restored: usize = if files.len() > 1 {
+        files
+            .par_iter()
+            .map(restore_one)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .sum()
+    } else {
+        files
+            .iter()
+            .map(restore_one)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .sum()
+    };
     Ok(restored + loadtime_plugins::restore_copy(game, copy)?)
 }
 
@@ -1077,292 +1262,5 @@ pub(crate) fn install_for_play(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("rpgt-lt-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_owned()).collect()
-    }
-
-    #[test]
-    fn hash_is_canonical_and_matches_the_plugin_reference() {
-        // Key order and number spelling do not change the hash.
-        let a: Value = serde_json::from_str(r#"{"b":1.0,"a":[true,null,"x\"y"]}"#).unwrap();
-        let b: Value = serde_json::from_str(r#"{"a":[true,null,"x\"y"],"b":1}"#).unwrap();
-        assert_eq!(was_hash(&a), was_hash(&b));
-        assert_ne!(was_hash(&json!("a")), was_hash(&json!("b")));
-        // The same reference value is asserted in tests/loadtime_runtime.js.
-        assert_eq!(was_hash(&json!("Hello")), "06414eeb824b58c7");
-        assert_eq!(
-            was_hash(&json!({"code": 401, "parameters": ["é"]})),
-            "d429404ee4eec7c2"
-        );
-    }
-
-    #[test]
-    fn set_operations_round_trip_with_escaped_pointers() {
-        let original = json!({"a/b": {"~c": ["x", "y"]}, "n": 3});
-        let translated = json!({"a/b": {"~c": ["x", "Y"]}, "n": 3});
-        let ops = diff(&original, &translated);
-        assert_eq!(ops.len(), 1);
-        let json = ops[0].to_json();
-        assert_eq!(json["at"], "/a~1b/~0c/1");
-        assert_eq!(Op::from_json(&json).as_ref(), Some(&ops[0]));
-        let mut replay = original.clone();
-        assert_eq!(apply_ops(&mut replay, &ops), (1, vec![]));
-        assert_eq!(replay, translated);
-    }
-
-    #[test]
-    fn a_message_block_with_more_lines_becomes_one_splice() {
-        let line = |text: &str| json!({"code": 401, "indent": 0, "parameters": [text]});
-        let original = json!({"events": [null, {"pages": [{"list": [
-            {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
-            line("one"), line("two"),
-            {"code": 0, "indent": 0, "parameters": []}
-        ]}]}]});
-        let mut translated = original.clone();
-        let list = translated["events"][1]["pages"][0]["list"]
-            .as_array_mut()
-            .unwrap();
-        list.splice(1..3, [line("First"), line("second"), line("third")]);
-        let ops = diff(&original, &translated);
-        assert_eq!(ops.len(), 1);
-        let Op::Splice {
-            at,
-            index,
-            remove,
-            insert,
-            ..
-        } = &ops[0]
-        else {
-            panic!("expected a splice, got {ops:?}");
-        };
-        assert_eq!(pointer(at), "/events/1/pages/0/list");
-        assert_eq!((*index, *remove, insert.len()), (1, 2, 3));
-        let mut replay = original.clone();
-        assert_eq!(apply_ops(&mut replay, &ops), (1, vec![]));
-        assert_eq!(replay, translated);
-        assert_eq!(Op::from_json(&ops[0].to_json()).as_ref(), Some(&ops[0]));
-    }
-
-    #[test]
-    fn an_operation_whose_original_changed_is_skipped() {
-        let original = json!(["one", "two", ["a", "b"]]);
-        let translated = json!(["One", "two", ["a", "b", "c"]]);
-        let ops = diff(&original, &translated);
-        assert_eq!(ops.len(), 2);
-        // The game was updated: both originals differ from what was hashed.
-        let mut updated = json!(["uno", "two", ["a", "B"]]);
-        let (applied, skipped) = apply_ops(&mut updated, &ops);
-        assert_eq!((applied, skipped), (0, vec![0, 1]));
-        assert_eq!(updated, json!(["uno", "two", ["a", "B"]]));
-    }
-
-    #[test]
-    fn labels_are_classified_by_file_and_field() {
-        assert!(is_label_field(
-            "System.json",
-            &s(&["terms", "commands", "0"])
-        ));
-        assert!(is_label_field("System.json", &s(&["gameTitle"])));
-        assert!(is_label_field("System.json", &s(&["elements", "1"])));
-        assert!(!is_label_field(
-            "System.json",
-            &s(&["terms", "messages", "obtainItem"])
-        ));
-        assert!(is_label_field("Items.json", &s(&["3", "name"])));
-        assert!(!is_label_field("Items.json", &s(&["3", "description"])));
-        assert!(is_label_field("Actors.json", &s(&["1", "nickname"])));
-        assert!(!is_label_field("Actors.json", &s(&["1", "profile"])));
-        assert!(is_label_field("Map012.json", &s(&["displayName"])));
-        assert!(!is_label_field("MapInfos.json", &s(&["2", "name"])));
-        assert!(!is_label_field("Troops.json", &s(&["2", "name"])));
-    }
-
-    #[test]
-    fn label_sets_leave_the_operations_and_join_the_labels() {
-        let original = json!([null, {"name": "Herb", "description": "Heals"}]);
-        let translated = json!([null, {"name": "HERB", "description": "HEALS"}]);
-        let mut labels = Labels::default();
-        let ops = file_ops("Items.json", &original, &translated, &mut labels);
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].to_json()["at"], "/1/description");
-        assert_eq!(
-            labels.rows.get("Herb"),
-            Some(&("HERB".to_owned(), vec!["Items.json:/1/name".to_owned()]))
-        );
-    }
-
-    #[test]
-    fn written_atomically_with_one_backup() {
-        let dir = Scratch::new("backup");
-        let name = file_name("Japanese", "English");
-        assert!(name.starts_with("rpgmrt-translation.") && name.ends_with(".json"));
-        let path = write_with_backup(dir.path(), &name, b"{\"v\":1,\"n\":1}").unwrap();
-        assert!(!dir.path().join(format!("{name}.bak")).exists());
-        write_with_backup(dir.path(), &name, b"{\"v\":1,\"n\":2}").unwrap();
-        write_with_backup(dir.path(), &name, b"{\"v\":1,\"n\":3}").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":1,\"n\":3}");
-        assert_eq!(
-            std::fs::read(dir.path().join(format!("{name}.bak"))).unwrap(),
-            b"{\"v\":1,\"n\":2}"
-        );
-        // Unchanged content keeps the backup as it was.
-        write_with_backup(dir.path(), &name, b"{\"v\":1,\"n\":3}").unwrap();
-        assert_eq!(
-            std::fs::read(dir.path().join(format!("{name}.bak"))).unwrap(),
-            b"{\"v\":1,\"n\":2}"
-        );
-        let mut names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, [name.clone(), format!("{name}.bak")]);
-    }
-
-    #[test]
-    fn mode_parses_only_its_three_names() {
-        let cfg = |value: Value| {
-            serde_json::from_value::<Settings>(json!({"translation_mode": value})).unwrap()
-        };
-        assert_eq!(
-            TranslationMode::explicit(&Settings::default()).unwrap(),
-            None
-        );
-        assert_eq!(
-            TranslationMode::explicit(&cfg(json!("load_time"))).unwrap(),
-            Some(TranslationMode::LoadTime)
-        );
-        assert_eq!(
-            TranslationMode::explicit(&cfg(json!("copy"))).unwrap(),
-            Some(TranslationMode::GameCopy)
-        );
-        assert_eq!(
-            TranslationMode::explicit(&cfg(json!("draw_time"))).unwrap(),
-            Some(TranslationMode::ScreenOnly)
-        );
-        for mode in [
-            TranslationMode::GameCopy,
-            TranslationMode::LoadTime,
-            TranslationMode::ScreenOnly,
-        ] {
-            assert_eq!(TranslationMode::parse(mode.name()).unwrap(), mode);
-        }
-        assert!(!TranslationMode::GameCopy.uses_file());
-        assert!(TranslationMode::ScreenOnly.uses_file());
-        assert!(TranslationMode::explicit(&cfg(json!("thin"))).is_err());
-        assert!(TranslationMode::explicit(&cfg(json!(true))).is_err());
-    }
-
-    #[test]
-    fn source_ranges_cover_the_source_scripts_the_target_lacks() {
-        let ranges = source_ranges("Japanese", "English");
-        let inside = |ch: char| {
-            ranges
-                .iter()
-                .any(|[lo, hi]| (*lo..=*hi).contains(&(ch as u32)))
-        };
-        assert!(inside('あ') && inside('カ') && inside('漢'));
-        assert!(!inside('A') && !inside('ー') && !inside('!'));
-        assert!(source_ranges("French", "English").is_empty());
-    }
-
-    #[test]
-    fn mismatches_become_queued_seen_entries() {
-        let dir = Scratch::new("mismatch");
-        std::fs::write(
-            dir.path().join(LOG_FILE),
-            concat!(
-                "{\"v\":1,\"kind\":\"timing\",\"file\":\"data/Map001.json\",\"ms\":1}\n",
-                "{\"v\":1,\"kind\":\"mismatch\",\"file\":\"data/Map001.json\",\"at\":\"/events/1\"}\n",
-                "{\"v\":1,\"kind\":\"mismatch\",\"file\":\"data/Map001.json\",\"at\":\"/events/1\"}\n",
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            take_mismatches(dir.path()),
-            [json!({"where": "data/Map001.json:/events/1", "state": "queued", "tries": 1})]
-        );
-    }
-
-    #[test]
-    fn file_entry_computes_diff_once_per_file() {
-        let dir = Scratch::new("diff-once");
-        let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let original = json!({
-            "displayName": "古い城",
-            "events": [
-                null,
-                {
-                    "id": 1,
-                    "pages": [{
-                        "list": [
-                            {"code": 401, "indent": 0, "parameters": ["こんにちは。"]},
-                            {"code": 0, "indent": 0, "parameters": []}
-                        ]
-                    }]
-                }
-            ]
-        });
-        let translated = json!({
-            "displayName": "Old Castle",
-            "events": [
-                null,
-                {
-                    "id": 1,
-                    "pages": [{
-                        "list": [
-                            {"code": 401, "indent": 0, "parameters": ["Hello."]},
-                            {"code": 0, "indent": 0, "parameters": []}
-                        ]
-                    }]
-                }
-            ]
-        });
-        std::fs::write(data_dir.join("Map001.json"), original.to_string()).unwrap();
-        let game = Game {
-            path: dir.path().to_path_buf(),
-            engine: crate::engine::EngineKind::Mz,
-            exe: None,
-            title: String::new(),
-            js_base: "js".into(),
-            data_base: "data".into(),
-        };
-        let mut labels = Labels::default();
-        DIFF_CALLS.with(|c| c.set(0));
-        let (cached_orig, ops) =
-            file_entry(&game, "Map001.json", &translated, &mut labels).unwrap();
-        let calls = DIFF_CALLS.with(|c| c.get());
-        assert_eq!(calls, 1, "file_entry must compute diff() once, not twice");
-        assert_eq!(cached_orig.value, original);
-        assert_eq!(ops.len(), 1);
-        assert_eq!(
-            labels.rows.get("古い城").map(|(to, _)| to.as_str()),
-            Some("Old Castle")
-        );
-    }
-}
+#[path = "loadtime_tests.rs"]
+mod tests;

@@ -368,3 +368,56 @@ fn prewarm_starts_before_observe_start_session_returns() {
     }
     settle(&mut app);
 }
+
+#[test]
+fn play_start_prewarms_scan_memo_and_first_batch_reuses_it() {
+    let game = Fixture::new();
+    let mut cfg = Settings::default();
+    cfg.translation.source_language = Some("Japanese".into());
+    cfg.translation.target_language = Some("English".into());
+    let mut app = App {
+        cfg: cfg.clone(),
+        ..App::default()
+    };
+
+    app.prewarm_auto_fix_scan(&game.game.path, &cfg, Some("Japanese".into()));
+    let shared = super::auto_fix::prewarmed_scan_for(&game.game.path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared.extractions() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "Play scan prewarm did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shared.extractions(), 1);
+
+    game.launch(&mut app);
+    settle(&mut app);
+    let session = app.auto_fix_for(&game.game.path).expect("Auto fix session");
+    assert!(
+        std::sync::Arc::ptr_eq(&session.scan, &shared),
+        "Auto fix session must reuse the Play-prewarmed ScanMemo"
+    );
+
+    let mut ctl = Ctl::default();
+    ctl.live_copy = Some(game.copy.clone());
+    ctl.scan = Some(session.scan.clone());
+    let result = crate::autofix::run_batch(
+        &game.game,
+        &cfg,
+        ("Japanese", "English"),
+        &[],
+        &ctl,
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
+    // Reuse is proven structurally: the first batch neither scans nor
+    // extracts again. A wall-clock bound here flakes on debug Wine runs.
+    assert!(result.scan_reused, "first batch must reuse prewarmed scan");
+    assert_eq!(session.scan.extractions(), 1);
+
+    app.stop_watch();
+    settle(&mut app);
+}

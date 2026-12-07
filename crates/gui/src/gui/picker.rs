@@ -6,9 +6,10 @@ use std::path::PathBuf;
 /// Whether a native file picker can be opened on this machine.
 ///
 /// On Windows, the native COM dialog is always available. On Linux, `rfd` uses
-/// the XDG Desktop Portal over the session D-Bus; if no session bus or portal
-/// service is running (e.g. headless sessions or minimal WMs), fall back to
-/// the manual path input field.
+/// the XDG Desktop Portal over the session D-Bus by dynamically loading
+/// `libdbus-1`; if neither `libdbus-1` nor a session bus and portal service are
+/// available (e.g. headless sessions or minimal WMs), fall back to the manual
+/// path input field.
 pub(super) fn detect_available() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -25,11 +26,46 @@ pub(super) fn detect_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_portal_available() -> bool {
+    linux_portal_available_with(libdbus_available, linux_portal_bus_available)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_portal_available_with(
+    has_libdbus: impl FnOnce() -> bool,
+    has_bus: impl FnOnce() -> bool,
+) -> bool {
+    has_libdbus() && has_bus()
+}
+
+#[cfg(target_os = "linux")]
+fn libdbus_available() -> bool {
+    can_dlopen_any(&[c"libdbus-1.so.3", c"libdbus-1.so"])
+}
+
+#[cfg(target_os = "linux")]
+fn can_dlopen_any(names: &[&std::ffi::CStr]) -> bool {
+    names.iter().any(|name| {
+        // SAFETY: `name` is a valid NUL-terminated C string. On success,
+        // `handle` is non-null and immediately closed with `dlclose`.
+        unsafe {
+            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                false
+            } else {
+                libc::dlclose(handle);
+                true
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
 #[allow(
     clippy::disallowed_methods,
     reason = "Called on a background worker thread by App::probe_picker"
 )]
-fn linux_portal_available() -> bool {
+fn linux_portal_bus_available() -> bool {
     let has_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
         || std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|dir| PathBuf::from(dir).join("bus").exists());
@@ -89,5 +125,26 @@ pub(super) fn pick_gguf_file() -> Option<PathBuf> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_unavailable_when_libdbus_fails_to_load() {
+        assert!(!linux_portal_available_with(|| false, || true));
+    }
+
+    #[test]
+    fn portal_keeps_bus_check_when_libdbus_loads() {
+        assert!(linux_portal_available_with(|| true, || true));
+        assert!(!linux_portal_available_with(|| true, || false));
+    }
+
+    #[test]
+    fn can_dlopen_any_returns_false_for_missing_library() {
+        assert!(!can_dlopen_any(&[c"libnonexistent-portal-probe.so.99"]));
     }
 }

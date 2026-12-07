@@ -9,6 +9,26 @@ bar).
 
 ## Unreleased
 
+## 5.1.0 — 2026-12-07
+
+RPGT 5.1 makes full use of the CPU while it translates. Translating, scanning, Inject, Play start and Auto fix now spread their work across all CPU cores and keep it off the path that sends requests to the model, so the model stays busy on long stories instead of waiting for files to be rebuilt. It also starts faster, downloads more safely, and has a corrected security policy.
+
+Replaces the test builds 5.1.0-rc.1 and 5.1.0-rc.2.
+
+### Changed
+- Translate keeps the translator busy on story text: game-file updates and cache saves run in the background, grouped every few seconds, instead of after every line (about 2× faster on a laptop, up to 12× on large games).
+- Translate keeps every model slot busy on long stories: one slow batch no longer holds up the others, and answer checks run without occupying a model slot. Setup before the first request is about 40% faster on large games.
+- Unity games translated while playing no longer rewrite the whole translation cache for every line; the cache is saved every 2 seconds and on exit, and uses about half the memory.
+- Faster library and game scans: games and data files are checked in parallel across all CPU cores (a 66-game library's first check went from 101 s to 19 s on a laptop), and finishing a job refreshes only that game.
+- Faster Unity scans: asset bundles and data files are read in parallel across CPU cores (2–2.6× faster on test games, same results).
+- Faster Inject and Play start on large games: files are processed in parallel and a slow comparison was removed (a large test game's first Play start went from 23 s to 12 s on a laptop; copy mode from 34 s to 8 s).
+- Auto fix starts faster: the game is scanned in the background as soon as Play starts, so the first fix no longer waits about 2 s for setup. The library list and game page also do less work per frame and no disk checks on the interface thread.
+- **Faster start:** the window appears sooner, because RPGT runs its background checks after the first frame and measures the data folder only when you open **Settings → Storage**.
+- **Safer downloads:** model and runtime downloads now follow redirects only to their providers' listed file hosts (see the security policy), and the start-up update check follows no redirects. A translator running on this PC (`localhost`, `127.0.0.1` or `[::1]`) is reached without the system proxy, and connections that can't be opened now fail after a few seconds instead of waiting for the full request time.
+
+### Fixed
+- **Security policy:** it now lists every address RPGT can contact, including the start-up update check, the release download when you press Install, and the Unity runtime download. Earlier text said there were no update checks.
+
 ## 5.0.0 — 2026-12-06
 
 Faster translation while you play: Auto fix keeps up, more lines per minute, and less waiting from Play to the first translation. RPGT now also tells you when a new release is out. Translation packs are removed, so this is a new major version.

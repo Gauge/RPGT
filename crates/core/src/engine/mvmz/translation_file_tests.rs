@@ -709,3 +709,226 @@ fn seen_list_deferred_child() {
         .iter()
         .any(|entry| entry["text"] == "丁"));
 }
+
+#[test]
+fn affected_files_parses_each_file_once_across_many_positions() {
+    let home = crate::runtime::tests::TestHome::new();
+    let root = home.path().join("game");
+    let copy = home.path().join("copy");
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("js")).unwrap();
+    fs::create_dir_all(&copy).unwrap();
+    fs::write(root.join("js/rmmz_core.js"), "// MZ\n").unwrap();
+    fs::write(root.join("js/plugins.js"), "var $plugins = [];\n").unwrap();
+    fs::write(
+        root.join("data/System.json"),
+        r#"{"gameTitle":"","terms":{"basic":[],"commands":[],"params":[],"messages":{}}}"#,
+    )
+    .unwrap();
+    let repeated = "同じセリフが何度も現れる。";
+    let make_list = |n: usize| -> Value {
+        let mut list: Vec<Value> = (0..n)
+            .map(|_| json!({"code": 401, "indent": 0, "parameters": [repeated]}))
+            .collect();
+        list.push(json!({"code": 0, "indent": 0, "parameters": []}));
+        Value::Array(list)
+    };
+    fs::write(
+        root.join("data/CommonEvents.json"),
+        serde_json::to_string(&json!([null, {"id": 1, "name": "CE1", "list": make_list(50)}]))
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/Map001.json"),
+        serde_json::to_string(&json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "name": "EV1", "pages": [{"list": make_list(30)}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/Map002.json"),
+        serde_json::to_string(&json!({
+            "displayName": "",
+            "events": [null, {"id": 1, "name": "EV1", "pages": [{"list": make_list(20)}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let game = Game::detect(root.to_str().unwrap()).unwrap();
+    let cfg = Settings::default();
+    let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+    let assets = game.assets();
+    let ex = crate::extract::extract(&game, scancfg.as_ref(), assets.as_ref()).unwrap();
+    assert_eq!(
+        ex.locations
+            .iter()
+            .filter(|(_, _, s)| s == repeated)
+            .count(),
+        100,
+        "fixture should place the line at 100 positions across 3 files"
+    );
+
+    let answered = BTreeSet::from([repeated]);
+    let (files, reads) =
+        crate::engine::snapshot::count_disk_reads(|| affected_files(&game, &ex, &answered));
+    let expected: BTreeSet<String> = ["CommonEvents.json", "Map001.json", "Map002.json"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(files, expected);
+    for name in &expected {
+        let path = layout::data_path(&game, name);
+        assert_eq!(
+            reads.get(&path).copied().unwrap_or(0),
+            1,
+            "affected_files must parse {name} once, not once per position"
+        );
+    }
+
+    let cache_path = home.path().join("cache.json");
+    let mut cache = TranslationCache::at(cache_path, "Japanese", "English").unwrap();
+    cache.put(repeated, "The same line appears many times.");
+    let mut quiet = |_: &str| {};
+    let (_, write_reads) = crate::engine::snapshot::count_disk_reads(|| {
+        write_live(&game, &copy, &ex, &cache, &answered, &[], &mut quiet).unwrap()
+    });
+    for name in &expected {
+        let path = layout::data_path(&game, name);
+        assert_eq!(
+            write_reads.get(&path).copied().unwrap_or(0),
+            1,
+            "write_live must parse {name} at most once per publish"
+        );
+    }
+}
+
+#[test]
+fn parallel_and_sequential_live_files_produce_identical_output_and_conflicts() {
+    let home = crate::runtime::tests::TestHome::new();
+    let root = home.path().join("game");
+    let copy = home.path().join("copy");
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("js")).unwrap();
+    fs::create_dir_all(&copy).unwrap();
+    fs::write(root.join("js/rmmz_core.js"), "// MZ\n").unwrap();
+    fs::write(root.join("js/plugins.js"), "var $plugins = [];\n").unwrap();
+    fs::write(
+        root.join("data/System.json"),
+        r#"{"gameTitle":"","terms":{"basic":[],"commands":[],"params":[],"messages":{}}}"#,
+    )
+    .unwrap();
+    let shared_label = "薬草";
+    let map_label = "古い森";
+    let line_a = "村の広場へようこそ。";
+    let line_b = "森の奥に塔が見える。";
+    fs::write(
+        root.join("data/Items.json"),
+        serde_json::to_string(&json!([
+            null,
+            {"id": 1, "name": shared_label, "description": "", "note": ""}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/Weapons.json"),
+        serde_json::to_string(&json!([
+            null,
+            {"id": 1, "name": shared_label, "description": "", "note": ""}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/Map001.json"),
+        serde_json::to_string(&json!({
+            "displayName": map_label,
+            "events": [null, {"id": 1, "name": "EV1", "pages": [{"list": [
+                {"code": 401, "indent": 0, "parameters": [line_a]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/Map002.json"),
+        serde_json::to_string(&json!({
+            "displayName": map_label,
+            "events": [null, {"id": 1, "name": "EV1", "pages": [{"list": [
+                {"code": 401, "indent": 0, "parameters": [line_b]},
+                {"code": 0, "indent": 0, "parameters": []}
+            ]}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let game = Game::detect(root.to_str().unwrap()).unwrap();
+    let cfg = Settings::default();
+    let scancfg = crate::engine::scan_cfg(&cfg, &game).unwrap();
+    let assets = game.assets();
+    let ex = crate::extract::extract(&game, scancfg.as_ref(), assets.as_ref()).unwrap();
+
+    let cache_path = home.path().join("cache.json");
+    let mut cache = TranslationCache::at(cache_path, "Japanese", "English").unwrap();
+    cache.put(shared_label, "Herb");
+    cache.put(map_label, "Old Forest");
+    cache.put(line_a, "Welcome to the village square.");
+    cache.put(line_b, "A tower is visible deep in the forest.");
+    cache.flush().unwrap();
+    // Give Weapons.json:/1/name a distinct scene override so merging Items.json
+    // and Weapons.json produces a real label conflict.
+    let weapon_loc = ex
+        .locations
+        .iter()
+        .find(|(file, _, src)| file == "Weapons.json" && src == shared_label)
+        .expect("weapon label location");
+    let loc_key = crate::cache::location_key(&weapon_loc.0, &weapon_loc.1, None);
+    let mut scene_edits = BTreeMap::from([(
+        loc_key,
+        crate::cache::SceneEdit {
+            expected: None,
+            value: crate::cache::Override {
+                source: crate::rpgmaker::text_key(shared_label),
+                entry: crate::cache::Entry::new(
+                    "Healing Herb",
+                    crate::cache::Provenance::new(crate::cache::Pass::Improved, None, false),
+                ),
+            },
+        },
+    )]);
+    cache
+        .publish_scene(&game.path, std::mem::take(&mut scene_edits))
+        .unwrap();
+    cache.read_game_overrides(&game.path).unwrap();
+
+    let answered = BTreeSet::from([shared_label, map_label, line_a, line_b]);
+    let files = affected_files(&game, &ex, &answered);
+    assert_eq!(files.len(), 4);
+
+    let (seq_ops, seq_labels) =
+        collect_live_files(&game, &copy, &ex, &cache, &files, false).unwrap();
+    let (par_ops, par_labels) =
+        collect_live_files(&game, &copy, &ex, &cache, &files, true).unwrap();
+
+    assert_eq!(
+        seq_labels.conflicts, 1,
+        "fixture must exercise cross-file label conflict counting"
+    );
+    assert_eq!(seq_labels.conflicts, par_labels.conflicts);
+
+    let mut seq_file = skeleton("MZ", "fp", "Japanese", "English");
+    let mut par_file = skeleton("MZ", "fp", "Japanese", "English");
+    merge_live(&mut seq_file, &seq_ops, &seq_labels.to_json(), &[]);
+    merge_live(&mut par_file, &par_ops, &par_labels.to_json(), &[]);
+    assert_eq!(
+        serde_json::to_vec(&seq_file).unwrap(),
+        serde_json::to_vec(&par_file).unwrap(),
+        "parallel and sequential live file processing must produce byte-identical translation files"
+    );
+}

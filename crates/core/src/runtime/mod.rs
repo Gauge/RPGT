@@ -48,5 +48,4 @@ pub use catalogue::{
 };
 
 #[cfg(test)]
-#[path = "../../../../tests/support/test_home.rs"]
-pub(crate) mod tests;
+pub(crate) use rpgt_test_support::test_home as tests;

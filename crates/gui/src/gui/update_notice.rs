@@ -49,12 +49,17 @@ enum UpdateEvent {
     },
 }
 
+#[cfg(test)]
+type TestChecker = Arc<dyn Fn() -> anyhow::Result<Option<AvailableUpdate>> + Send + Sync>;
+
 pub(super) struct UpdateController {
     pub(super) state: UpdateNotice,
     endpoints: UpdateEndpoints,
     tx: Sender<UpdateEvent>,
     rx: Receiver<UpdateEvent>,
     cleaned_backup: bool,
+    #[cfg(test)]
+    test_checker: Option<TestChecker>,
 }
 
 impl Default for UpdateController {
@@ -66,14 +71,19 @@ impl Default for UpdateController {
             tx,
             rx,
             cleaned_backup: false,
+            #[cfg(test)]
+            test_checker: None,
         }
     }
 }
 
 impl UpdateController {
     #[cfg(test)]
-    pub(super) fn set_test_endpoints(&mut self, base_url: &str) {
-        self.endpoints = UpdateEndpoints::for_test(base_url);
+    pub(super) fn set_test_checker(
+        &mut self,
+        checker: impl Fn() -> anyhow::Result<Option<AvailableUpdate>> + Send + Sync + 'static,
+    ) {
+        self.test_checker = Some(Arc::new(checker));
     }
 
     /// Start the one-shot background update check at GUI start-up.
@@ -92,6 +102,8 @@ impl UpdateController {
             return;
         }
         let endpoints = self.endpoints.clone();
+        #[cfg(test)]
+        let test_checker = self.test_checker.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let current = update::current_version().to_owned();
@@ -99,6 +111,13 @@ impl UpdateController {
         std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
+                #[cfg(test)]
+                let result = if let Some(checker) = test_checker {
+                    checker()
+                } else {
+                    update::check_latest_with_endpoints(&current, &exe_path, &endpoints)
+                };
+                #[cfg(not(test))]
                 let result = update::check_latest_with_endpoints(&current, &exe_path, &endpoints);
                 let _ = tx.send(UpdateEvent::CheckDone(result));
                 ctx.request_repaint();

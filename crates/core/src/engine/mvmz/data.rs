@@ -44,9 +44,11 @@ fn parse_data_bytes(path: &Path, bytes: &[u8]) -> Result<(Value, Option<String>)
     if path.extension().map(|e| e == "json").unwrap_or(false) {
         return Ok((serde_json::from_str(raw)?, None));
     }
-    let re = fancy_regex::Regex::new(r"^\s*var\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*")?;
-    let caps = re
-        .captures(raw)?
+    static VAR_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^\s*var\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*").expect("var assign regex")
+    });
+    let caps = VAR_ASSIGN_RE
+        .captures(raw)
         .ok_or_else(|| anyhow::anyhow!("unrecognized data file format"))?;
     let name = caps[1].to_string();
     let payload = raw[caps.get(0).unwrap().end()..].trim_end();

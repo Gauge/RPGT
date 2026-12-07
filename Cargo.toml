@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/core", "crates/gui", "crates/unity"]
+members = ["crates/*"]
 default-members = [".", "crates/core", "crates/gui"]
 resolver = "2"
 
 [workspace.package]
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Gauge/RPGT"
@@ -47,6 +47,7 @@ ureq = { version = "3.5.1", default-features = false, features = ["json", "rustl
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+rpgt-test-support = { path = "crates/test-support" }
 boa_ast = "0.22"
 boa_interner = "0.22"
 boa_parser = "0.22"
@@ -63,49 +64,18 @@ keyring = { version = "=3.6.3", default-features = false, features = ["windows-n
 # Test tiers. Plain `cargo test` runs the fast tier: unit tests and the quick
 # integration suites. `--features full-tests` adds the long end-to-end suites
 # below (the full tier, which CI runs). See CONTRIBUTING.md, "The test gate".
-full-tests = []
+full-tests = ["rpgt-gui/full-tests"]
 
 # The full test tier: integration suites that take 2 s or more each.
-
 [[test]]
-# Opens 60 000 extracted lines against a time limit.
-name = "editor_e2e"
+name = "full"
 required-features = ["full-tests"]
 
-[[test]]
-# Launches through the recording Proton harness.
-name = "launch_e2e"
-required-features = ["full-tests"]
+[profile.dev]
+debug = "line-tables-only"
 
-[[test]]
-# Translates synthetic games end to end against a fake model server.
-name = "translate_e2e"
-required-features = ["full-tests"]
-
-[[test]]
-# Scans and injects synthetic games in every script direction.
-name = "language_matrix"
-required-features = ["full-tests"]
-
-[[test]]
-# Injects into synthetic games end to end.
-name = "inject_e2e"
-required-features = ["full-tests"]
-
-[[test]]
-# Checks the boot and popup guards and the repair of corrupted copies.
-name = "boot_guard"
-required-features = ["full-tests"]
-
-[[test]]
-# Scans every engine layout, including the refused old engines.
-name = "engine_layouts"
-required-features = ["full-tests"]
-
-[[test]]
-# Drives the model commands of the binary.
-name = "models_cli"
-required-features = ["full-tests"]
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = true

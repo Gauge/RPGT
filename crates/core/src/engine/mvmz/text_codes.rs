@@ -1,69 +1,8 @@
 //! MV/MZ token grammar and plugin choice conditions.
 
-use crate::engine::TextCodes;
-use regex::Regex;
-use std::sync::OnceLock;
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
-pub(in crate::engine) struct MvMzTextCodes;
-pub(in crate::engine) static TEXT_CODES: MvMzTextCodes = MvMzTextCodes;
-
-impl TextCodes for MvMzTextCodes {
-    fn token_pattern(&self) -> &'static Regex {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        RE.get_or_init(|| {
-            // Reserve numbered markers and protect literal section signs too.
-            // YEP_MessageCore's Window_Message.convertNameBox consumes the
-            // angle-delimited speaker as one escape before drawing dialogue.
-            // Mask the whole token in dialogue requests. Names are translated
-            // separately, using the same rendering as the actor name.
-            // MV/MZ Window_Message.processEscapeCharacter pauses on \! and
-            // leaves following brackets for the ordinary character renderer.
-            Regex::new(
-                r"\\(?i:tr)\{[^{}\r\n]+\}|\\+(?i:n[1-5cr]?)<[^>\r\n]*>|\\\\+[A-Za-z]*(?:\[[^\[\]]*\])*|\\!|\\(?:[A-Za-z][A-Za-z0-9]*|[\\$.|\^><{}\\%])?(?:\[[^\[\]]*\])*|(?:if|en)\([^()]*\)|%[0-9]+|§(?:[0-9]+§)?",
-            )
-            .expect("code token regex")
-        })
-    }
-
-    fn comparison_token<'a>(&self, code: &'a str) -> Cow<'a, str> {
-        NameBox::parse(code, 0..code.len())
-            .map_or(Cow::Borrowed(code), |name| Cow::Owned(name.frame()))
-    }
-
-    fn is_choice_prefix(&self, code: &str) -> bool {
-        code.starts_with("if(") || code.starts_with("en(")
-    }
-
-    fn is_movable(&self, code: &str) -> bool {
-        let Some(escape) = code.strip_prefix('\\') else {
-            return code.starts_with('%');
-        };
-        let (name, argument) = escape.split_once('[').unwrap_or((escape, ""));
-        if argument.is_empty() {
-            return name.eq_ignore_ascii_case("G");
-        }
-        ["N", "V", "I", "P"]
-            .iter()
-            .any(|n| name.eq_ignore_ascii_case(n))
-    }
-
-    fn is_timing(&self, code: &str) -> bool {
-        matches!(code, r"\." | r"\|" | r"\!" | r"\^" | r"\>" | r"\<")
-    }
-
-    fn is_position(&self, code: &str) -> bool {
-        // MZ 1.3.3 Window_Base.processEscapeCharacter updates the drawing
-        // position immediately. Keep an inline offset beside the original span.
-        code.split_once('[').is_some_and(|(name, _)| {
-            name.eq_ignore_ascii_case(r"\PX") || name.eq_ignore_ascii_case(r"\PY")
-        })
-    }
-
-    fn could_contain_code(&self, text: &str) -> bool {
-        text.contains('\\') || text.contains("if(") || text.contains("en(")
-    }
-}
+pub(in crate::engine) use crate::codes::TEXT_CODES;
 
 pub(super) fn has_name_boxes(game: &crate::detect::Game) -> bool {
     super::plugins::read(game).is_some_and(|entries| {

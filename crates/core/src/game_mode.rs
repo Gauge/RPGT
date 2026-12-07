@@ -204,7 +204,7 @@ pub fn mode(cfg: &Settings, game: &Game) -> GameMode {
         game.engine.caps(),
         can_load_time(game),
         || {
-            let target = crate::lang::selection::target_language(cfg);
+            let target = crate::flow::target_language(cfg);
             let copy = workdir::copy_path_for(&game.path, &target);
             if workdir::has_target_copy(&copy, &game.path, &target)
                 && draw_time_installed(game, &copy)
@@ -282,9 +282,13 @@ struct Written {
 
 fn read_written(copy: &Path) -> Option<Written> {
     let bytes = std::fs::read(crate::game_store::copy_path(copy, WRITTEN)).ok()?;
-    let (record, _) =
-        config::parse_json_record(&bytes, "written-files record", WRITTEN_VERSION).ok()?;
-    serde_json::from_value(Value::Object(record)).ok()
+    config::parse_json_record_as(
+        &bytes,
+        "written-files record",
+        WRITTEN_VERSION,
+        |w: &Written| w.v,
+    )
+    .ok()
 }
 
 /// After a copy-mode Inject: remember what the copy's data files hold. The
@@ -452,7 +456,7 @@ pub fn switch(
         can_load_time(game) || to_copy,
         "This game is always translated in a game copy."
     );
-    let target = crate::lang::selection::target_language(cfg);
+    let target = crate::flow::target_language(cfg);
     let file_mode = match GameMode::explicit(cfg) {
         Ok(Some(GameMode::ScreenOnly)) => GameMode::ScreenOnly,
         _ if recorded(cfg, &game.path) == Some(GameMode::ScreenOnly) => GameMode::ScreenOnly,
@@ -531,7 +535,7 @@ pub fn switch(
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(test, feature = "gui-test-support"))]
+#[doc(hidden)]
 pub fn record_fixture(cfg: &mut Settings, path: &Path, mode: GameMode) {
     let key = crate::cache::game_key(path).unwrap();
     cfg.playing

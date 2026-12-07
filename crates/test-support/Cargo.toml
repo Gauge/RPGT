@@ -1,0 +1,13 @@
+[package]
+name = "rpgt-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.rpgt]
+developer-tool = true
+
+[dependencies]
+serde_json.workspace = true

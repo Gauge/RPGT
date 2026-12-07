@@ -20,11 +20,9 @@ mod screenshots;
 mod settings;
 mod shell;
 mod system_check;
-pub use shell::run;
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../../../tests/support/mod.rs"]
-pub(crate) mod test_server;
+pub(crate) use rpgt_test_support as test_server;
+pub use shell::run;
 mod theme;
 mod translator;
 mod update_notice;
@@ -354,6 +352,15 @@ pub struct App {
     library_ctl: Option<Ctl>,
     settings_error: Option<String>,
     data_size: Option<Result<u64, String>>,
+    data_size_requested: bool,
+    data_size_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    data_size_walks: usize,
+    started_at: std::time::Instant,
+    first_frame_logged: bool,
+    deferred_startup_pending: bool,
+    #[cfg(test)]
+    deferred_startup_runs: usize,
     first_run: Option<first_run::Step>,
     system: system_check::SystemCheck,
     update: update_notice::UpdateController,
@@ -480,6 +487,15 @@ impl Default for App {
             library_ctl: None,
             settings_error: None,
             data_size: None,
+            data_size_requested: false,
+            data_size_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            data_size_walks: 0,
+            started_at: std::time::Instant::now(),
+            first_frame_logged: false,
+            deferred_startup_pending: false,
+            #[cfg(test)]
+            deferred_startup_runs: 0,
             first_run: None,
             system: Default::default(),
             update: Default::default(),
@@ -518,7 +534,12 @@ impl Default for App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install(&cc.egui_ctx);
+        Self::init(&cc.egui_ctx, cc.storage)
+    }
+
+    pub(super) fn init(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        let started_at = std::time::Instant::now();
+        theme::install(ctx);
         let (cfg, config_error) = match config::try_load_config() {
             Ok(cfg) => (cfg, None),
             Err(error) => (config::defaults(), Some(format!("{error:#}"))),
@@ -531,12 +552,13 @@ impl App {
         let mut app = App {
             window: {
                 let mut window = window_state::Tracker::default();
-                window.start(cc.storage);
+                window.start(storage);
                 window
             },
             cfg,
             #[cfg(target_os = "linux")]
             protons,
+            started_at,
             ..App::default()
         };
         app.read_settings();
@@ -566,14 +588,36 @@ impl App {
         #[cfg(not(any(debug_assertions, test)))]
         let discover = true;
         if discover {
-            app.discover_translators(&cc.egui_ctx);
-            app.probe_picker(&cc.egui_ctx);
-            app.run_system_check();
-            app.update.start_check(&app.cfg, &cc.egui_ctx);
-            observe::compact_all_in_background();
+            app.discover_translators(ctx);
+            app.deferred_startup_pending = true;
         }
-        app.read_data_size(&cc.egui_ctx);
         app
+    }
+
+    /// Start background checks that the first screen does not need yet, once
+    /// the first frame has been drawn.
+    pub(super) fn run_deferred_startup(&mut self, ctx: &egui::Context) {
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            if std::env::var_os("RPGMRT_DEBUG").is_some() {
+                crate::telemetry::log_debug(&format!(
+                    "ui: first frame in {:.1} ms",
+                    self.started_at.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+        }
+        if !self.deferred_startup_pending {
+            return;
+        }
+        self.deferred_startup_pending = false;
+        #[cfg(test)]
+        {
+            self.deferred_startup_runs += 1;
+        }
+        self.probe_picker(ctx);
+        self.run_system_check();
+        self.update.start_check(&self.cfg, ctx);
+        observe::compact_all_in_background();
     }
 
     pub(super) fn probe_picker(&self, ctx: &egui::Context) {
@@ -923,6 +967,84 @@ fn the_settings_keep_the_old_key_and_each_game_remembers_auto_fix() {
     );
     cfg.insert(DEFAULT_KEY.into(), true.into());
     assert!(!enabled_for(&cfg, "game-b", true, false));
+}
+
+#[test]
+fn storage_size_does_not_walk_until_storage_section_opens() {
+    let ctx = egui::Context::default();
+    let mut app = App::init(&ctx, None);
+    assert_eq!(app.data_size_walks, 0, "startup must not walk app data dir");
+
+    // Draw the initial Library tab and run deferred startup tasks.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.draw(ctx);
+    });
+    app.run_deferred_startup(&ctx);
+    assert_eq!(
+        app.data_size_walks, 0,
+        "deferred startup on Library tab must not walk app data dir"
+    );
+
+    // Opening Settings and rendering the Storage section triggers one walk.
+    app.tab = Tab::Settings;
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.draw(ctx);
+    });
+    assert_eq!(
+        app.data_size_walks, 1,
+        "showing the Storage section must start the directory walk"
+    );
+
+    // Re-rendering while the walk is in flight or after it completes does not
+    // start a duplicate walk.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.draw(ctx);
+    });
+    assert_eq!(app.data_size_walks, 1);
+}
+
+#[test]
+fn deferred_startup_tasks_run_once_after_first_frame() {
+    let ctx = egui::Context::default();
+    let mut app = App::init(&ctx, None);
+    assert!(app.deferred_startup_pending);
+    assert_eq!(app.deferred_startup_runs, 0);
+    assert!(
+        app.system.checked.is_none(),
+        "system check must wait until after the first frame"
+    );
+
+    // First frame draws, then deferred startup runs once.
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        app.draw(ctx);
+    });
+    app.run_deferred_startup(&ctx);
+    assert!(!app.deferred_startup_pending);
+    assert_eq!(app.deferred_startup_runs, 1);
+    assert!(
+        app.system.checked.is_some(),
+        "system check must run during deferred startup"
+    );
+
+    // Subsequent frames must not re-run deferred startup.
+    for _ in 0..3 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.draw(ctx);
+        });
+        app.run_deferred_startup(&ctx);
+    }
+    assert_eq!(app.deferred_startup_runs, 1);
+
+    // The picker probe started by deferred startup delivers its result.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.picker_available.is_none() && std::time::Instant::now() < deadline {
+        app.pump(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.picker_available.is_some(),
+        "picker probe must deliver its result after deferred startup"
+    );
 }
 
 #[cfg(test)]

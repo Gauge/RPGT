@@ -1,313 +1,90 @@
 # Platforms
 
-RPGT launches a verified working copy. On Linux it prefers a usable native
-NW.js build and otherwise runs the Windows program through Proton, optionally
-through gamescope. On Windows it runs the selected Windows program directly.
-NW.js runs with a private browser profile. See [Saves](saves.md) for profile
-isolation and migration.
+Code entry points: `crates/core/src/platform.rs`, `crates/core/src/platform/linux.rs`, `crates/core/src/platform/windows.rs`, `crates/core/src/runner.rs`
 
-ext4, btrfs and NTFS treat the precomposed (NFC) and decomposed (NFD) Unicode
-forms of a name as different names. A game whose data asks for `し` + `゛`
-while its file is named `じ` cannot find its own asset. Every time RPGT
-prepares a working copy, it makes each asset name under the web root
-available in both forms: files get a hard link (or a copy), and folders get a
-folder of hard links. `data/`, `js/` and `save/` are excluded, and so are names
-that the original already holds in both forms. The original is never touched.
-Activity records how many names were added.
+RPGT launches a verified working copy. On Linux it prefers a native NW.js build and otherwise runs the Windows binary through Proton (optionally inside gamescope). On Windows it runs the Windows binary directly. NW.js uses an isolated browser profile ([Saves](saves.md)).
 
-Under Proton, Wine draws a Windows title bar on the game window. For a
-windowed gamescope launch of an MV/MZ game, RPGT sets
-`RPGMRT_GAMESCOPE_FILL=1`, and the boot guard plugin puts the NW.js window in
-full screen. Full screen removes the title bar, so the game fills the gamescope
-output. The guard restores full screen after the engine's startup resize.
-Launches without gamescope, headless checks and native NW.js builds do not
-use the flag.
+Because ext4, btrfs, and NTFS treat NFC and NFD Unicode names as distinct (e.g. `し` + `゛` vs `じ`), preparing a working copy adds hard-linked (or copied) aliases so assets under the web root are reachable in both forms (`data/`, `js/`, `save/`, and already-dual names excluded; originals untouched; count logged in Activity).
+
+For windowed gamescope launches of MV/MZ games under Proton, RPGT sets `RPGMRT_GAMESCOPE_FILL=1` so the boot guard puts NW.js in full screen and removes the Wine title bar.
 
 ## Game display GPU
 
-On Linux, open **Settings → Playing → Game display GPU** or pass
-`rpgt launch --gpu <id|auto>`. Use `rpgt hardware` to find the GPU ID.
-The CLI override applies to a single launch. The choice is independent of the
-device used by managed translation.
+On Linux, configure **Settings → Playing → Game display GPU** or pass `rpgt launch --gpu <id|auto>` (find IDs with `rpgt hardware`; independent of the translation GPU).
+- **Automatic** uses default desktop routing (preferring the display GPU for nested gamescope when all active displays share one adapter, or a Vulkan-capable iGPU for MV/MZ launched during a discrete-GPU translation if the discrete GPU has < 4 GiB and < 25% VRAM free).
+- **Manual** sets PCI-based Mesa PRIME or NVIDIA PRIME, passes vendor/device IDs to gamescope, and sets DXVK's Vulkan UUID. On systems with identical NVIDIA cards, native GLX offload may still use the first NVIDIA screen.
+  If a manually selected GPU fails startup with an unsupported WebGL error during Play, RPGT retries once on the default desktop GPU and notes it in Activity (boot checks report the error directly).
 
-**Automatic** uses normal desktop GPU routing. For a nested gamescope
-window, RPGT prefers the display GPU if all active displays use one adapter
-and the session has no explicit offload setting. When launching an MV or MZ game
-from the app during a managed translation on a discrete GPU, Automatic prefers
-a Vulkan-capable integrated GPU if the discrete GPU has less than 4 GiB free
-and less than one quarter of its memory free. If the driver cannot report free
-memory or no suitable integrated GPU is available, normal desktop routing applies.
-
-On Linux, manual selection uses PCI-based Mesa PRIME where possible and
-NVIDIA PRIME for the proprietary NVIDIA driver. It also passes the vendor and
-device IDs to gamescope and the Vulkan UUID to Proton's DXVK when available.
-Which adapter a game can use ultimately depends on the installed drivers
-and graphics API. During ordinary Play, if a manually selected GPU reports
-an unsupported WebGL error at game startup, RPGT closes that launch and
-retries once with the desktop's default GPU. Activity names the selected GPU
-and explains the retry. The saved GPU choice stays in Settings. Boot checks
-report the result of the selected GPU directly.
-On systems with identical NVIDIA cards, NVIDIA's native GLX
-offload can still use the first NVIDIA screen. See the [Mesa environment variables](https://docs.mesa3d.org/envvars.html),
-[NVIDIA PRIME Render Offload guide](https://download.nvidia.com/XFree86/Linux-x86_64/530.41.03/README/primerenderoffload.html),
-[gamescope preference](https://github.com/ValveSoftware/gamescope/blob/master/src/main.cpp)
-and [DXVK device filter](https://github.com/doitsujin/dxvk/blob/master/README.md#device-filter).
-
-On Windows, use **Settings → System → Display → Graphics** to choose a GPU for
-the game's executable. RPGT disables its game display GPU control and shows
-the Windows settings path.
+  References: [Mesa envvars](https://docs.mesa3d.org/envvars.html), [NVIDIA PRIME](https://download.nvidia.com/XFree86/Linux-x86_64/530.41.03/README/primerenderoffload.html), [gamescope](https://github.com/ValveSoftware/gamescope/blob/master/src/main.cpp), [DXVK](https://github.com/doitsujin/dxvk/blob/master/README.md#device-filter).
+- **Windows:** Use Windows **Settings → System → Display → Graphics**; RPGT disables its game GPU control and shows that path.
 
 ## Choosing the game's executable
 
-Play and the Library use the same executable finder.
-It reads the program's ELF or PE headers without running files and checks the
-game folder and its immediate subfolders. For MV and MZ, a dependency on the
-bundled NW.js runtime is strong evidence. VX Ace uses the Windows RGSS3 player,
-including under Proton. A bundled RGSS3 DLL declared in the game's INI or
-imported by the player identifies that runtime. A Unity game's program has the
-name of its `_Data` folder.
+Play and Library share an executable finder that inspects ELF/PE headers in the game root and immediate subfolders without running files.
+- **Engine match:** MV/MZ match bundled NW.js; VX Ace matches the Windows RGSS3 player (INI or imported DLL); Unity matches the `_Data` folder name.
+- **Ranking:** Helpers and installers are skipped; an unambiguous root Windows launcher wins; otherwise candidates rank by engine evidence, title/folder match, and location (native NW.js ties use filename order; other ties error listing candidates). Non-executable native ELF binaries are marked executable in the working copy on Play.
 
-Known helpers and installers are skipped. An existing unambiguous Windows
-launcher in the game root keeps its selection. For additional candidates the
-finder compares engine evidence, then the game title or folder name and
-location. A single candidate with engine evidence can still be chosen when its
-name resembles a setup or configuration program. Tied native NW.js candidates
-that open the same app use filename order. For other ties, the message names
-the candidates. A native ELF program
-identified without execute permission is made executable in the working copy
-when Play starts. Existing native deployments with the engine's desktop entry
-continue to work.
+## Linux launch and session
 
-## Linux launch
+Linux discovers Proton in standard and Flatpak Steam installs (`~/.var/app/com.valvesoftware.Steam/…/Proton 10.0`), `steamapps/libraryfolders.vdf`, and `compatibilitytools.d` (newest stable first, then betas/Experimental; CLI accepts an explicit Proton path), passing the absolute executable path.
 
-Linux discovers Proton in Steam's standard and Flatpak installations, in
-libraries listed in `steamapps/libraryfolders.vdf`, and in
-`compatibilitytools.d`. Stable versions sort newest first, followed by betas
-and Experimental. A CLI launch can also take an explicit Proton path.
-Proton receives the absolute path of the copy's executable so Wine can
-resolve it even if its startup directory differs from the copy's directory.
-See [Game boot diagnostics](boot-check.md) for the launch check and error log.
+Gamescope matches nested and output dimensions using the largest connected display's preferred EDID timing (Windows uses the largest active display mode). See [Game boot diagnostics](boot-check.md) and [Configuration](configuration.md).
 
-Gamescope makes the game window fill its nested display, with matching nested
-and output dimensions. The outer window follows the [Playing games settings](configuration.md).
-On Linux RPGT reads the preferred EDID timing of the largest connected display
-by pixel area. Windows reads the current mode of the largest active display.
+Linux Play reserves the working copy until cleanup completes. After the watched game executable exits (or on **Close game** / gamescope close), RPGT waits 2 s with only session helpers left (keeping the session open across launcher handoffs), shuts down exclusive Wine servers, sends TERM then force-stops survivors, and checks launch records for orphans on the next Play.
+
+For native NW.js builds whose bundled `libnode.so` requests an executable `PT_GNU_STACK`, RPGT sets `glibc.rtld.execstack=2` on glibc ≥ 2.42; on glibc 2.41 it explains the incompatibility and falls back to `Game.exe` under Proton if present.
 
 ## Windows game session
 
-Windows Play starts the game suspended, puts it in a new Job Object, and only
-then lets it run. The job allows no breakaway, so every process the game
-starts belongs to it, including a launcher's hand-off to the real game or a
-second process. The session lasts until the job has no processes: the game
-page shows it running, and a pending injection waits, until the last one
-exits. **Close game** terminates the whole job. The exit status recorded is
-the first process's. Headless and diagnostic checks keep their earlier
-behaviour: no console window, and the job (with the game) ends if RPGT
-ends. If Windows refuses to attach Play's game to a job, the game still
-starts and RPGT watches only its first process, as before, and says so in
-the console window. A game that a storefront client starts on its own (for
-example through a `steam://` link) is outside the job and isn't tracked.
+Windows Play starts the game suspended in a new Job Object (no breakaway) so child processes and launcher handoffs stay tracked until the last process exits; **Close game** terminates the job. Headless/diagnostic runs end with RPGT. If Job Object attachment fails, RPGT watches the first process and logs a notice; games relaunched by an external storefront (`steam://`) sit outside the job.
 
 ## Steam games
 
-A game may ask Steam to start it again if Steam didn't start it. Steam starts the
-original, so the player would see an untranslated game. RPGT therefore gives a
-Unity game from a Steam library its Steam app ID, as Steam does (`SteamAppId` and
-`SteamGameId`). The ID comes from the library's `appmanifest` file. Steam's own
-files are never changed, and a game with Steam's copy protection gets no ID.
+For Unity games in a Steam library (without Steam DRM), RPGT passes `SteamAppId` and `SteamGameId` from `appmanifest` so Steam does not relaunch the untranslated original. This preserves playtime, achievements, Proton settings, and Steam Cloud saves.
 
-With the ID, and with Steam running, the translated game is connected to the
-player's account: Steam shows it as played, counts achievements, and gives it the
-same Steam Cloud saves as the original. Proton also applies its settings for that
-game. RPGT backs up the shared Steam Cloud saves before the first Play with the
-ID, and leaves the ID out if that backup fails or the copy is out of date. The
-copy's existing saves stay in place. See [Unity saves](saves.md#unity-games) for
-backup and recovery details.
+RPGT backs up shared Steam Cloud saves before the first Play with the ID, omitting the ID if backup fails or the copy is stale (see [Unity saves](saves.md#unity-games)).
 
-## Linux session
+## The window and CLI launcher
 
-Linux Play reserves the working copy until session cleanup finishes. Closing
-Gamescope, quitting from the game's menu, or pressing **Close game**
-ends the launch. RPGT watches the launched game
-executable so a lingering Wine service cannot keep Gamescope open after the
-game exits. After the executable exits, RPGT waits for two seconds with
-only known session helpers left. A restart or launcher handoff keeps the
-session open until the replacement exits. It asks the copy's Wine server
-to shut down when the prefix is exclusive to the session. It sends TERM to
-remaining session processes and force-stops survivors after a short grace
-period. The next Play also checks earlier RPGT launch records for orphaned
-processes.
+RPGT renders with OpenGL (`glow`) or `wgpu`, falling back to the other on failure. Windows tries `wgpu` Direct3D 12 first (works on software WARP without a vendor GPU driver, where Microsoft Basic Display Adapter only exposes OpenGL 1.1); Linux tries OpenGL then Vulkan.
 
-Some native NW.js releases bundle a `libnode.so` with an executable
-`PT_GNU_STACK` program header. glibc 2.41 stopped enabling an executable
-stack when a library is loaded dynamically. With glibc 2.42 and later,
-RPGT sets `glibc.rtld.execstack=2` for a native launch when that bundled
-library requests it. On glibc 2.41, it explains the incompatibility and uses
-the same release's `Game.exe` under Proton if present.
+Override with `RPGMRT_RENDERER=glow` (or `wgpu`) and Windows `WGPU_BACKEND` (`dx12`, `vulkan`, `gl`). Startup failures show a Windows message box and print to stderr.
 
-## The window
+Window geometry is saved by `eframe` in `data/app.ron` inside the data folder (unversioned; delete to reset).
 
-RPGT draws its window with OpenGL (glow) or with wgpu, and tries the other
-when the first can't start. Windows tries wgpu on Direct3D 12 first: it also
-runs on WARP, Windows' software renderer, so the window opens on PCs without
-a vendor GPU driver (VMs, the Microsoft Basic Display Adapter, whose OpenGL is
-only 1.1). Linux tries OpenGL first and Vulkan second. `RPGMRT_RENDERER=glow`
-or `wgpu` puts that one first; on Windows `WGPU_BACKEND` (`dx12`, `vulkan`,
-`gl`) picks the wgpu backend. If no renderer starts, or anything else stops
-the window before it opens, Windows shows a message box with the error and
-the data folder, and the reason is also printed to the terminal.
+On Windows, `rpgt.exe` is a GUI binary (so PowerShell calls like `$out = & rpgt.exe library` would return immediately without output). The release ZIP therefore ships `rpgt.com` (preferred by `PATHEXT`, which lists `.COM` before `.EXE`) so typing `rpgt` in cmd or PowerShell waits and returns exit codes.
 
-The window state (size, position) is saved in `data/app.ron` in the data
-folder. The GUI library (eframe) writes and reads this file in its own
-format, and RPGT never reads it, so it carries no RPGT version. If
-eframe can't parse it (for example, after a newer eframe changes the format),
-it starts with the default window state and writes a new file. Deleting the
-file resets only the window's size and position.
+## Data folder, copies, and hardware
 
-`rpgt.exe` is a Windows GUI program, so a double-click opens only the
-window, without a console window. Windows shells don't wait for a GUI
-program, though: PowerShell would return at once without an exit code, and
-`$out = & rpgt.exe library` would capture nothing. So the ZIP also holds
-`rpgt.com`, a small console launcher. Typing `rpgt` in cmd or PowerShell
-runs it (`PATHEXT` lists `.COM` before `.EXE`); it starts `rpgt.exe` with
-the terminal's input and output, waits, and returns its exit code. Started
-directly from a terminal, `rpgt.exe` still attaches to that console and
-prints there, and output redirected to a file or a pipe works either way.
+Data folder: `~/.rpg-translator` (Linux) or `%LOCALAPPDATA%\RPGMrt` (Windows), overridable via `RPGMRT_HOME`.
 
-## Data folder
+Working copies use reflinks (Linux) or block clones (Windows); thin copies (default for MV, MZ, Unity) hard-link read-only assets on the same volume and plain-copy the rest. Windows uses extended paths, rejects case/trailing-dot/space collisions, and checks for open file handles before editing or rebuilding.
 
-RPGT uses `~/.rpg-translator` on Linux and `%LOCALAPPDATA%\RPGMrt` on
-Windows. `RPGMRT_HOME` overrides the default.
-
-## Copies, hardware and the managed server
-
-RPGT tries a reflink on Linux or a block clone on Windows. When the
-filesystem cannot clone a file, a thin working copy (the default for MV, MZ
-and Unity) hard-links files that only get read, if both folders are on one volume.
-Everything else is a plain copy. Windows uses extended paths for launches and
-checks names that differ only by
-case or Win32 trailing-dot and space normalization, and reports files held
-open by the game before editing its data or rebuilding its copy.
-
-Windows inventories hardware adapters and their dedicated video memory through
-DXGI. It checks the installed CUDA driver through `nvcuda.dll` and the
-Vulkan loader through `vulkan-1.dll`. GPU detection failures that leave no
-usable backend fall back to CPU and show the reason in Activity. The
-`rpgt hardware` command prints the inventory and selected backend.
-See [managed hardware selection](local-hosting.md#hardware-detection).
-
-The Windows sidecar installs the pinned llama.cpp ZIP for the selected
-backend. If Windows blocks or removes `llama-server.exe`, the supervisor retries
-startup and reports the possible antivirus cause. On a subsequent use, a
-known managed install with a missing executable can be rebuilt from its
-verified archives. The install also puts Microsoft's Visual C++ runtime DLLs
-beside `llama-server.exe` ([details](local-hosting.md#visual-c-runtime)); an
-install made before that is rebuilt from its cached archives on next use.
+Windows detects GPUs via DXGI, CUDA via `nvcuda.dll`, and Vulkan via `vulkan-1.dll` (`rpgt hardware`; see [Hardware detection](local-hosting.md#translation-hardware-and-detection)). Managed `llama-server.exe` installs deploy Microsoft's Visual C++ DLLs app-locally ([details](local-hosting.md#downloads-and-pinned-runtimes)) and rebuild from cached archives if antivirus removes the executable.
 
 ## System check
 
-RPGT checks this PC for the software it uses at startup, on **Check again**
-(the first-run popup, or **Settings → System check**) and with
-`rpgt system-check`. Each item is ok, missing or unknown (it couldn't be
-checked), with what it affects and the [install guide](install-guide.md)
-section that fixes it. The checks are file and environment lookups; nothing is
-downloaded or launched.
+Runs at startup, on **Check again** (**Settings → System check**), and via `rpgt system-check` (local lookups only; offline [install guide](install-guide.md) embedded in binary):
 
-| Item | Platform | Missing means | Opens the popup |
+| Item | Platform | Missing impact | Popup |
 |---|---|---|---|
-| Proton (the discovery above) | Linux | Windows builds can't be played. Translate still works. Play is unavailable for them with that reason. | Yes |
-| gamescope on `PATH` | Linux | Optional. The Gamescope setting is unavailable; when it is already on, Play starts a normal window and says so once. | No |
-| Visual C++ runtime (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`) | Windows | Fallback only. Every pinned b12627 Windows build (CPU, CUDA 12.4, Vulkan) imports these DLLs without bundling them (checked with `objdump -p`, 2026-11-26), so the managed install puts them beside `llama-server.exe`. The item is ok when System32 has them, when every managed llama.cpp install has its app-local copy, or before the first install (which brings them). It is missing only when an install lacks its copy and System32 lacks them too; Self Host then can't start llama.cpp. If Windows still can't load them (`STATUS_DLL_NOT_FOUND`), Self Host says so and points to this guide section. | Yes |
-| GPU driver (CUDA or Vulkan, from hardware detection) | Windows | Report only: Self Host uses the CPU. | No |
-| Free space in the data folder, under 5 GB | Both | Model downloads and working copies may fail. | Yes |
+| Proton | Linux | Cannot play Windows builds (Translate still works). | Yes |
+| `gamescope` on `PATH` | Linux | Optional; Gamescope toggle disabled, falls back to normal window. | No |
+| Visual C++ runtime (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`) | Windows | OK if System32 or all managed installs have them, or before first install; missing blocks Self Host (`STATUS_DLL_NOT_FOUND`). | Yes |
+| GPU driver (CUDA/Vulkan) | Windows | Report only; Self Host uses CPU. | No |
+| Free space < 5 GB in data folder | Both | Model downloads and working copies may fail. | Yes |
 
-The popup appears once per set of missing items that open it: on the first
-start, and later only when that set changes. It lists every item that needs
-attention, each with its guide link, and has **Don't show again** and **Check
-again**. The set the user dismissed is kept in `system_check_seen` and cleared
-once nothing is missing, so a problem that comes back is shown again. The
-first-run setup wizard comes first.
-
-The install guide is compiled into the program and shown in an in-app viewer
-section by section, so the links work offline and match the installed
-version. **Open full guide** writes it to the data folder and opens it with the
-system viewer; the release archives also carry `install-guide.md`. The
-network rule (CONTRIBUTING H1) keeps the app from fetching it online.
+The popup shows once per distinct missing set (tracked in `system_check_seen`, cleared when all pass, shown after the first-run wizard).
 
 ## Verification
 
-Run the full gate, `tools/gate.sh full`, on Linux or Windows. CI runs both
-native gates.
-
-On Linux, install Wine and the x86-64 MinGW-w64 toolchain, then run:
-
-```sh
-rustup target add x86_64-pc-windows-gnu
-tools/windows-gate.sh
-```
-
-The script runs Clippy and the full Windows GNU test suite in the checkout's
-`target/wine-prefix`. It bounds first-time Wine setup, verifies that Wine's
-`nsiproxy` driver is running for the Windows TCP listener tests, and stops
-that prefix's server when the gate exits. The test harness defaults to four
-threads under Wine. Delete `target/wine-prefix` while the gate is idle to
-exercise first-time setup again. If the Wine prefix has no `node.exe`, run
-`tools/windows-gate.sh -- --skip text_fit_runtime_fixtures` to exclude only
-the fixture that needs it.
-
-### Clean-system check
-
-`tools/clean-system-check.sh` (needs podman) runs `rpgt system-check`, an
-inject and a CLI `launch` of a synthetic Windows-build game in a Fedora
-minimal container with no Steam, Proton, gamescope or network, and with
-`gamescope` turned on in the config. It expects every item
-reported missing with its guide section, the launch refused with the plain
-"Proton isn't installed" reason and no `--proton` advice, and no gamescope
-failure. A second run adds a Flatpak Steam layout
-(`~/.var/app/com.valvesoftware.Steam/…/Proton 10.0`) whose `proton` script
-records its arguments: Proton is found there, the launch reaches it, and the
-missing gamescope falls back with the notice. A real Flatpak Steam needs
-flatpak, network and a Steam sign-in to fetch Proton, so the layout is
-simulated. The script is part of the 1.0 sweep.
-
-Measured 2026-11-26 on Fedora 45 (podman, `fedora-minimal:latest`): all
-twelve expectations passed.
-
-Wine exercises Windows command, filesystem, and process code. Native NTFS
-behavior, desktop shell integration, live game and GPU compatibility, and
-antivirus behavior require a Windows system.
-
-**What Windows verification covers for 1.0.** A manual smoke checklist
-runs in a Windows 11 virtual machine with no GPU
-([test VM](../tools/windows-vm/README.md)): extraction,
-the window on Direct3D 12 WARP, the first-run wizard and System check, the
-data-folder move to `%LOCALAPPDATA%\RPGMrt`, Translate with a fake server
-and with a CPU managed model, Play and **Close game** on an MV game, the live
-table and Auto fix counters, long paths and Unicode names,
-the Visual C++ runtime fallback and the `rpgt.com` console launcher.
-What has not been run on Windows is in the [README](../README.md).
-
-### Checks for the Windows VM
-
-The Wine gate covers the logic of the Windows session changes. These need a
-real Windows 11 run, by hand in the
-[Windows 11 test VM](../tools/windows-vm/README.md):
-
-- **Job Object session.** Play a game that starts through a launcher stub or
-  restarts itself: the game page stays "running" until the real game closes,
-  a pending injection waits for it, and **Close game** closes every game
-  process. Plain MV/MZ games: the session ends promptly when the window
-  closes (no NW.js helper such as a crash handler keeps the job alive).
-  RPGT started from inside another job (a terminal or a launcher that uses
-  jobs) still tracks the game. Headless checks still stop when RPGT exits.
-- **Exe choice.** Play starts `Game.exe` on real MV and MZ
-  deployments, and an ambiguous folder shows the refusal with its candidates.
-- **Visual C++ runtime.** On a clean Windows 11 without the Redistributable
-  (no `vcruntime140*.dll` in System32), set up Self Host for CPU, Vulkan and
-  CUDA: the three DLLs appear beside `llama-server.exe`, the server starts
-  and translates, and the system check shows the item ok. Delete one DLL:
-  Self Host reports the Visual C++ runtime failure with the guide link, and
-  the system check shows it missing. An install from an earlier version is
-  rebuilt with the DLLs on next use. Check that antivirus accepts the
-  Microsoft-signed DLLs. Optionally run
-  `RPGMRT_VC_PAYLOAD=<vsix> cargo test -- --ignored real_vc_runtime` natively.
+- **Native gate:** `tools/gate.sh full` (CI runs both Linux and Windows).
+- **Windows cross-gate on Linux** (requires Wine + MinGW-w64):
+  ```sh
+  rustup target add x86_64-pc-windows-gnu
+  tools/windows-gate.sh
+  ```
+  Runs Clippy and the Windows test suite in `target/wine-prefix` (4 threads), verifying Wine's `nsiproxy` driver is running for Windows TCP listener tests and stopping the prefix server on exit. If the Wine prefix lacks `node.exe`, run `tools/windows-gate.sh -- --skip text_fit_runtime_fixtures`.
+- **Clean-system check (Linux, podman):** `tools/clean-system-check.sh` verifies missing-dependency reporting and Flatpak Steam Proton discovery in `fedora-minimal:latest`.
+- **Windows 11 VM smoke checks** ([`tools/windows-vm/README.md`](../tools/windows-vm/README.md)): verify D3D12 WARP window, first-run wizard/System check, Job Object session tracking (launcher stubs, **Close game**), executable selection, live table/Auto fix, long paths/Unicode aliases, and `rpgt.com`.
+  Also verify Visual C++ app-local DLL deployment on a clean system without `vcruntime140*.dll` in System32 (optionally run `RPGMRT_VC_PAYLOAD=<vsix> cargo test -- --ignored real_vc_runtime`).

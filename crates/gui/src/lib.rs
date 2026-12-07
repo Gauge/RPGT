@@ -11,15 +11,12 @@
 pub mod gui;
 
 #[cfg(test)]
-#[path = "../../../tests/support/gguf.rs"]
-mod test_gguf;
+use rpgt_test_support::gguf as test_gguf;
 
 use rpgt_core::*;
 
 #[cfg(test)]
-#[path = "../../../tests/support/test_home.rs"]
-mod test_home;
+use rpgt_test_support::test_home;
 
 #[cfg(test)]
-#[path = "../../../tests/support/test_dir.rs"]
-mod test_dir;
+use rpgt_test_support::test_dir;

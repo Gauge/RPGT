@@ -208,7 +208,7 @@ impl UpdateEndpoints {
         }
     }
 
-    #[cfg(any(test, feature = "gui-test-support"))]
+    #[cfg(test)]
     pub fn for_test(base_url: impl Into<String>) -> Self {
         let base = base_url.into().trim_end_matches('/').to_owned();
         Self {
@@ -350,15 +350,19 @@ pub fn check_latest_with_endpoints(
     endpoints: &UpdateEndpoints,
 ) -> Result<Option<AvailableUpdate>> {
     let current = SemVer::parse(current_ver)?;
-    let mut cfg = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .https_only(endpoints.https_only)
-        .timeout_global(Some(CHECK_TIMEOUT))
-        .timeout_connect(Some(CHECK_TIMEOUT));
-    if !endpoints.https_only {
-        cfg = cfg.proxy(None);
-    }
-    let agent = cfg.build().new_agent();
+    let agent = crate::http::external(crate::http::ExternalOpts {
+        proxy: if endpoints.https_only {
+            crate::http::ProxyPolicy::System
+        } else {
+            crate::http::ProxyPolicy::None
+        },
+        max_redirects: Some(0),
+        https_only: endpoints.https_only,
+        http_status_as_error: false,
+        timeout_global: Some(CHECK_TIMEOUT),
+        timeout_connect: Some(CHECK_TIMEOUT),
+        ..Default::default()
+    });
 
     let response = agent
         .get(&endpoints.latest_url)

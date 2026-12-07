@@ -113,7 +113,7 @@ pub(crate) use crate::game_store::{read_source, record_source};
 pub fn workdir_path(g: &Game) -> PathBuf {
     copy_path_for(
         &g.path,
-        &crate::lang::selection::target_language(&config::load_config()),
+        &crate::flow::target_language(&config::load_config()),
     )
 }
 
@@ -511,9 +511,7 @@ pub(crate) fn refresh_unity_for_play(
                 same_path(wd, &old),
                 "The older working copy needs to be selected from the Library"
             );
-            let target = canonical_lang_key(&crate::lang::selection::target_language(
-                &config::load_config(),
-            ));
+            let target = canonical_lang_key(&crate::flow::target_language(&config::load_config()));
             let next = copy_path_in(&copies, original, Some(&target));
             guard_copy_in(&next, original, &copies)?;
             recover_rebuild(engine, &copies, &next, original, Some(&target), log)?;
@@ -1489,6 +1487,8 @@ fn apply_selected(
     // here would give every hard-linked data file of a thin copy its own
     // inode for nothing. Each real write still checks (`data::write_bytes`).
     let capturing = crate::engine::mvmz::data::capturing();
+    let capture_mode = crate::engine::mvmz::loadtime::capture_mode();
+    debug_assert_eq!(capturing, capture_mode == Some(true));
     for file in by_file.keys().filter(|_| !capturing) {
         let relative = match file.as_str() {
             _ if crate::engine::mvmz::is_html_title_file(file) => PathBuf::from(file),
@@ -1498,44 +1498,108 @@ fn apply_selected(
         };
         crate::platform::verify_write(wd, &relative)?;
     }
-    let mut changed: BTreeMap<String, usize> = BTreeMap::new();
-    let mut applied_lits = 0usize;
-    for relfile in by_file.keys().cloned().collect::<Vec<_>>() {
-        let locs = std::mem::take(by_file.get_mut(&relfile).unwrap());
+
+    struct FileOutcome {
+        n: usize,
+        rejected: usize,
+        literals: usize,
+        shard: Option<crate::engine::mvmz::data::Captured>,
+        logs: Vec<String>,
+    }
+
+    let jobs: Vec<_> = by_file.into_iter().collect();
+    let snapshot = crate::engine::snapshot::for_path(&g.path);
+    let run_job = |idx: usize| -> (usize, Result<FileOutcome>) {
+        let _snap = snapshot
+            .as_ref()
+            .map(|s| crate::engine::snapshot::enter(std::sync::Arc::clone(s)));
+        let (relfile, locs) = &jobs[idx];
         let lits = lits_by_file
-            .get(&relfile)
+            .get(relfile)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
         let edits = FileEdits {
-            locations: &locs,
+            locations: locs,
             scripts: lits,
             name_boxes: name_boxes.get(relfile.as_str()).map_or(&[], Vec::as_slice),
             names: &names,
             escape_scopes: &ex.escape_scopes,
         };
-        let (n, rejected, literals) =
-            crate::engine::data_for(g).apply_file(g, wd, &relfile, edits, cache, log)?;
-        if rejected > 0 {
+        let mut file_logs = Vec::new();
+        let mut file_log = |msg: &str| file_logs.push(msg.to_owned());
+        let apply =
+            || crate::engine::data_for(g).apply_file(g, wd, relfile, edits, cache, &mut file_log);
+        let res = match capture_mode {
+            Some(_) if crate::engine::mvmz::loadtime::capture_mode().is_some() => {
+                apply().map(|counts| (counts, None))
+            }
+            Some(true) => crate::engine::mvmz::data::capture_data_files(apply)
+                .map(|(counts, shard)| (counts, Some(shard))),
+            Some(false) => crate::engine::mvmz::data::capture_and_write_data_files(apply)
+                .map(|(counts, shard)| (counts, Some(shard))),
+            None => apply().map(|counts| (counts, None)),
+        };
+        (
+            idx,
+            res.map(|((n, rejected, literals), shard)| FileOutcome {
+                n,
+                rejected,
+                literals,
+                shard,
+                logs: file_logs,
+            }),
+        )
+    };
+
+    let mut outcomes: Vec<(usize, Result<FileOutcome>)> = if jobs.len() > 1 {
+        use rayon::prelude::*;
+        let mut order: Vec<usize> = (0..jobs.len()).collect();
+        order.sort_by(|&a, &b| {
+            let wa = jobs[a].1.len() + lits_by_file.get(&jobs[a].0).map_or(0, Vec::len);
+            let wb = jobs[b].1.len() + lits_by_file.get(&jobs[b].0).map_or(0, Vec::len);
+            wb.cmp(&wa).then_with(|| a.cmp(&b))
+        });
+        let mut results: Vec<_> = order.into_par_iter().map(run_job).collect();
+        results.sort_by_key(|(idx, _)| *idx);
+        results
+    } else {
+        (0..jobs.len()).map(run_job).collect()
+    };
+
+    let mut changed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut applied_lits = 0usize;
+    for (idx, outcome) in outcomes.drain(..) {
+        let relfile = &jobs[idx].0;
+        let outcome = outcome?;
+        if let Some(shard) = outcome.shard {
+            crate::engine::mvmz::loadtime::merge_captured(shard);
+        }
+        for msg in &outcome.logs {
+            log(msg);
+        }
+        if outcome.rejected > 0 {
             log(&format!(
-                "  {relfile}: refused {rejected} cached value(s) that failed the safety checks"
+                "  {relfile}: refused {} cached value(s) that failed the safety checks",
+                outcome.rejected
             ));
         }
-        applied_lits += literals;
-        if n + literals > 0 {
-            changed.insert(relfile.clone(), n);
-            if literals > 0 {
+        applied_lits += outcome.literals;
+        if outcome.n + outcome.literals > 0 {
+            changed.insert(relfile.clone(), outcome.n);
+            if outcome.literals > 0 {
                 log(&format!(
-                    "  patched {relfile} ({n} strings, {literals} Script literal(s))"
+                    "  patched {relfile} ({} strings, {} Script literal(s))",
+                    outcome.n, outcome.literals
                 ));
             } else {
-                log(&format!("  patched {relfile} ({n} strings)"));
+                log(&format!("  patched {relfile} ({} strings)", outcome.n));
             }
         }
         // Reported for every file visited, including the ones that turn out to
         // hold nothing new — a bar that only moves on hits would stall on a game
         // whose bulk of maps is already fully cached.
         if let Some(cb) = on_file.as_mut() {
-            cb(&relfile, n + literals);
+            cb(relfile, outcome.n + outcome.literals);
         }
     }
     Ok((changed, applied_lits))
@@ -1773,3 +1837,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod inject_tests;

@@ -1,0 +1,36 @@
+# Production .rs files currently over 1,200 lines (rule I4).
+# Checked by tests/rule_guards.rs:
+#   - Any non-baselined production .rs file over 1,200 lines fails the fast gate.
+#   - Any baselined file that grows more than 150 lines above its baseline fails.
+# When shrinking a file, lower its baseline here or remove it once <= 1,200 lines.
+1586 crates/core/src/activity.rs
+1820 crates/core/src/autofix.rs
+2232 crates/core/src/cache.rs
+1605 crates/core/src/codes.rs
+2032 crates/core/src/diagnostics/issues.rs
+1564 crates/core/src/diagnostics/report.rs
+1408 crates/core/src/engine/mvmz/data.rs
+1368 crates/core/src/engine/mvmz/loadtime.rs
+1319 crates/core/src/engine/mvmz/plugins_meta.rs
+1831 crates/core/src/engine/mvmz/scan.rs
+1388 crates/core/src/flow.rs
+1391 crates/core/src/game_store.rs
+1499 crates/core/src/observe/compact.rs
+1387 crates/core/src/pipeline/plan.rs
+1544 crates/core/src/platform/linux.rs
+1626 crates/core/src/provider.rs
+1255 crates/core/src/provider/endpoint.rs
+1404 crates/core/src/runner.rs
+1449 crates/core/src/runner/explore.rs
+1874 crates/core/src/runtime/catalogue.rs
+1576 crates/core/src/runtime/download.rs
+1289 crates/core/src/runtime/speed.rs
+1362 crates/core/src/runtime/translator.rs
+1349 crates/core/src/scriptcheck.rs
+1202 crates/core/src/sinks.rs
+1775 crates/core/src/workdir.rs
+1221 crates/core/src/workdir/thin.rs
+2488 crates/gui/src/gui/translator.rs
+1561 crates/unity/src/assets/format/serialized.rs
+1659 crates/unity/src/assets/format/type_tree.rs
+1405 crates/unity/src/assets/strings.rs

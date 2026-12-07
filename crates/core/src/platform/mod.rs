@@ -806,8 +806,7 @@ pub(crate) fn cached_once<T>(
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/support/test_dir.rs"]
-mod test_dir;
+use rpgt_test_support::test_dir;
 
 #[cfg(test)]
 pub(crate) mod tests {

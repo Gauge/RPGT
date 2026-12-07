@@ -24,8 +24,11 @@ pub(super) fn read_raw(g: &Game) -> Option<std::sync::Arc<String>> {
 }
 
 fn parse_plugins_js(raw: &str) -> Option<Vec<Value>> {
-    let re = fancy_regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;\s*$").ok()?;
-    let caps = re.captures(raw).ok().flatten()?;
+    static PLUGINS_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;\s*$")
+            .expect("plugins.js parse regex")
+    });
+    let caps = PLUGINS_RE.captures(raw)?;
     serde_json::from_str(&caps[1]).ok()
 }
 
@@ -46,9 +49,11 @@ pub(super) fn read(g: &Game) -> Option<Vec<Value>> {
 
 /// Split a plugins.js file into (header, array body, tail).
 pub(super) fn split(raw: &str) -> Option<(String, String, String)> {
-    let re =
-        fancy_regex::Regex::new(r"(?s)^([\s\S]*?var\s+\$plugins\s*=\s*)(\[.*\])(\s*;\s*)$").ok()?;
-    let caps = re.captures(raw).ok().flatten()?;
+    static SPLIT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)^([\s\S]*?var\s+\$plugins\s*=\s*)(\[.*\])(\s*;\s*)$")
+            .expect("plugins.js split regex")
+    });
+    let caps = SPLIT_RE.captures(raw)?;
     let (h, b, t) = (caps.get(1)?, caps.get(2)?, caps.get(3)?);
     Some((
         h.as_str().to_string(),
@@ -69,12 +74,12 @@ pub(super) fn apply(
 ) -> Result<(usize, usize)> {
     let orig = layout::js_path(g, "plugins.js");
     let raw = read_raw(g).with_context(|| format!("no {}", orig.display()))?;
-    let re = fancy_regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;")
-        .map_err(|e| anyhow!("plugins.js regex: {e}"))?;
-    let caps = re
+    static APPLY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)var\s+\$plugins\s*=\s*(\[.*\])\s*;")
+            .expect("plugins.js apply regex")
+    });
+    let caps = APPLY_RE
         .captures(&raw)
-        .ok()
-        .flatten()
         .ok_or_else(|| anyhow!("unrecognized plugins.js format"))?;
     let span = match caps.get(1) {
         Some(m) => m.start()..m.end(),

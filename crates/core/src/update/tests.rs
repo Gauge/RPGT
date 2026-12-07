@@ -1,3 +1,9 @@
+//! Unit and mock-server tests for self-update check, download, verify, and swap.
+//!
+//! Exercises GitHub release polling, SHA-256 verification, staging, backup
+//! manifests, and rollback behavior without contacting live endpoints.
+//! Docs: `docs/releasing.md`.
+
 use super::*;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -332,6 +338,31 @@ fn check_offline_and_malformed_json_fail_cleanly() {
     let bad_server = FakeServer::start(|_| FakeReply::json("{not valid json"));
     let bad_ep = UpdateEndpoints::for_test(&bad_server.base_url);
     assert!(check_latest_with_endpoints("4.0.0", &exe, &bad_ep).is_err());
+}
+
+#[test]
+fn check_follows_no_redirects() {
+    let tmp = TempDir::new("check-redirect");
+    let exe = make_release_dir(tmp.path());
+
+    let target = FakeServer::start(|_| {
+        FakeReply::json(release_json("v9.9.9", "http://127.0.0.1:1", false, false))
+    });
+    let location = format!("{}/repos/Gauge/RPGT/releases/latest", target.base_url);
+    let origin = FakeServer::start(move |_| FakeReply {
+        status: "301 Moved Permanently",
+        headers: vec![("Location".into(), location.clone())],
+        body: Vec::new(),
+    });
+    let ep = UpdateEndpoints::for_test(&origin.base_url);
+
+    let err = check_latest_with_endpoints("4.0.0", &exe, &ep).unwrap_err();
+    assert!(
+        err.to_string().contains("HTTP 301"),
+        "expected HTTP 301 error, got: {err:#}"
+    );
+    assert_eq!(origin.hits(), 1);
+    assert_eq!(target.hits(), 0, "release check must not follow redirects");
 }
 
 #[test]

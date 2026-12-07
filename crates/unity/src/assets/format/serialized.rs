@@ -1,3 +1,9 @@
+//! Parser for Unity `.assets` and level serialized files.
+//!
+//! Owns `SerializedFile`, `SerializedParseLimits`, `SerializedOpenOptions`,
+//! `SerializedType`, `TypeTree`, `ObjectInfo`, and `TextAsset` extraction.
+//! Docs: `crates/unity/src/assets/README.md`.
+
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::str::FromStr;

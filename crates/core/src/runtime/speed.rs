@@ -1,3 +1,9 @@
+//! Local speed estimation, rolling measurement history, and model ranking.
+//!
+//! Owns `History`, `Resources`, `Speed`, `ModelRow`, `record_translation`,
+//! `ranked_models`, and `best_for_pair`, persisting `<app dir>/model-speeds.json`.
+//! Docs: `docs/model-catalogue.md`, `docs/local-hosting.md`.
+
 use super::catalogue::MeasuredConcurrency;
 use super::{
     catalogue_models, prompt_profile, Backend, CatalogueEntry, Device, DeviceKind, Fit, Gpu,

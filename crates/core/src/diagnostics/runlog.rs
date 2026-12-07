@@ -204,7 +204,7 @@ pub(crate) fn write(
     let fields = info.as_object_mut().context("run metadata is an object")?;
     for (key, value) in [
         ("v", json!(issues::VERSION)),
-        ("rpgmrt", json!(env!("RPGT_VERSION"))),
+        ("rpgmrt", json!(crate::version())),
         ("status", json!(status)),
         ("run_status", json!(saved.outcome.status)),
         ("progress", progress(&saved.outcome.events)),

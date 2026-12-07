@@ -285,9 +285,9 @@
 
     var MIN_FONT = CFG.minFont;
 
-    // docs/text-fit-study.md. Take the stricter display scale and the
-    // last measured size no larger than the actual font. Unknown scripts
-    // retain their full width.
+    // Measured horizontal squeeze limits by font size and script. Take the
+    // stricter display scale and the last measured size no larger than the
+    // actual font. Unknown scripts retain their full width.
     var SQUEEZE_SIZES = [12, 14, 18];
     var SQUEEZE_FLOORS = [
         [0.85, 0.70, 0.55], // Latin

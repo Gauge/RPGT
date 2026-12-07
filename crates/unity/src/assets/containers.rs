@@ -1,8 +1,11 @@
+#[path = "parallel.rs"]
+mod parallel;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::format::bundle::{BundleParseLimits, UnityFsBundle};
 use super::format::file_type::is_serialized_file;
@@ -12,25 +15,26 @@ use super::format::monobehaviour::{
 };
 use super::format::serialized::{SerializedFile, SerializedOpenOptions, SerializedParseLimits};
 use super::format::source::{Region, Source as ByteSource};
-use super::format::type_tree::TypeTreeReadLimits;
+use super::format::type_tree::{FileLayoutCache, TypeTreeLayoutCache, TypeTreeReadLimits};
 use super::format::{unity_version::UnityVersion, Error};
 
 use super::managed::Managed;
 use super::strings::{technical_field, ObjectText};
 use super::{FileLocation, IssueKind, Scan, Source};
+use parallel::{run_pass1_parallel, run_pass2_parallel, ExtractedScripts};
 
 const MIB: usize = 1024 * 1024;
-const TEXT_ASSET: i32 = 49;
+pub(super) const TEXT_ASSET: i32 = 49;
 const MAX_DISCOVERY_ENTRIES: usize = 32_768;
 const MAX_CONTAINERS: usize = 4096;
 const MAX_SERIALIZED_FILES: usize = 8192;
 const MAX_BUNDLE_ENTRIES: usize = 24_576;
 const MAX_SCRIPT_COUNT: usize = 40_000;
 const MAX_PATH_BYTES: usize = 2048;
-const MAX_TEXT_ASSET_BYTES: usize = 4 * MIB;
-const MAX_OBJECT_BYTES: u64 = 64 * MIB as u64;
+pub(super) const MAX_TEXT_ASSET_BYTES: usize = 4 * MIB;
+pub(super) const MAX_OBJECT_BYTES: u64 = 64 * MIB as u64;
 
-const TREE_LIMITS: TypeTreeReadLimits = TypeTreeReadLimits {
+pub(super) const TREE_LIMITS: TypeTreeReadLimits = TypeTreeReadLimits {
     maximum_depth: 48,
     maximum_values: 400_000,
     maximum_array_elements: 200_000,
@@ -40,19 +44,73 @@ const TREE_LIMITS: TypeTreeReadLimits = TypeTreeReadLimits {
     maximum_materialized_bytes: 64 * MIB,
 };
 
-const MONO_LIMITS: MonoBehaviourReadLimits = MonoBehaviourReadLimits {
+pub(super) const MONO_LIMITS: MonoBehaviourReadLimits = MonoBehaviourReadLimits {
     maximum_string_bytes: 512,
     maximum_total_string_bytes: 2048,
 };
 
-fn location(root: &Path, path: &Path) -> Arc<FileLocation> {
+pub(super) fn location(root: &Path, path: &Path) -> Arc<FileLocation> {
     Arc::new(FileLocation {
         file: path.strip_prefix(root).unwrap_or(path).to_owned(),
         entry: None,
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ScanLimits {
+    pub max_serialized_files: usize,
+    pub max_bundle_entries: usize,
+    pub max_script_count: usize,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_serialized_files: MAX_SERIALIZED_FILES,
+            max_bundle_entries: MAX_BUNDLE_ENTRIES,
+            max_script_count: MAX_SCRIPT_COUNT,
+        }
+    }
+}
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+}
+
+fn shared_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(default_workers())
+            .thread_name(|idx| format!("rpgt-unity-scan-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 pub(super) fn scan_game(root: &Path, scan: &mut Scan<'_>) {
+    let _ = scan_game_configured(root, scan, default_workers(), ScanLimits::default());
+}
+
+#[cfg(test)]
+pub(super) fn scan_game_configured_for_test(
+    root: &Path,
+    scan: &mut Scan<'_>,
+    workers: usize,
+    limits: ScanLimits,
+) -> usize {
+    scan_game_configured(root, scan, workers, limits)
+}
+
+fn scan_game_configured(
+    root: &Path,
+    scan: &mut Scan<'_>,
+    workers: usize,
+    limits: ScanLimits,
+) -> usize {
     let mut dirs = HashSet::new();
     let mut discovery = Discovery {
         root,
@@ -68,32 +126,112 @@ pub(super) fn scan_game(root: &Path, scan: &mut Scan<'_>) {
     let game_location = location(root, root);
     if files.is_empty() {
         scan.issue(&game_location, IssueKind::NoContainers);
-        return;
+        return 0;
     }
 
+    let layout_cache = Arc::new(TypeTreeLayoutCache::default());
+    let workers = workers.max(1);
     let mut scripts = Scripts::default();
-    visit_serialized(
-        root,
-        &files,
-        scan,
-        |file, at, scan| {
-            scripts.index(file, at, scan);
-        },
-        false,
-    );
-    let mut managed = Managed::new(dirs.into_iter().map(|path| path.join("Managed")));
-    visit_serialized(
-        root,
-        &files,
-        scan,
-        |file, at, scan| {
-            scan.report.serialized_files += 1;
-            scan_objects(file, at, &scripts, &mut managed, scan);
-        },
-        true,
-    );
+
+    if workers == 1 {
+        visit_serialized_serial(
+            root,
+            &files,
+            scan,
+            limits,
+            |file, at, scan| {
+                scripts.index(file, at, scan, limits.max_script_count);
+            },
+            false,
+        );
+        let mut managed = Managed::new(dirs.into_iter().map(|path| path.join("Managed")));
+        visit_serialized_serial(
+            root,
+            &files,
+            scan,
+            limits,
+            |file, at, scan| {
+                scan.report.serialized_files += 1;
+                scan_objects_serial(file, at, &scripts, &mut managed, &layout_cache, scan);
+            },
+            true,
+        );
+    } else {
+        let root_arc = Arc::new(root.to_owned());
+        let files_arc = Arc::new(files);
+        let local_pool;
+        let pool: Option<&rayon::ThreadPool> = if workers == default_workers() {
+            shared_pool()
+        } else {
+            local_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|idx| format!("rpgt-unity-test-{idx}"))
+                .build()
+                .ok();
+            local_pool.as_ref()
+        };
+        if let Some(pool) = pool {
+            run_pass1_parallel(
+                pool,
+                workers,
+                &root_arc,
+                &files_arc,
+                limits,
+                &mut scripts,
+                scan,
+            );
+            let scripts = Arc::new(scripts);
+            let managed = Arc::new(Mutex::new(Managed::new(
+                dirs.into_iter().map(|path| path.join("Managed")),
+            )));
+            run_pass2_parallel(
+                pool,
+                workers,
+                &root_arc,
+                &files_arc,
+                limits,
+                &scripts,
+                &managed,
+                &layout_cache,
+                scan,
+            );
+        } else {
+            visit_serialized_serial(
+                root,
+                &files_arc,
+                scan,
+                limits,
+                |file, at, scan| {
+                    scripts.index(file, at, scan, limits.max_script_count);
+                },
+                false,
+            );
+            let mut managed = Managed::new(dirs.into_iter().map(|path| path.join("Managed")));
+            visit_serialized_serial(
+                root,
+                &files_arc,
+                scan,
+                limits,
+                |file, at, scan| {
+                    scan.report.serialized_files += 1;
+                    scan_objects_serial(file, at, &scripts, &mut managed, &layout_cache, scan);
+                },
+                true,
+            );
+        }
+    }
+
     if scan.report.serialized_files == 0 && scan.report.issues.is_empty() {
         scan.issue(&game_location, IssueKind::NoContainers);
+    }
+
+    #[cfg(test)]
+    {
+        layout_cache.build_count()
+    }
+    #[cfg(not(test))]
+    {
+        0
     }
 }
 
@@ -172,9 +310,9 @@ enum Folder {
     Streaming,
 }
 
-struct Candidate {
-    path: PathBuf,
-    bundle: bool,
+pub(super) struct Candidate {
+    pub path: PathBuf,
+    pub bundle: bool,
 }
 
 struct Discovery<'a, 'b> {
@@ -285,11 +423,11 @@ fn possible_loose_name(name: &str) -> bool {
     !name.ends_with(".xml") && (name.starts_with("globalgamemanagers") || name.starts_with("level"))
 }
 
-fn resource_name(name: &str) -> bool {
+pub(super) fn resource_name(name: &str) -> bool {
     name.ends_with(".ress") || name.ends_with(".resource") || name.ends_with(".manifest")
 }
 
-fn header(region: &Region) -> super::format::Result<Vec<u8>> {
+pub(super) fn header(region: &Region) -> super::format::Result<Vec<u8>> {
     region.subregion(0, region.len().min(48))?.read_to_vec(48)
 }
 
@@ -355,7 +493,7 @@ impl ByteSource for CachedRegion {
     }
 }
 
-fn open_serialized(
+pub(super) fn open_serialized(
     region: Region,
     hint: Option<UnityVersion>,
 ) -> super::format::Result<SerializedFile> {
@@ -384,7 +522,7 @@ fn open_serialized(
     )
 }
 
-fn open_bundle(region: &Region) -> super::format::Result<UnityFsBundle> {
+pub(super) fn open_bundle(region: &Region) -> super::format::Result<UnityFsBundle> {
     UnityFsBundle::open_with_limits(
         region,
         BundleParseLimits {
@@ -399,15 +537,16 @@ fn open_bundle(region: &Region) -> super::format::Result<UnityFsBundle> {
     )
 }
 
-fn visit_serialized(
+pub(super) fn visit_serialized_serial(
     root: &Path,
     candidates: &[Candidate],
     scan: &mut Scan<'_>,
+    limits: ScanLimits,
     mut visit: impl FnMut(&SerializedFile, &Arc<FileLocation>, &mut Scan<'_>),
     report_errors: bool,
 ) {
-    let mut remaining = MAX_SERIALIZED_FILES;
-    let mut remaining_entries = MAX_BUNDLE_ENTRIES;
+    let mut remaining = limits.max_serialized_files;
+    let mut remaining_entries = limits.max_bundle_entries;
     for candidate in candidates {
         if (scan.cancelled)() {
             return;
@@ -481,7 +620,7 @@ fn visit_serialized(
     }
 }
 
-fn error_kind(error: &Error) -> IssueKind {
+pub(super) fn error_kind(error: &Error) -> IssueKind {
     match error {
         Error::Io(error) => match error.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => IssueKind::InvalidData,
@@ -497,7 +636,7 @@ fn error_kind(error: &Error) -> IssueKind {
 }
 
 #[derive(Default)]
-struct Scripts {
+pub(super) struct Scripts {
     files: HashMap<String, Vec<ScriptFile>>,
     count: usize,
 }
@@ -511,7 +650,7 @@ fn basename(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-fn serialized_name(at: &FileLocation) -> Option<&str> {
+pub(super) fn serialized_name(at: &FileLocation) -> Option<&str> {
     at.entry
         .as_deref()
         .map(basename)
@@ -519,7 +658,13 @@ fn serialized_name(at: &FileLocation) -> Option<&str> {
 }
 
 impl Scripts {
-    fn index(&mut self, file: &SerializedFile, at: &Arc<FileLocation>, scan: &mut Scan<'_>) {
+    pub(super) fn index(
+        &mut self,
+        file: &SerializedFile,
+        at: &Arc<FileLocation>,
+        scan: &mut Scan<'_>,
+        max_script_count: usize,
+    ) {
         let Some(name) = serialized_name(at) else {
             return;
         };
@@ -528,7 +673,7 @@ impl Scripts {
             if object.class_id != MONO_SCRIPT_CLASS_ID {
                 continue;
             }
-            if self.count == MAX_SCRIPT_COUNT {
+            if self.count == max_script_count {
                 scan.issue(at, IssueKind::Limit);
                 break;
             }
@@ -551,7 +696,47 @@ impl Scripts {
         }
     }
 
-    fn resolve(
+    fn merge_extracted(
+        &mut self,
+        at: &Arc<FileLocation>,
+        extracted: ExtractedScripts,
+        scan: &mut Scan<'_>,
+        max_script_count: usize,
+    ) {
+        let Some(name) = serialized_name(at) else {
+            return;
+        };
+        let mut by_id = HashMap::new();
+        let mut hit_limit = false;
+        for item in extracted.items {
+            if self.count == max_script_count {
+                scan.issue(at, IssueKind::Limit);
+                hit_limit = true;
+                break;
+            }
+            match item {
+                Ok((path_id, script)) => {
+                    by_id.insert(path_id, script);
+                    self.count += 1;
+                }
+                Err(kind) => scan.issue(at, kind),
+            }
+        }
+        if !hit_limit && extracted.hit_local_limit {
+            scan.issue(at, IssueKind::Limit);
+        }
+        if !by_id.is_empty() {
+            self.files
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(ScriptFile {
+                    location: at.clone(),
+                    by_id,
+                });
+        }
+    }
+
+    pub(super) fn resolve(
         &self,
         file: &SerializedFile,
         at: &FileLocation,
@@ -593,13 +778,15 @@ impl Scripts {
     }
 }
 
-fn scan_objects(
+pub(super) fn scan_objects_serial(
     file: &SerializedFile,
     at: &Arc<FileLocation>,
     scripts: &Scripts,
     managed: &mut Managed,
+    layout_cache: &TypeTreeLayoutCache,
     scan: &mut Scan<'_>,
 ) {
+    let mut file_cache = FileLayoutCache::new(layout_cache, file.types.len());
     for (index, object) in file.objects.iter().enumerate() {
         if (scan.cancelled)() {
             return;
@@ -645,8 +832,13 @@ fn scan_objects(
         let identity = script.map(|script| (script.namespace.as_str(), script.class_name.as_str()));
         if let Some((source, field)) = display_field(identity, tree) {
             let result = if tree.is_some() {
-                file.read_type_tree_root_field_with_limits(index, field, TREE_LIMITS)
-                    .map_err(|error| error_kind(&error))
+                file.read_type_tree_root_field_with_cache(
+                    index,
+                    field,
+                    TREE_LIMITS,
+                    &mut file_cache,
+                )
+                .map_err(|error| error_kind(&error))
             } else {
                 match (script, prefix) {
                     (Some(script), Ok((_, region))) => managed
@@ -665,7 +857,7 @@ fn scan_objects(
             }) {
                 continue;
             }
-            match file.read_type_tree_value_with_limits(index, TREE_LIMITS) {
+            match file.read_type_tree_value_with_cache(index, TREE_LIMITS, &mut file_cache) {
                 Ok(value) => text.script(&value, identity),
                 Err(error) => text.scan.issue(at, error_kind(&error)),
             }
@@ -689,7 +881,7 @@ fn scan_objects(
     }
 }
 
-fn display_field(
+pub(super) fn display_field(
     identity: Option<(&str, &str)>,
     tree: Option<&super::format::serialized::TypeTree>,
 ) -> Option<(Source, &'static str)> {

@@ -87,7 +87,7 @@ pub(crate) struct Planner<'a> {
     src: &'a str,
     tgt: &'a str,
     backstop: bool,
-    lookahead: HashSet<&'a str>,
+    lookahead: Option<&'a HashSet<String>>,
 }
 
 pub(crate) struct Selected<'a> {
@@ -110,10 +110,7 @@ impl<'a> Planner<'a> {
             src,
             tgt,
             backstop,
-            lookahead: lookahead
-                .iter()
-                .map(|candidate| candidate.text.as_str())
-                .collect(),
+            lookahead: (!lookahead.is_empty()).then(|| scan.lookahead_texts(lookahead)),
         }
     }
 
@@ -201,7 +198,7 @@ impl<'a> Planner<'a> {
         if !observe::runtime_display(text) {
             return Kind::Skip(Skip::NotDisplayText);
         }
-        if !self.lookahead.contains(text)
+        if !self.lookahead.is_some_and(|set| set.contains(text))
             && !observe::runtime_source_language(text, self.src, self.tgt)
         {
             return Kind::Skip(Skip::NotSourceLanguage);

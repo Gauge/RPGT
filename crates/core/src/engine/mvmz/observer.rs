@@ -1,6 +1,6 @@
 //! Installation and status of the MV/MZ observer plugin.
 
-use crate::observe::{check_copy, remove_if_present, replace_file};
+use crate::observe::{check_copy, remove_if_present};
 use crate::workdir;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ pub(super) fn install_plugin(root: &Path, runtime_dir: &str) -> Result<()> {
     }
     let js_path = plugins_dir.join(format!("{PLUGIN_NAME}.js"));
     if std::fs::read_to_string(&js_path).ok().as_deref() != Some(PLUGIN_JS) {
-        replace_file(&js_path, PLUGIN_JS)?;
+        crate::config::atomic_write(&js_path, PLUGIN_JS.as_bytes())?;
     }
     set_plugin_status(&js, true)
 }
@@ -142,7 +142,7 @@ fn set_plugin_status(js: &Path, enabled: bool) -> Result<()> {
             "{prefix}{}{suffix}",
             super::data::dump_json(&Value::Array(list), " ")
         );
-        replace_file(&list_path, &text)?;
+        crate::config::atomic_write(&list_path, text.as_bytes())?;
     }
     Ok(())
 }

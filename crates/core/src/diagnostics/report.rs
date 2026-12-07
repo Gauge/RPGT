@@ -1207,7 +1207,7 @@ pub(super) fn build(collected: &mut Collected, path: PathBuf) -> Result<(Value, 
         "context": {
             "engine": game.engine.is_mv_mz().then_some(game.engine),
             "engine_version": version(&runtime["engine"]), "nw_version": version(&runtime["nw"]),
-            "rpgmrt": env!("RPGT_VERSION"), "source": language(collected.source.as_deref()),
+            "rpgmrt": crate::version(), "source": language(collected.source.as_deref()),
             "target": language(translated.then_some(collected.target.as_str())),
             "os": if cfg!(target_os = "linux") { "Linux" } else { "Windows" },
             "launch_mode": if collected.visible { "visible" } else { "headless" },
@@ -1271,7 +1271,7 @@ pub(super) fn validate(report: &Value) -> Result<()> {
             }
             Value::String(value) => {
                 let allowed = match field {
-                    "rpgmrt" => value == env!("RPGT_VERSION"),
+                    "rpgmrt" => value == crate::version(),
                     "skeleton" => {
                         value.split(' ').count() <= 24
                             && value.split(' ').all(|token| {

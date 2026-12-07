@@ -1,5 +1,4 @@
 //! Locations and persistence for state owned by a game and language pair.
-use crate::autofix::seen::{SeenEntry, SeenRecord, Stretch};
 use crate::{config, detect::Game};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-pub const SOURCE_MARKER: &str = ".rpgmrt-source";
+pub use crate::detect::{copy_path, SOURCE_MARKER};
 pub const BACKUP_DIR: &str = ".rpgmrt-backup";
 pub(crate) const MANIFEST: &str = ".rpgmrt-copy.json";
 pub(crate) const WRITTEN: &str = ".rpgmrt-written.json";
@@ -37,8 +36,56 @@ pub(crate) const SEEN_FILE: &str = "seen.json";
 pub(crate) const TRANSLATION_VERSION: u64 = 1;
 const SOURCE_MARKER_VERSION: u32 = 1;
 
-pub fn copy_path(root: &Path, name: &str) -> PathBuf {
-    root.join(name)
+/// Where a line was drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    /// The kind of window: `message`, `menu item`, `battle log`, `log`,
+    /// `help text`, `name box` or `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The scene's class name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    /// The name a message's name box shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+/// One queued line and how it maps to the game.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeenEntry {
+    /// The text as seen, or the extracted line queued for its area.
+    pub text: String,
+    /// The extracted line the drawn text resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Drawn text that matches no extracted line.
+    #[serde(default)]
+    pub runtime_only: bool,
+    /// The player saw it, rather than it being queued with its area.
+    #[serde(default)]
+    pub seen: bool,
+    /// Times the model was asked and the answer failed the checks.
+    #[serde(default)]
+    pub tries: u32,
+    /// Where the player saw it: the window kind, the scene, the speaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// How far the last stretch of work got before it stopped, so a paused card
+/// comes back as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stretch {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// What a store holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeenRecord {
+    pub entries: Vec<SeenEntry>,
+    pub stretch: Option<Stretch>,
 }
 
 fn create_parent(path: &Path) -> Result<()> {
@@ -472,19 +519,16 @@ pub(crate) fn read_queue(path: &Path) -> Result<BTreeSet<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => return Err(error.into()),
     };
-    crate::config::parse_json_record(&bytes, "coverage queue", 1)?;
-    Ok(serde_json::from_slice::<QueueFile>(&bytes)?.pending)
+    let file: QueueFile =
+        crate::config::parse_json_record_as(&bytes, "coverage queue", 1, |queue: &QueueFile| {
+            queue.v
+        })?;
+    Ok(file.pending)
 }
 
 pub(crate) fn update_queue(path: &Path, update: impl FnOnce(&mut BTreeSet<String>)) -> Result<()> {
     create_parent(path)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("json.lock"))?;
-    lock.lock()?;
+    let _lock = crate::config::lock_file(&path.with_extension("json.lock"))?;
     let before = read_queue(path)?;
     let mut pending = before.clone();
     update(&mut pending);
@@ -520,8 +564,10 @@ pub(crate) fn read_seen(path: &Path) -> Result<SeenRecord> {
         }
         Err(error) => return Err(error.into()),
     };
-    crate::config::parse_json_record(&bytes, "Auto fix seen list", 1)?;
-    let file: SeenFile = serde_json::from_slice(&bytes)?;
+    let file: SeenFile =
+        crate::config::parse_json_record_as(&bytes, "Auto fix seen list", 1, |seen: &SeenFile| {
+            seen.v
+        })?;
     Ok(SeenRecord {
         entries: file.lines.into_iter().map(|line| line.entry).collect(),
         stretch: file.stretch,
@@ -1393,5 +1439,90 @@ mod tests {
         assert_eq!(cursor.rows().len(), 3);
         assert!(write_live(&path, b"{\"v\":1,\"exact\":[\"other\",\"new\"]}\n", limit).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn read_queue_and_read_seen_pin_version_and_parse_errors() {
+        let dir = TestDir::new();
+        let queue = dir.0.join(QUEUE_FILE);
+
+        // Valid v1 — parsed once without an intermediate Value map
+        fs::write(&queue, br#"{"v":1,"pending":["alpha"]}"#).unwrap();
+        let (result, parses, map_parses) =
+            crate::config::count_json_record_parses(|| read_queue(&queue));
+        assert_eq!(result.unwrap(), BTreeSet::from(["alpha".into()]));
+        assert_eq!((parses, map_parses), (1, 0));
+        // Missing version -> accepted as v1, still parsed once
+        fs::write(&queue, br#"{"pending":["beta"]}"#).unwrap();
+        let (result, parses, map_parses) =
+            crate::config::count_json_record_parses(|| read_queue(&queue));
+        assert_eq!(result.unwrap(), BTreeSet::from(["beta".into()]));
+        assert_eq!((parses, map_parses), (1, 0));
+        // Newer format version (same schema and changed schema)
+        for payload in [
+            br#"{"v":2,"pending":[]}"#.as_slice(),
+            br#"{"v":2}"#.as_slice(),
+        ] {
+            fs::write(&queue, payload).unwrap();
+            let err = read_queue(&queue).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported coverage queue version 2 (supports 1 through 1)"),
+                "unexpected error: {err}"
+            );
+        }
+        // Corrupt JSON
+        fs::write(&queue, b"{not json").unwrap();
+        let err = read_queue(&queue).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse coverage queue JSON record"),
+            "unexpected error: {err}"
+        );
+        // Empty file
+        fs::write(&queue, b"").unwrap();
+        let err = read_queue(&queue).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse coverage queue JSON record"),
+            "unexpected error: {err}"
+        );
+
+        let seen = dir.0.join(SEEN_FILE);
+        // Valid v1 — parsed once without an intermediate Value map
+        fs::write(&seen, br#"{"v":1,"lines":[{"text":"alpha"}]}"#).unwrap();
+        let (result, parses, map_parses) =
+            crate::config::count_json_record_parses(|| read_seen(&seen));
+        assert_eq!(result.unwrap().entries[0].text, "alpha");
+        assert_eq!((parses, map_parses), (1, 0));
+        // Missing version -> accepted as v1, still parsed once
+        fs::write(&seen, br#"{"lines":[{"text":"beta"}]}"#).unwrap();
+        let (result, parses, map_parses) =
+            crate::config::count_json_record_parses(|| read_seen(&seen));
+        assert_eq!(result.unwrap().entries[0].text, "beta");
+        assert_eq!((parses, map_parses), (1, 0));
+        // Newer format version (same schema and changed schema)
+        for payload in [
+            br#"{"v":2,"lines":[]}"#.as_slice(),
+            br#"{"v":2}"#.as_slice(),
+        ] {
+            fs::write(&seen, payload).unwrap();
+            let err = read_seen(&seen).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported Auto fix seen list version 2 (supports 1 through 1)"),
+                "unexpected error: {err}"
+            );
+        }
+        // Corrupt JSON
+        fs::write(&seen, b"{not json").unwrap();
+        let err = read_seen(&seen).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse Auto fix seen list JSON record"),
+            "unexpected error: {err}"
+        );
+        // Empty file
+        fs::write(&seen, b"").unwrap();
+        let err = read_seen(&seen).unwrap_err().to_string();
+        assert!(
+            err.contains("could not parse Auto fix seen list JSON record"),
+            "unexpected error: {err}"
+        );
     }
 }

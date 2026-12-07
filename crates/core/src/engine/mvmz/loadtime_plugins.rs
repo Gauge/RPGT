@@ -100,11 +100,16 @@ fn decode_container(text: &str) -> Option<Value> {
 /// Every value differing between the two, descending through parameter
 /// strings that hold JSON. A pointer continues inside such a string.
 fn walk(original: &Value, translated: &Value, at: &mut Vec<String>, out: &mut Vec<Leaf>) {
-    if original == translated {
-        return;
-    }
+    #[cfg(test)]
+    super::loadtime::note_node_compared();
     match (original, translated) {
+        (Value::Null, Value::Null) => return,
+        (Value::Bool(a), Value::Bool(b)) if a == b => return,
+        (Value::Number(a), Value::Number(b)) if a == b => return,
         (Value::String(a), Value::String(b)) => {
+            if a == b {
+                return;
+            }
             if let (Some(a), Some(b)) = (decode_container(a), decode_container(b)) {
                 walk(&a, &b, at, out);
                 return;
@@ -313,22 +318,21 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The `cell` operations for one edited plugin text file. Each replaces a
-/// cell's raw text, quotes included, and carries its position twice: in
-/// UTF-16 units of the decoded text without a byte-order mark (`start`,
-/// `end`), for loaders that read text, and in the file's bytes (`bstart`,
-/// `bend`), for loaders that read bytes. A file not in UTF-8 also carries
-/// each replacement's bytes (`raw`, hex) and its `charset`.
-pub(crate) fn text_ops(
+pub(super) type LabelRow = (String, String, String);
+
+/// The `cell` operations for one edited plugin text file, returning any
+/// extracted label rows `(source, translated, location)` separately so callers
+/// can compute files in parallel and merge labels deterministically.
+pub(crate) fn text_ops_collected(
     file: &str,
     capture: &TextCapture,
-    labels: &mut Labels,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Vec<LabelRow>)> {
     let source = &capture.source;
     let bom = usize::from(source.starts_with('\u{feff}'));
     let units = |at: usize| source[..at].encode_utf16().count() - bom;
     let utf8 = matches!(capture.charset, "utf-8" | "us-ascii");
     let mut ops = Vec::new();
+    let mut found_labels = Vec::new();
     let mut cells: Vec<_> = capture.cells.iter().collect();
     cells.sort_by_key(|cell| cell.bytes.start);
     let mut expected = capture.original.clone();
@@ -341,11 +345,11 @@ pub(crate) fn text_ops(
     );
     for cell in cells {
         if is_plugin_label(&cell.value) && is_one_line(&cell.translated) {
-            labels.add(
-                &cell.value,
-                &cell.translated,
+            found_labels.push((
+                cell.value.clone(),
+                cell.translated.clone(),
                 format!("data/{file}:/{}/{}", cell.row, cell.col),
-            );
+            ));
             continue;
         }
         let original = source
@@ -362,6 +366,19 @@ pub(crate) fn text_ops(
             op["raw"] = json!(hex(&cell.raw));
         }
         ops.push(op);
+    }
+    Ok((ops, found_labels))
+}
+
+#[cfg(test)]
+pub(crate) fn text_ops(
+    file: &str,
+    capture: &TextCapture,
+    labels: &mut Labels,
+) -> Result<Vec<Value>> {
+    let (ops, found_labels) = text_ops_collected(file, capture)?;
+    for (source, answer, location) in found_labels {
+        labels.add(&source, &answer, location);
     }
     Ok(ops)
 }
@@ -616,6 +633,211 @@ mod tests {
         assert_eq!(op["bstart"], start);
         assert!(op.get("raw").is_none());
         assert_eq!(labels.rows["はい"].1, ["data/scene.csv:/2/1"]);
+    }
+
+    fn reference_walk(
+        original: &Value,
+        translated: &Value,
+        at: &mut Vec<String>,
+        out: &mut Vec<Leaf>,
+    ) {
+        if original == translated {
+            return;
+        }
+        match (original, translated) {
+            (Value::String(a), Value::String(b)) => {
+                if let (Some(a), Some(b)) = (decode_container(a), decode_container(b)) {
+                    reference_walk(&a, &b, at, out);
+                    return;
+                }
+            }
+            (Value::Object(a), Value::Object(b))
+                if a.len() == b.len() && a.keys().all(|key| b.contains_key(key)) =>
+            {
+                for (key, value) in a {
+                    at.push(key.clone());
+                    reference_walk(value, &b[key], at, out);
+                    at.pop();
+                }
+                return;
+            }
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (index, (x, y)) in a.iter().zip(b).enumerate() {
+                    at.push(index.to_string());
+                    reference_walk(x, y, at, out);
+                    at.pop();
+                }
+                return;
+            }
+            _ => {}
+        }
+        out.push(Leaf {
+            at: at.clone(),
+            original: original.clone(),
+            to: translated.clone(),
+        });
+    }
+
+    #[test]
+    fn plugin_params_nested_json_and_csv_cells_match_reference() {
+        let inner_orig = json!({
+            "Name": "装備",
+            "Help": "装備を変更します。",
+            "Nested": json!({"Caption": "詳細を表示します。", "Keep": "same"}).to_string(),
+            "Unchanged": json!({"A": "1", "B": "2"}).to_string(),
+            "Spaces": "{\"k\":\"v\"}",
+            "Resized": json!(["a", "b"]).to_string(),
+        })
+        .to_string();
+        let inner_trans = json!({
+            "Name": "Equip",
+            "Help": "Change equipment.",
+            "Nested": json!({"Caption": "Show details.", "Keep": "same"}).to_string(),
+            "Unchanged": json!({"A": "1", "B": "2"}).to_string(),
+            "Spaces": "{ \"k\" : \"v\" }",
+            "Resized": json!(["a", "b", "c"]).to_string(),
+        })
+        .to_string();
+
+        let original_params = json!({
+            "Command": "アイテム",
+            "Help": "メニューを開きます。",
+            "List": serde_json::to_string(&vec![inner_orig]).unwrap(),
+            "Keep": {"x": [1, 2, 3]},
+        });
+        let translated_params = json!({
+            "Command": "Items",
+            "Help": "Opens the menu.",
+            "List": serde_json::to_string(&vec![inner_trans]).unwrap(),
+            "Keep": {"x": [1, 2, 3]},
+        });
+
+        let (got_leaves, compared) = super::super::loadtime::count_diff_nodes(|| {
+            let mut leaves = Vec::new();
+            walk(
+                &original_params,
+                &translated_params,
+                &mut Vec::new(),
+                &mut leaves,
+            );
+            leaves
+        });
+        let mut ref_leaves = Vec::new();
+        reference_walk(
+            &original_params,
+            &translated_params,
+            &mut Vec::new(),
+            &mut ref_leaves,
+        );
+        let serialize_leaves = |leaves: &[Leaf]| {
+            serde_json::to_vec(
+                &leaves
+                    .iter()
+                    .map(
+                        |l| json!({"at": pointer(&l.at), "was": was_hash(&l.original), "to": l.to}),
+                    )
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(serialize_leaves(&got_leaves), serialize_leaves(&ref_leaves));
+        assert!(
+            compared < 60,
+            "expected linear walk, compared {compared} nodes"
+        );
+
+        // Also verify full param_ops (where the injector only translates leaf strings)
+        // and ExternMessage-style CSV text_ops_collected.
+        let inner_orig_param = json!({
+            "Name": "装備",
+            "Help": "装備を変更します。",
+            "Nested": json!({"Caption": "詳細を表示します。", "Keep": "same"}).to_string(),
+            "Unchanged": json!({"A": "1", "B": "2"}).to_string(),
+            "Spaces": "{\"k\":\"v\"}",
+        })
+        .to_string();
+        let inner_trans_param = json!({
+            "Name": "Equip",
+            "Help": "Change equipment.",
+            "Nested": json!({"Caption": "Show details.", "Keep": "same"}).to_string(),
+            "Unchanged": json!({"A": "1", "B": "2"}).to_string(),
+            "Spaces": "{ \"k\" : \"v\" }",
+        })
+        .to_string();
+        let orig_plugins = vec![plugin(
+            "Menu",
+            true,
+            json!({
+                "Command": "アイテム",
+                "Help": "メニューを開きます。",
+                "List": serde_json::to_string(&vec![inner_orig_param]).unwrap(),
+            }),
+        )];
+        let trans_plugins = vec![plugin(
+            "Menu",
+            true,
+            json!({
+                "Command": "Items",
+                "Help": "Opens the menu.",
+                "List": serde_json::to_string(&vec![inner_trans_param]).unwrap(),
+            }),
+        )];
+        let mut labels = Labels::default();
+        let ops = param_ops(&orig_plugins, &trans_plugins, &mut labels).unwrap();
+        assert_eq!(ops.len(), 3);
+
+        let csv_src = "id,text\r\n1,\"こんにちは。\"\r\n2,剣\r\n".to_owned();
+        let csv_orig = csv_src.as_bytes().to_vec();
+        let span1_start = csv_src.find("\"こんにちは。\"").unwrap();
+        let span1_end = span1_start + "\"こんにちは。\"".len();
+        let span2_start = csv_src.find("剣").unwrap();
+        let span2_end = span2_start + "剣".len();
+        let mut csv_bytes = csv_orig.clone();
+        csv_bytes.splice(span2_start..span2_end, b"Sword".iter().copied());
+        csv_bytes.splice(span1_start..span1_end, b"\"Hello.\"".iter().copied());
+        let capture = TextCapture {
+            source: csv_src,
+            original: csv_orig,
+            bytes: csv_bytes,
+            charset: "utf-8",
+            cells: vec![
+                TextCell {
+                    row: 1,
+                    col: 1,
+                    span: span1_start..span1_end,
+                    bytes: span1_start..span1_end,
+                    value: "こんにちは。".into(),
+                    translated: "Hello.".into(),
+                    raw: b"\"Hello.\"".to_vec(),
+                    to: "\"Hello.\"".into(),
+                },
+                TextCell {
+                    row: 2,
+                    col: 1,
+                    span: span2_start..span2_end,
+                    bytes: span2_start..span2_end,
+                    value: "剣".into(),
+                    translated: "Sword".into(),
+                    raw: b"Sword".to_vec(),
+                    to: "Sword".into(),
+                },
+            ],
+        };
+        let mut labels_a = Labels::default();
+        let ops_a = text_ops("ExternMessage.csv", &capture, &mut labels_a).unwrap();
+        let (ops_b, rows_b) = text_ops_collected("ExternMessage.csv", &capture).unwrap();
+        let mut labels_b = Labels::default();
+        for (src, dst, loc) in rows_b {
+            labels_b.add(&src, &dst, loc);
+        }
+        assert_eq!(
+            serde_json::to_vec(&ops_a).unwrap(),
+            serde_json::to_vec(&ops_b).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&labels_a.to_json()).unwrap(),
+            serde_json::to_vec(&labels_b.to_json()).unwrap()
+        );
     }
 
     /// Measures the label threshold. Reads only lengths and classes, never
