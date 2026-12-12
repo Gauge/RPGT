@@ -69,10 +69,12 @@ pub(crate) struct Scan {
     pub(crate) resolver: crate::engine::mvmz::resolve::Resolver,
     /// Each location's scene group, read on first use.
     groups: OnceLock<Vec<crate::engine::mvmz::scenes::Group>>,
-    /// Incremental screen-monitor sightings across Auto fix batches.
+    /// Incremental screen-monitor sightings for explicit history reads.
     sightings: Mutex<crate::observe::SightingsMemo>,
     /// Assembled scenes for this scan, built once on first use.
     scenes: OnceLock<Vec<super::scene::Scene>>,
+    /// Transfer order used to break ties when batching RPG Maker maps.
+    play_order: OnceLock<Option<crate::engine::mvmz::play_order::PlayOrder>>,
     /// Character mentions and candidates for this scan, built once on first use.
     characters: OnceLock<Arc<crate::characters::Scanned>>,
     /// Last-loaded character/glossary resource file, reloaded when its
@@ -103,6 +105,7 @@ impl Scan {
             groups: OnceLock::new(),
             sightings: Mutex::new(crate::observe::SightingsMemo::default()),
             scenes: OnceLock::new(),
+            play_order: OnceLock::new(),
             characters: OnceLock::new(),
             resource_file: Mutex::new(None),
             sections: OnceLock::new(),
@@ -126,20 +129,6 @@ impl Scan {
             .read(game, src, tgt)
     }
 
-    pub(crate) fn warm_drawn_sightings(
-        &self,
-        game: &Game,
-        src: &str,
-        tgt: &str,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> anyhow::Result<()> {
-        self.sightings
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .read_until_stop(game, src, tgt, Some(stop))
-            .map(|_| ())
-    }
-
     pub(crate) fn groups(
         &self,
         game: &Game,
@@ -157,6 +146,15 @@ impl Scan {
         }
         let assembled = super::scene::assemble_from(&self.ex, self.groups(game)?);
         Ok(self.scenes.get_or_init(|| assembled))
+    }
+
+    pub(crate) fn play_order(
+        &self,
+        game: &Game,
+    ) -> Option<&crate::engine::mvmz::play_order::PlayOrder> {
+        self.play_order
+            .get_or_init(|| crate::engine::mvmz::play_order::PlayOrder::load(game))
+            .as_ref()
     }
 
     pub(crate) fn resource_file(
@@ -471,6 +469,29 @@ mod tests {
         std::fs::write(root.join("js/plugins.js"), "var $plugins = [];").unwrap();
         std::fs::write(root.join("data/Map001.json"), r#"{"events":[]}"#).unwrap();
         Game::detect(root.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn map_edits_invalidate_memoized_play_order() {
+        let game = fixture("play-order");
+        let map = game.path.join("data/Map001.json");
+        std::fs::write(game.path.join("data/System.json"), r#"{"startMapId":1}"#).unwrap();
+        std::fs::write(game.path.join("data/Map002.json"), r#"{"events":[]}"#).unwrap();
+        let memo = ScanMemo::default();
+        let cfg = Settings::default();
+        let (before, _) = memo.get_or_scan(&game, &cfg, || Ok(empty())).unwrap();
+        let order = before.play_order(&game).unwrap();
+        assert_eq!(order.rank("Map002.json"), (3, 2));
+        assert!(std::ptr::eq(order, before.play_order(&game).unwrap()));
+
+        std::fs::write(
+            &map,
+            r#"{"events":[null,{"pages":[{"list":[{"code":201,"parameters":[0,2,0,0,0,0]}]}]}]}"#,
+        )
+        .unwrap();
+        let (after, reused) = memo.get_or_scan(&game, &cfg, || Ok(empty())).unwrap();
+        assert!(!reused);
+        assert_eq!(after.play_order(&game).unwrap().rank("Map002.json"), (2, 1));
     }
 
     #[test]

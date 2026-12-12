@@ -62,7 +62,22 @@ impl App {
                         self.scan = None;
                     }
                 }
-                Msg::AutoFix(result) => self.auto_fix_result(*result),
+                Msg::AutoFixChanged => self.invalidate_pair_disk(),
+                Msg::AutoFixError(path, error) => {
+                    let row = self.entries.iter().find(|entry| entry.path == path);
+                    self.report_problem(
+                        row,
+                        &format!("{} failed: {error}", JobKind::AutoFix.label()),
+                    );
+                    if self
+                        .selected_entry()
+                        .is_some_and(|entry| entry.path == path)
+                    {
+                        self.error = Some((error.clone(), JobKind::AutoFix));
+                        self.error_details = false;
+                    }
+                    self.game_errors.insert(path, (error, JobKind::AutoFix));
+                }
                 Msg::HandedDone(path, done) => self.handed_done = Some((path, done)),
                 Msg::TranslationReady(request) => {
                     if let Some(path) = game {
@@ -267,16 +282,6 @@ impl App {
                 Msg::Done(kind, result) => {
                     if let Some(path) = game {
                         if kind == JobKind::Translate {
-                            if let Some(state) = self
-                                .auto_fix
-                                .as_mut()
-                                .filter(|state| state.session.game == path)
-                            {
-                                state
-                                    .session
-                                    .queue
-                                    .translate_ended(std::time::Instant::now());
-                            }
                             self.handed_done = None;
                         }
                         if kind == JobKind::Launch {
@@ -414,7 +419,7 @@ impl App {
             }
         }
         self.finish_auto_fix_io();
-        self.poll_auto_fix();
+        self.update_auto_fix_config(false);
         self.apply_ready_translations();
         self.apply_live_titles();
         if let Some(job) = self
@@ -439,6 +444,7 @@ impl App {
             || !self.running.is_empty()
             || self.watch.is_some()
             || self.auto_fix_io.is_some()
+            || self.auto_fix.is_some()
             || (self.translator.hardware.is_some() && self.translator.local.is_none())
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -638,11 +644,30 @@ impl App {
             return;
         };
         self.cancel_auto_fix_restart(&watch.path);
-        self.auto_fix_game_closed(&watch.path);
+        struct FinishedMonitoring(Option<auto_fix::AutoFixSignal>);
+        impl Drop for FinishedMonitoring {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "The monitor worker waits for Auto fix to close its readers"
+            )]
+            fn drop(&mut self) {
+                if let Some(signal) = &self.0 {
+                    let (drained, done) = channel();
+                    signal.send(auto_fix::AutoFixCommand::GameClosed(drained));
+                    let _ = done.recv();
+                }
+            }
+        }
+        let finished = FinishedMonitoring(self.auto_fix_game_closing(&watch.path));
         let path = watch.path.clone();
         let game = self.game_ref(&path);
         let tx = self.tx.clone();
+        let access = self.auto_fix_access.clone();
+        let game_path = path.clone();
         let work = std::thread::spawn(move || {
+            let _access = access.job(Some(game_path), None);
+            // Keep copy work registered until the final Auto fix reads close.
+            let _finished = finished;
             let problem = |line: String| {
                 crate::activity::problem(Some(&game), crate::activity::Severity::Error, &line, "");
                 let _ = tx.send(Msg::Line(line));
@@ -740,7 +765,10 @@ impl App {
                         .auto_fix_io
                         .as_ref()
                         .is_none_or(|job| job.path != **path)
-                    && self.auto_fix_for(path).is_none()
+                    && self
+                        .auto_fix
+                        .as_ref()
+                        .is_none_or(|active| active.path != **path)
             })
             .cloned()
             .collect();

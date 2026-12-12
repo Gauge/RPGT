@@ -288,9 +288,7 @@ impl App {
         action: Action,
         already_in_language: bool,
     ) -> Option<String> {
-        if matches!(action, Action::Continue | Action::ForgetSeen)
-            && (self.auto_fix_io.is_some() || self.auto_fix_end)
-        {
+        if matches!(action, Action::Continue | Action::ForgetSeen) && self.auto_fix_pending() {
             return Some(Self::auto_fix_wait_reason().into());
         }
         if matches!(
@@ -312,7 +310,7 @@ impl App {
                 if self
                     .auto_fix
                     .as_ref()
-                    .is_some_and(|state| state.session.game != *path)
+                    .is_some_and(|state| state.path != *path)
                 {
                     return Some(i18n::tr("game-wait-autofix-other-game"));
                 }

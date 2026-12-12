@@ -500,7 +500,7 @@ done
         })
     });
     assert!(app.playing_this());
-    wait(&mut app, &|app| app.auto_fix.is_some());
+    wait(&mut app, &|app| app.auto_fix_for(&game).is_some());
     // The game is recorded as running before its watch
     // starts, so Auto fix (on for a translated game) starts with the session
     // and keeps the play-events file for it.
@@ -508,7 +508,7 @@ done
     assert!(
         app.auto_fix
             .as_ref()
-            .is_some_and(|state| state.session.game == game),
+            .is_some_and(|state| state.path == game),
         "Auto fix must start when the monitored game launches"
     );
     assert!(events.is_file());
@@ -607,7 +607,9 @@ done
         app.copy_work.contains_key(&game),
         "the monitor closes on a thread, and Inject waits for it"
     );
-    wait(&mut app, &|app| app.running.is_empty() && !app.busy());
+    wait(&mut app, &|app| {
+        app.running.is_empty() && app.auto_fix.is_none() && !app.busy()
+    });
     assert!(app.watch.is_none() && !app.playing_this());
     assert!(app.auto_fix.is_none() && app.auto_fix_last.contains_key(&game));
     assert_eq!(

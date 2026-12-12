@@ -1104,15 +1104,14 @@ fn autofix_refills_past_slow_line_and_promotes_newly_seen_line() {
     use crate::provider::Profile;
     use std::sync::{Arc, Condvar, Mutex};
 
-    let dir = crate::platform::tests::TestDir::new();
-    let game_dir = dir.0.clone();
-    let nonce = dir
-        .0
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("autofix");
+    if !rpgt_test_support::test_home::in_isolated_home(
+        "pipeline::tests::autofix_refills_past_slow_line_and_promotes_newly_seen_line",
+    ) {
+        return;
+    }
+    let game_dir = crate::config::app_dir().join("fixture");
     let lines: Vec<String> = (0..10)
-        .map(|i| format!("冒険の記録その{i}を確認した。({nonce})"))
+        .map(|i| format!("冒険の記録その{i}を確認した。"))
         .collect();
     let slow_line = lines[0].clone();
     let fast_line = lines[1].clone();
@@ -2562,6 +2561,7 @@ fn bg_publisher_skips_unchanged_cache_reloads_and_respects_concurrent_edits() {
 }
 
 #[test]
+#[ignore = "measures wall-clock slot use, so it needs the machine to itself: the gates run it alone"]
 fn twenty_four_slot_story_run_keeps_ninety_percent_utilisation() {
     use crate::llm::backend::{
         Backend, BackendCaps, BackendRequest, BackendResponse, StructuredOutput,
@@ -2571,6 +2571,12 @@ fn twenty_four_slot_story_run_keeps_ninety_percent_utilisation() {
         atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
         Arc,
     };
+
+    if !rpgt_test_support::test_home::in_isolated_home(
+        "pipeline::tests::twenty_four_slot_story_run_keeps_ninety_percent_utilisation",
+    ) {
+        return;
+    }
 
     #[derive(Clone)]
     struct StorySlotBackend {

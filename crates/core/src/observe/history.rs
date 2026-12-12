@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct SessionSummary {
@@ -126,6 +126,7 @@ pub(super) struct CoverageSession {
     pub(super) feed: PathBuf,
     pub(super) summary: PathBuf,
     pub(super) queue: PathBuf,
+    pub(super) settled: Arc<Mutex<BTreeSet<String>>>,
     lease: Mutex<Option<ActiveSessionLease>>,
 }
 
@@ -150,6 +151,7 @@ impl CoverageSession {
                         feed,
                         summary: dir.join(format!("{base}.json")),
                         queue: crate::game_store::copy_path(&dir, crate::game_store::QUEUE_FILE),
+                        settled: Arc::default(),
                         lease: Mutex::new(Some(lease)),
                     });
                 }
@@ -181,7 +183,10 @@ impl CoverageSession {
         crate::config::atomic_write(&self.summary, &serde_json::to_vec(&summary)?)?;
         update_queue(&self.queue, |existing| {
             existing.retain(|key| !ledger.superseded_draws.contains(key));
-            existing.extend(queued);
+            // Check under the same queue lock Auto fix uses to prune. A
+            // writer that wins the lock first is pruned by Auto fix instead.
+            let settled = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+            existing.extend(queued.into_iter().filter(|key| !settled.contains(key)));
         })
     }
 }

@@ -306,10 +306,6 @@ pub(super) struct Batch<'a> {
 pub(super) struct Flush<'a> {
     /// The run checkpoint requires a flush even if there are no live answers.
     pub checkpoint: bool,
-    /// Flush the shared cache immediately whenever this batch produced live
-    /// answers (Auto fix). Coalesced live Translate checkpoints on the
-    /// background publisher's 10 s schedule instead.
-    pub immediate_live: bool,
     pub title: Option<&'a str>,
     pub scene_edits: &'a mut BTreeMap<String, SceneEdit>,
     pub publish_scene: bool,
@@ -493,9 +489,7 @@ impl Batch<'_> {
         if let Some(answered) = answered {
             answered(cache);
         }
-        let flush_cache = flush.checkpoint
-            || flush.title.is_some()
-            || (flush.immediate_live && !published.live_answers.is_empty());
+        let flush_cache = flush.checkpoint || flush.title.is_some();
         published.flushed_cache = flush_cache;
         if flush_cache && flush.publish_scene && !flush.scene_edits.is_empty() {
             published.translated += checkpoint(game, cache, flush.scene_edits, log)?;
@@ -508,12 +502,15 @@ impl Batch<'_> {
             }
         }
         // Only an answer that passed the checks and survived the flush is shown.
-        published.title = flush.title.and_then(|title| {
-            let entry = cache.get_with_meta(title)?;
-            (entry.0 != title && assess(Some(entry), title).0).then(|| entry.0.to_owned())
-        });
+        published.title = checked_title(cache, flush.title);
         Ok(published)
     }
+}
+
+pub(super) fn checked_title(cache: &TranslationCache, title: Option<&str>) -> Option<String> {
+    let title = title?;
+    let entry = cache.get_with_meta(title)?;
+    (entry.0 != title && assess(Some(entry), title).0).then(|| entry.0.to_owned())
 }
 
 pub(super) fn publish_scene_edits(
@@ -838,6 +835,24 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn reloading_identical_pending_answer_does_not_delete_it_at_checkpoint() {
+        let home = TestHome::new();
+        let path = home.path().join("cache.json");
+        let mut cache = TranslationCache::at(path.clone(), "Japanese", "English").unwrap();
+        cache.put("source", "saved answer");
+        cache.flush().unwrap();
+
+        let (answer, meta) = cache.get_with_meta("source").unwrap();
+        let (answer, meta) = (answer.to_owned(), meta.clone());
+        cache.put_with_meta("source", &answer, meta);
+        cache.reload_base(home.path()).unwrap();
+        cache.flush().unwrap();
+
+        let saved = TranslationCache::at(path, "Japanese", "English").unwrap();
+        assert_eq!(saved.get("source"), Some("saved answer"));
+    }
+
+    #[test]
     fn a_failed_main_cache_write_holds_back_scene_edits() {
         let home = TestHome::new();
         let game = Game {
@@ -939,7 +954,6 @@ mod tests {
             &mut cache,
             Flush {
                 checkpoint: true,
-                immediate_live: false,
                 title: None,
                 scene_edits: &mut BTreeMap::new(),
                 publish_scene: true,
@@ -1029,7 +1043,6 @@ mod tests {
             &mut cache,
             Flush {
                 checkpoint: false,
-                immediate_live: false,
                 title: None,
                 scene_edits: &mut pending,
                 publish_scene: true,

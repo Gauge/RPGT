@@ -331,7 +331,9 @@ pub(super) fn finish_run(
     if stopped || switching {
         // Stop must never lose an answer: flush before returning, whatever the
         // periodic schedule had planned.
-        translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+        if !scope.live() || ctl.live_copy.is_none() {
+            translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+        }
         editor_outcomes.publish(&g.path, src, tgt)?;
         finish_queue(cache, kept_names)?;
         if switching && done < order.len() {
@@ -396,7 +398,9 @@ pub(super) fn finish_run(
             None,
         );
     }
-    translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+    if !scope.live() || ctl.live_copy.is_none() {
+        translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+    }
     editor_outcomes.publish(&g.path, src, tgt)?;
     finish_queue(cache, kept_names)?;
     // The throughput the next run's estimate is built from, written once instead

@@ -9,6 +9,19 @@ bar).
 
 ## Unreleased
 
+## 5.1.1 — 2026-12-12
+
+RPGT 5.1.1 makes Auto fix much faster on RPG Maker games, keeps it running while the game covers the RPGT window, and fixes a crash in games whose plugins make some text read-only.
+
+Replaces the test build 5.1.1-rc.1.
+
+### Fixed
+- Auto fix is much faster on large RPG Maker games: answers are saved and shown in the background instead of rewriting the whole translation cache for every line, and a round no longer rereads the saved screen history (in a laptop benchmark with a simulated model, a 96-line round went from about 7 s to 1.4 s).
+- Auto fix keeps translating while the game covers the RPGT window. Before, finished rounds could wait until the window was visible again, and new lines on screen could keep cancelling rounds before any request was sent.
+- Files in the translated copy are closed before a rebuild or Inject can start after play, and Auto fix resumes by itself when a missing copy is rebuilt.
+- A game no longer stops with "Cannot set property … which has only a getter" when a translation arrives during play for text that one of the game's own plugins has made read-only. That text keeps its original wording until the next start.
+- After a play session with Auto fix, the game page no longer counts lines Auto fix already finished or skipped as queued.
+
 ## 5.1.0 — 2026-12-07
 
 RPGT 5.1 makes full use of the CPU while it translates. Translating, scanning, Inject, Play start and Auto fix now spread their work across all CPU cores and keep it off the path that sends requests to the model, so the model stays busy on long stories instead of waiting for files to be rebuilt. It also starts faster, downloads more safely, and has a corrected security policy.

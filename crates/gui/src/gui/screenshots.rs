@@ -968,7 +968,7 @@ fn stage(app: &mut App, scene: &str, keep: &mut Vec<Sender<Msg>>) {
                 _ => (3, 27, 2),
             };
             if matches!(scene, "autofix-translating" | "autofix-playing") {
-                app.auto_fix = Some(AutoFixState {
+                app.auto_fix_preview = Some(AutoFixState {
                     session: crate::autofix::Session::preview(path.clone(), queued, fixed, couldnt),
                 });
             }
@@ -1305,7 +1305,7 @@ fn stage_auto_fix_progress(app: &mut App, scene: &str, path: &Path) {
         }
         _ => return,
     };
-    app.auto_fix = Some(AutoFixState { session });
+    app.auto_fix_preview = Some(AutoFixState { session });
 }
 
 pub(super) fn translation_preview(playing: bool) -> pipeline::Snapshot {

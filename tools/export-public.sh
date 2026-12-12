@@ -115,6 +115,15 @@ if ((failed > 1)); then
     exit "$failed"
 fi
 
+# --- Source check -------------------------------------------------------------
+# rustfmt resolves every `mod` declaration, so this catches a module whose file
+# was excluded above (public CI would fail on the same check).
+if ! (cd "$dest" && cargo fmt --all --check >/dev/null 2>"$work/fmt"); then
+    printf '\nNOT publishable: the exported tree fails cargo fmt --check:\n' >&2
+    sed 's/^/    /' "$work/fmt" >&2
+    exit 1
+fi
+
 # --- Summary ---------------------------------------------------------------
 
 files=$(find "$dest" -type f | wc -l)

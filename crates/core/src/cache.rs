@@ -685,21 +685,13 @@ impl TranslationCache {
     pub(crate) fn reload_base(&mut self, game: &Path) -> Result<()> {
         let base = load_pair(&self.path, &self.source_lang, &self.target_lang)?;
         self.read_game_overrides(game)?;
-        let mut dropped = Vec::new();
         self.overlay
             .retain(|key, value| match (value, base.get(key)) {
-                (Some(local), Some(disk)) if disk == local || disk.rank() > local.rank() => {
-                    if disk.rank() > local.rank() {
-                        dropped.push(key.clone());
-                    }
-                    false
-                }
+                (Some(local), Some(disk)) if disk == local || disk.rank() > local.rank() => false,
                 (None, None) => false,
                 _ => true,
             });
-        for key in dropped {
-            self.dirty.remove(&key);
-        }
+        self.dirty.retain(|key, _| self.overlay.contains_key(key));
         self.base = base;
         Ok(())
     }

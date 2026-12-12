@@ -151,14 +151,14 @@ Parameters: `file` (absolute path; also checked on `Z:` under Proton), `name` (f
 
 Labels match whole source-script spans (longest first; word boundaries when scripts overlap) and never substitute inside an untranslated sentence.
 
-**Live reload:** Every 2.5 s the plugin checks file size, mtime, and inode. On change it reloads, reverts removed operations, applies new ones to loaded `$dataItems`, `$dataMap`, and other `$data*` objects (building new spliced arrays so running events stay safe), updates labels and drawn rows, and redraws active windows.
+**Live reload:** Every 0.5 s the plugin checks file size, mtime, and inode. On change it reloads, reverts removed operations in reverse application order, applies new ones to loaded `$dataItems`, `$dataMap`, and other `$data*` objects (replacing spliced event lists so running events keep their original lists), updates labels and drawn rows, and redraws active windows. Each edit checks its path and target before writing. The plugin skips accessors, read-only targets, frozen splice arrays, and stale originals, then continues with the other edits. A skipped edit is eligible again on a fresh data load, before the game's load hooks run. A matching drawn row can still translate the visible text during the current session.
 
 **Local log:** `rpgmrt-loadtime.jsonl` in the working copy holds no game text. Each row has `"v": 1` and a `kind`:
 - `loaded`: read/parse time, file and label counts (and `"mode": "draw_time"` in draw-time mode);
 - `timing`: per data file, plugin text file, and parameters (ms, applied/skipped counts);
-- `mismatch`: skipped operation due to `was` mismatch, carrying `file`, `at`, `op`, and `live: true` if live (`at` is `/<plugin><at>` for `param`, `/<row>/<col>` for `cell`);
+- `mismatch` records a skipped operation with `file`, `at`, `op`, and `why` (for example `accessor`, `readonly`, `hash`, or `blocked_undo`). Live operations also carry `live: true`. A parameter uses `/<plugin><at>` and a CSV cell uses `/<row>/<col>`. An unchanged skipped operation produces one mismatch row for the loaded object.
 - `live`: live reload counts (changed, skipped, labels changed);
-- `error`: read or parse failure.
+- `error` records read, parse, or runtime failures. Runtime rows identify the hook and use an `error_id` to deduplicate exceptions without logging their text.
 
 Mismatches also log once (cursor in `rpgmrt-loadtime.reported`) as `load-time-mismatch` in `diagnostics/play/<game>/issues.jsonl` and queue into `seen` on the next Translate.
 

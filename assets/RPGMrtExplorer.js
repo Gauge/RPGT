@@ -1136,7 +1136,8 @@
             // during a push, so the driver changes scenes after this frame.
             setTimeout(function () {
                 queued = false;
-                step();
+                try { step(); }
+                catch (e) { /* A diagnostics failure must not interrupt the game. */ }
             }, 0);
         }
         wrap(SceneManager, "updateScene", function (original, args) {
@@ -1202,11 +1203,13 @@
             });
         }
         var watchdog = setInterval(function () {
-            if (run.running()) {
-                run.checkRenderer();
-                run.heartbeat();
-            }
-            else clearInterval(watchdog);
+            try {
+                if (run.running()) {
+                    run.checkRenderer();
+                    run.heartbeat();
+                }
+                else clearInterval(watchdog);
+            } catch (e) { /* A diagnostics failure must not interrupt the game. */ }
         }, 1000);
     });
 }());

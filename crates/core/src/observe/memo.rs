@@ -9,10 +9,15 @@ use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const SIGHTING_ANCHOR_BYTES: usize = 64;
 
+#[cfg(test)]
+static PROCESS_SIGHTING_ROWS_DECODED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
 thread_local! {
     /// Snapshots decoded by [`SightingsMemo::read`] on this thread: tests
     /// check a second read with no new data decodes zero snapshots.
@@ -43,11 +48,9 @@ struct LedgerSightings {
 
 /// Play-session memo for [`drawn_sightings`].
 ///
-/// Auto fix calls `Scan::sources` on every batch. Re-reading the full monitor
-/// history took ~36 s per batch on a 759 MB / 114,000-snapshot history; this
-/// memo keeps each session file's `DrawRuns` state and byte offset so later
-/// batches decode only appended snapshots (and fall back to a full read if a
-/// file is truncated or replaced).
+/// Keeps each session file's `DrawRuns` state and byte offset so repeated
+/// history reads decode only appended snapshots. A truncated or replaced
+/// file is read from the beginning.
 #[derive(Default)]
 pub(crate) struct SightingsMemo {
     pair: Option<(String, String)>,
@@ -92,17 +95,13 @@ pub(super) fn matches_anchors(
 }
 
 impl SightingsMemo {
-    pub(crate) fn read(&mut self, game: &Game, src: &str, tgt: &str) -> Result<BTreeSet<String>> {
-        self.read_until_stop(game, src, tgt, None)
+    /// For isolated child tests that exercise more than one thread.
+    #[cfg(test)]
+    pub(crate) fn process_sighting_rows_decoded() -> u64 {
+        PROCESS_SIGHTING_ROWS_DECODED.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn read_until_stop(
-        &mut self,
-        game: &Game,
-        src: &str,
-        tgt: &str,
-        stop: Option<&AtomicBool>,
-    ) -> Result<BTreeSet<String>> {
+    pub(crate) fn read(&mut self, game: &Game, src: &str, tgt: &str) -> Result<BTreeSet<String>> {
         if self.pair.as_ref().is_none_or(|(s, t)| s != src || t != tgt) {
             self.sessions.clear();
             self.ledger = LedgerSightings::default();
@@ -114,25 +113,14 @@ impl SightingsMemo {
         self.sessions
             .retain(|path, _| present.contains(path.as_path()));
 
-        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
         for path in summary_paths {
-            if stopped() {
-                break;
-            }
             let summary = read_summary(&path)?;
             let mut state = self.sessions.remove(&path).unwrap_or_default();
-            Self::read_session(
-                &path.with_extension("jsonl"),
-                summary.bytes,
-                &mut state,
-                stop,
-            )?;
+            Self::read_session(&path.with_extension("jsonl"), summary.bytes, &mut state)?;
             self.sessions.insert(path, state);
         }
 
-        if !stopped() {
-            self.refresh_ledger(game, src, tgt)?;
-        }
+        self.refresh_ledger(game, src, tgt)?;
 
         let mut sources = BTreeSet::new();
         for state in self.sessions.values() {
@@ -152,12 +140,7 @@ impl SightingsMemo {
         Ok(sources)
     }
 
-    fn read_session(
-        feed: &Path,
-        limit: u64,
-        state: &mut SessionSightings,
-        stop: Option<&AtomicBool>,
-    ) -> Result<()> {
+    fn read_session(feed: &Path, limit: u64, state: &mut SessionSightings) -> Result<()> {
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
         let current_rev = crate::platform::file_revision(feed)?;
@@ -188,9 +171,6 @@ impl SightingsMemo {
             let mut rows = BufReader::new(Read::by_ref(&mut file).take(limit - started_at));
             let mut line = Vec::new();
             loop {
-                if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    break;
-                }
                 line.clear();
                 let length = rows.read_until(b'\n', &mut line)?;
                 if length == 0 {
@@ -200,7 +180,11 @@ impl SightingsMemo {
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 let text = text.strip_suffix('\n').unwrap_or(text);
                 let text = text.strip_suffix('\r').unwrap_or(text);
-                SIGHTING_ROWS_DECODED.with(|count| count.set(count.get() + 1));
+                #[cfg(test)]
+                {
+                    SIGHTING_ROWS_DECODED.with(|count| count.set(count.get() + 1));
+                    PROCESS_SIGHTING_ROWS_DECODED.fetch_add(1, Ordering::Relaxed);
+                }
                 let mut body = decode_snapshot(text.as_bytes())?;
                 for prefix in state.runs.normalize(&mut body) {
                     state.draws.remove(&prefix);

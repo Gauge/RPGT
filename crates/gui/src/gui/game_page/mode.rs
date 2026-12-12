@@ -36,10 +36,9 @@ impl App {
     /// Auto fix for this game and pair: a running session, or the seen list
     /// left on disk.
     pub(in crate::gui) fn auto_fix_view(&self, ui: &mut egui::Ui, pair: &PairKey) -> AutoFixView {
-        let now = std::time::Instant::now();
         if let Some(session) = self.auto_fix_for(&pair.path) {
-            let progress = session.progress(now);
-            let slot = if !session.has_lines() {
+            let progress = session.progress;
+            let slot = if !session.has_lines {
                 AutoFixSlot::Idle
             } else if session.stopped {
                 AutoFixSlot::Stopped
@@ -51,10 +50,10 @@ impl App {
                 .handed_done
                 .as_ref()
                 .filter(|(path, _)| *path == pair.path)
-                .map_or(0, |(_, done)| (*done).min(session.queue.handed().len()));
+                .map_or(0, |(_, done)| (*done).min(session.handed));
             return AutoFixView {
                 slot,
-                queued: session.queue.counts().queued - answered,
+                queued: session.queued - answered,
                 progress: Some(progress),
             };
         }
@@ -132,7 +131,9 @@ impl App {
         let unique_legacy = crate::library::unique_started_name(&entry.path, self.entries.iter());
         let translated_source = translated_source.map(str::to_owned);
         let (path, target, tx) = (entry.path.clone(), target.to_owned(), self.tx.clone());
+        let access = self.auto_fix_access.clone();
         let work = std::thread::spawn(move || {
+            let _access = access.job(Some(path.clone()), None);
             let Ok(game) = crate::detect::Game::detect(&path.to_string_lossy()) else {
                 return;
             };
@@ -221,7 +222,9 @@ impl App {
         let target = flow::target_language(&cfg);
         let path = entry.path.clone();
         let tx = self.tx.clone();
+        let access = self.auto_fix_access.clone();
         let work = std::thread::spawn(move || {
+            let _access = access.job(Some(path.clone()), None);
             let switched = crate::detect::Game::detect(&path.to_string_lossy()).and_then(|game| {
                 let copy = workdir::copy_path_for(&path, &target);
                 let source = flow::effective_source_language(&cfg, None, &game.path)?;
@@ -270,7 +273,9 @@ impl App {
         let copy = workdir::copy_path_for(&entry.path, &flow::target_language(&self.cfg_form()));
         let path = entry.path.clone();
         let tx = self.tx.clone();
+        let access = self.auto_fix_access.clone();
         let work = std::thread::spawn(move || {
+            let _access = access.job(Some(path.clone()), None);
             let changes = crate::detect::Game::detect(&path.to_string_lossy())
                 .and_then(|game| crate::game_mode::outside_changes(&game, &copy))
                 .map(|changes| changes.outside)

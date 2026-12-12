@@ -752,9 +752,14 @@ mod tests {
 
     #[test]
     fn play_issues_deduplicates_per_session_and_rotates_at_cap() {
-        let home = crate::runtime::tests::TestHome::new();
-        let game = home.path().join("orig");
-        let copy = home.path().join("copy");
+        if !rpgt_test_support::test_home::in_isolated_home(
+            "diagnostics::tests::play_issues_deduplicates_per_session_and_rotates_at_cap",
+        ) {
+            return;
+        }
+        let home = crate::config::app_dir();
+        let game = home.join("orig");
+        let copy = home.join("copy");
         for dir in [&game, &copy] {
             std::fs::create_dir_all(dir.join("data")).unwrap();
             std::fs::create_dir_all(dir.join("js/plugins")).unwrap();

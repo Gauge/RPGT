@@ -172,7 +172,7 @@ fn job_state(app: &App, step: &str) -> String {
 
 fn await_auto_fix(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    while app.auto_fix_io.is_some() {
+    while app.auto_fix_pending() {
         assert!(
             std::time::Instant::now() < deadline,
             "Auto fix worker timed out"

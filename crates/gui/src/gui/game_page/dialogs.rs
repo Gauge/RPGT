@@ -96,7 +96,7 @@ impl App {
             });
             return;
         }
-        if self.auto_fix_io.is_some() || self.auto_fix_end {
+        if self.auto_fix_pending() {
             available_ui(ui, Some(Self::auto_fix_wait_reason()), |ui| {
                 toggle(ui, &mut on, &toggle_label);
             });

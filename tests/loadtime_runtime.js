@@ -57,7 +57,7 @@ const mapOps = [
 function makeEngine(files, kind) {
     const g = {};
     class XMLHttpRequest {
-        open(method, url) { this._url = url; this.readyState = 1; this._json = null; }
+        open(method, url) { this._url = String(url); this.readyState = 1; this._json = null; }
         overrideMimeType() {}
         send() {
             this.readyState = 4;
@@ -162,7 +162,7 @@ for (const kind of ["MV", "MZ"]) {
     assert.equal(g.$dataItems[1].name, "ポーション", kind);
     assert.equal(g.$dataMap.events[1].pages[0].list.length, 6, kind);
     assert.deepEqual(log.filter((row) => row.kind === "mismatch"),
-        [{ kind: "mismatch", file: "data/Items.json", at: "/2/description", op: "set" }], kind);
+        [{ kind: "mismatch", file: "data/Items.json", at: "/2/description", op: "set", why: "hash" }], kind);
     const timing = log.filter((row) => row.kind === "timing").map((row) => [row.file, row.applied, row.skipped]);
     assert.deepEqual(timing, [["data/Items.json", 1, 1], ["data/Map001.json", 2, 0]], kind);
     // Unknown files load untouched.
@@ -184,6 +184,23 @@ for (const kind of ["MV", "MZ"]) {
     assert.deepEqual(JSON.parse(xhr.responseText), { description: "Original description" });
     assert.equal(xhr.response, xhr.responseText);
     delete dataFiles["data/Untranslated.json"];
+    const custom = new g.XMLHttpRequest();
+    const ownText = { configurable: true, enumerable: true, get: () => "custom text" };
+    const ownResponse = { configurable: true, writable: true, value: "custom response" };
+    Object.defineProperties(custom, { responseText: ownText, response: ownResponse });
+    const url = new URL("https://fixture.invalid/data/Items.json");
+    dataFiles[String(url)] = dataFiles["data/Items.json"];
+    custom.open("GET", url);
+    custom.send();
+    assert.equal(JSON.parse(custom.responseText)[1].description, "Restores health.");
+    assert.equal(JSON.parse(custom.response)[1].description, "Restores health.");
+    custom.open("GET", "data/Untranslated.json");
+    assert.equal(custom.responseText, "custom text");
+    assert.equal(custom.response, "custom response");
+    assert.equal(Object.getOwnPropertyDescriptor(custom, "responseText").get, ownText.get);
+    assert.equal(Object.getOwnPropertyDescriptor(custom, "responseText").enumerable, true);
+    assert.equal(Object.getOwnPropertyDescriptor(custom, "response").writable, true);
+    delete dataFiles[String(url)];
     const plain = new g.XMLHttpRequest();
     plain.open("GET", "data/Map001.json?x=1");
     plain.send();
@@ -468,7 +485,7 @@ const expectedCsv = "\ufeffid,\"はい\"\r\nmsg,\"A long sentence.\"\r\n";
     // Files without operations are untouched.
     assert.equal(fakeFs.readFileSync("/game/www/data/other.csv", "utf8"), "a,b");
     assert.deepEqual(log.filter((row) => row.kind === "mismatch" && row.file === "data/scene/lines.csv")[0],
-        { kind: "mismatch", file: "data/scene/lines.csv", at: "/0/1", op: "cell" });
+        { kind: "mismatch", file: "data/scene/lines.csv", at: "/0/1", op: "cell", why: "hash" });
     fakeFs.readFile("/game/www/data/scene/lines.csv", "utf8", (error, text) => {
         assert.equal(error, null);
         assert.equal(text, expectedCsv);

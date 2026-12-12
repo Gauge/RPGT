@@ -104,6 +104,21 @@ impl PlayIo {
         (events.unwrap_or_default(), self.places.try_iter().last())
     }
 
+    /// Consume any outstanding poll and read the remaining complete rows
+    /// once more after monitoring stops.
+    pub(super) fn read_final(&mut self, log: &mut dyn FnMut(&str)) -> Events {
+        let (mut events, place) = self.poll(log);
+        if let Ok(rows) = self.events.recv() {
+            events.extend(rows);
+        }
+        self.send(Request::Read);
+        if let Ok(rows) = self.events.recv() {
+            events.extend(rows);
+        }
+        self.reading = false;
+        (events, self.places.try_iter().last().or(place))
+    }
+
     pub(super) fn runtime_only(&self, sighting: &FixSighting) {
         if self.has_issues {
             self.send(Request::RuntimeOnly(Box::new(sighting.clone())));
@@ -134,6 +149,64 @@ impl Drop for PlayIo {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// Keep the mismatch reader with the session so even a slow file read
+/// releases the working copy before close is acknowledged.
+#[derive(Default)]
+pub(super) struct MismatchReader {
+    checked_at: Option<std::time::Instant>,
+    work: Option<JoinHandle<anyhow::Result<usize>>>,
+}
+
+impl MismatchReader {
+    pub(super) fn poll(
+        &mut self,
+        game: &Path,
+        copy: &Path,
+        now: std::time::Instant,
+        log: &mut dyn FnMut(&str),
+    ) {
+        if self.work.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.finish(log);
+        }
+        if self.work.is_none()
+            && self.checked_at.is_none_or(|at| {
+                now.saturating_duration_since(at) >= std::time::Duration::from_secs(5)
+            })
+        {
+            self.checked_at = Some(now);
+            let (game, copy) = (game.to_owned(), copy.to_owned());
+            match std::thread::Builder::new()
+                .name("issue log reader".into())
+                .spawn(move || {
+                    crate::engine::mvmz::translation_file::report_mismatches(&game, &copy)
+                }) {
+                Ok(work) => self.work = Some(work),
+                Err(error) => log(&format!(
+                    "Auto fix: could not start the issue log reader: {error}"
+                )),
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some(work) = self.work.take() {
+            match work.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => log(&format!(
+                    "Auto fix: could not write the issue log: {error:#}"
+                )),
+                Err(_) => log("Auto fix: the issue log reader stopped unexpectedly"),
+            }
+        }
+    }
+}
+
+impl Drop for MismatchReader {
+    fn drop(&mut self) {
+        self.finish(&mut |line| eprintln!("{line}"));
     }
 }
 

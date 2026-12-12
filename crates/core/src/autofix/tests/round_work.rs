@@ -2,7 +2,7 @@
 //! - Model check runs once per session, re-runs on model switch or failed round,
 //!   and request count log does not double-count preflight calls.
 //! - Load-time mode with a one-line-per-request profile publishes each answered
-//!   row once (no redundant second `write_live` in `autofix::publish`).
+//!   row exactly once and the final Auto fix pass makes no redundant live write.
 //! - `section_map` is computed once for 100 progress reads of the same scan.
 //! - A live round of 8 lines in a large synthetic game sends the exact same
 //!   requests (same prompts) with session memos + scoped cache planning as
@@ -340,11 +340,25 @@ fn load_time_publish_once_child() {
         "all 4 lines must be fixed: {result:?}\nlogs:\n{}",
         logs.join("\n")
     );
+    assert!((1..=4).contains(&(after - before)));
     assert_eq!(
-        after - before,
-        4,
-        "each of the 4 one-line sub-batches must publish once, with no redundant second publish in Fixes::run"
+        publish::final_live_writes(),
+        0,
+        "Fixes::run must make no live writes after the publisher wrote all rows"
     );
+    let mut place = crate::engine::mvmz::translation_file::Place::new(&game, "Japanese", "English");
+    place.copy = copy.clone();
+    let file = crate::engine::mvmz::translation_file::read(&place.existing().unwrap()).unwrap();
+    let rows = file["live"]["drawn"].as_array().unwrap();
+    for source in &lines[..4] {
+        let matching: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row["exact"].as_array())
+            .filter(|pair| pair[0].as_str() == Some(*source))
+            .collect();
+        assert_eq!(matching.len(), 1, "{source}");
+        assert_eq!(matching[0][1], translate_fixture(source));
+    }
 
     // A cached-only line (not sent to translate_set) is still published by Fixes::run.
     let before_cached = crate::engine::mvmz::translation_file::write_live_calls();
@@ -838,4 +852,90 @@ fn prewarm_scan_first_batch_child() {
         "warm first batch must not log a cold scan: {logs:?}"
     );
     assert_eq!(result.fixed.len(), 1);
+}
+
+#[test]
+fn existing_seen_backlog_drains_without_preemption() {
+    let now = Instant::now();
+    let mut queue = Queue::default();
+    queue.set_shape(Shape {
+        slots: 24,
+        lines: 1,
+        chars: 1600,
+    });
+    for n in 0..300 {
+        queue.offer(super::item(&format!("Seen {n}"), true), now);
+    }
+    for expected in [96, 96, 96, 12] {
+        assert!(queue.ready(Instant::now()));
+        assert_eq!(queue.take_batch().len(), expected);
+        assert!(!queue.should_preempt());
+        queue.finish(&BatchResult::default());
+    }
+    assert_eq!(queue.counts().queued, 0);
+}
+
+#[test]
+fn new_sighting_preempts_once_and_leads_the_next_batch() {
+    let now = Instant::now();
+    let mut queue = Queue::default();
+    queue.set_shape(Shape {
+        slots: 2,
+        lines: 1,
+        chars: 1600,
+    });
+    queue.offer(super::item("An earlier sighting", true), now);
+    queue.offer(super::item("A background line", false), now);
+    let batch = queue.take_batch();
+    assert!(!queue.should_preempt());
+    queue.offer(super::item("A new sighting", true), now);
+    assert!(queue.should_preempt());
+    assert!(!queue.should_preempt());
+    // Unstarted items, including older seen lines if the dispatcher
+    // reordered requests, must not push out the triggering line.
+    queue.finish(&BatchResult {
+        deferred: batch.into_iter().map(|item| item.text).collect(),
+        ..Default::default()
+    });
+    assert!(queue.ready(Instant::now()));
+    assert_eq!(queue.take_batch()[0].text, "A new sighting");
+    assert!(!queue.should_preempt());
+}
+
+#[test]
+fn continuous_sightings_do_not_keep_deferring_the_background() {
+    let now = Instant::now();
+    let mut queue = Queue::default();
+    queue.set_shape(Shape {
+        slots: 2,
+        lines: 1,
+        chars: 1600,
+    });
+    for n in 0..48 {
+        queue.offer(super::item(&format!("Area {n}"), false), now);
+    }
+    for n in 0..50 {
+        let batch = queue.take_batch();
+        assert!(!batch.is_empty());
+        queue.offer(super::item(&format!("Seen {n}"), true), now);
+        let preempt = queue.should_preempt();
+        assert!(!preempt || batch.iter().any(|item| !item.seen));
+        let deferred = if preempt {
+            // The dispatcher always sends the first wave before yielding.
+            batch.into_iter().skip(2).map(|item| item.text).collect()
+        } else {
+            Vec::new()
+        };
+        queue.finish(&BatchResult {
+            deferred,
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        queue.take_batch().len(),
+        1,
+        "only the last sighting remains"
+    );
+    queue.finish(&BatchResult::default());
+    assert_eq!(queue.counts().queued, 0);
 }

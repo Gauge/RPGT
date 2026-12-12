@@ -36,12 +36,12 @@ human references.
    dispatch looks ahead up to 64 batches for independent work whose reads
    conflict with neither active nor earlier undispatched batches. Results
    reach the cache and live table in scan order, even when a later request
-   finishes first. During play-while-translating Translate, a background
-   publisher handles coalesced live updates (at most once every 2 s, with
-   parallel per-file re-injection) and 10 s shared-cache checkpoints off the
-   dispatch thread so slow publishes never starve active slots; Stop, model
-   switch, guest handoff, the title flush and run end flush synchronously
-   before proceeding. A run reuses a bounded worker pool and a shared loopback
+   finishes first. During play, a background publisher handles live writes
+   with parallel per-file re-injection and checkpoints the shared cache every
+   10 s. Translate coalesces live updates on a 2 s interval. Auto fix publishes
+   whenever the publisher is idle, after checking shared-cache precedence.
+   Stop, model switch, guest handoff, the title flush and run end flush
+   synchronously before proceeding. A run reuses a bounded worker pool and a shared loopback
    HTTP agent for Self Host calls; batch splits and per-row retries share that
    pool up to the current dispatch width. Self Host starts at its hardware-sized
    slot count and steps down only on errors, memory pressure, or a lower

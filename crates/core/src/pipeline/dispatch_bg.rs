@@ -166,22 +166,36 @@ pub(super) struct BgPublishDone {
     pub logs: Vec<String>,
 }
 
-pub(super) fn run_bg_publisher(
+pub(super) fn committed_cache(
+    path: std::path::PathBuf,
+    (source, target): (&str, &str),
+    game: &std::path::Path,
+) -> anyhow::Result<TranslationCache> {
+    let mut cache = TranslationCache::at(path, source, target)?;
+    cache.read_game_overrides(game)?;
+    Ok(cache)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bg_publisher(
     live: publish::Live<'_>,
     cache_path: std::path::PathBuf,
     source_lang: String,
     target_lang: String,
+    fast_live: bool,
     rx: std::sync::mpsc::Receiver<BgPublishJob>,
     done_tx: std::sync::mpsc::Sender<BgPublishDone>,
+    wake_dispatch: impl Fn(),
 ) {
     // Keep parsed original data files for the duration of the run so repeated
     // live publishes never re-read or re-parse the same file from disk.
     let _snapshot = crate::engine::snapshot::enter_for_game(live.game);
-    let mut pub_cache = match TranslationCache::at(cache_path.clone(), &source_lang, &target_lang)
-        .and_then(|mut c| {
-            c.read_game_overrides(&live.game.path)?;
-            Ok(c)
-        }) {
+    let mut last_disk_rev = crate::cache::file_revision(&cache_path).ok().flatten();
+    let mut pub_cache = match committed_cache(
+        cache_path.clone(),
+        (&source_lang, &target_lang),
+        &live.game.path,
+    ) {
         Ok(cache) => cache,
         Err(error) => {
             if let Ok(job) = rx.recv() {
@@ -189,6 +203,7 @@ pub(super) fn run_bg_publisher(
                     result: Err(error),
                     logs: Vec::new(),
                 });
+                wake_dispatch();
                 if let Some(sync) = job.sync_done {
                     let _ = sync.send(());
                 }
@@ -196,7 +211,6 @@ pub(super) fn run_bg_publisher(
             return;
         }
     };
-    let mut last_disk_rev = crate::cache::file_revision(&cache_path).ok().flatten();
     let mut pending_scene_edits = BTreeMap::new();
     let mut pending_live: Vec<(String, String)> = Vec::new();
     while let Ok(job) = rx.recv() {
@@ -216,11 +230,15 @@ pub(super) fn run_bg_publisher(
                     &mut pending_scene_edits,
                     &mut log_line,
                 )?;
-                last_disk_rev = crate::cache::file_revision(&cache_path)?;
-            } else {
-                if job.flush_cache {
-                    pub_cache.flush()?;
+                if !fast_live {
                     last_disk_rev = crate::cache::file_revision(&cache_path)?;
+                }
+            } else {
+                if job.flush_cache && (!fast_live || pub_cache.has_dirty()) {
+                    pub_cache.flush()?;
+                    if !fast_live {
+                        last_disk_rev = crate::cache::file_revision(&cache_path)?;
+                    }
                 }
                 if job.flush_scene && !pending_scene_edits.is_empty() {
                     outcome.scene_translated += publish::publish_scene_edits(
@@ -233,7 +251,20 @@ pub(super) fn run_bg_publisher(
             }
             if job.flush_live && !pending_live.is_empty() {
                 let answers = std::mem::take(&mut pending_live);
-                if !job.flush_cache {
+                if fast_live {
+                    // Resolve the pending overlay against the current shared
+                    // cache before showing it. A checkpoint persists the same
+                    // mutations through the same precedence rule under lock.
+                    let revision = crate::cache::file_revision(&cache_path)?;
+                    if revision != last_disk_rev
+                        || revision.is_some_and(|revision| !revision.is_reliable())
+                    {
+                        pub_cache.reload_base(&live.game.path)?;
+                        // Record the revision sampled before loading so a
+                        // subsequent concurrent commit is still detected.
+                        last_disk_rev = revision;
+                    }
+                } else if !job.flush_cache {
                     publish::sync_disk_higher_rank(
                         &mut pub_cache,
                         &cache_path,
@@ -257,6 +288,7 @@ pub(super) fn run_bg_publisher(
             Ok(outcome)
         })();
         let _ = done_tx.send(BgPublishDone { result, logs });
+        wake_dispatch();
         if let Some(sync) = job.sync_done {
             let _ = sync.send(());
         }
@@ -271,9 +303,69 @@ pub(super) struct BgPublisher {
     pub staged_live: Vec<(String, String)>,
     pub last_live_publish: Option<Instant>,
     pub sync_first_live: bool,
+    pub fast_live: bool,
 }
 
 impl BgPublisher {
+    pub(super) fn receive_event<T>(
+        publisher: Option<&Self>,
+        replies: &std::sync::mpsc::Receiver<T>,
+        now: Instant,
+        last_checkpoint: Instant,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        if publisher.is_some_and(|bg| bg.fast_live && bg.in_flight == 0) {
+            replies.recv_timeout(
+                (last_checkpoint + CACHE_CHECKPOINT_INTERVAL).saturating_duration_since(now),
+            )
+        } else {
+            replies
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+        }
+    }
+
+    pub(super) fn spawn<'scope, 'env>(
+        threads: &'scope std::thread::Scope<'scope, 'env>,
+        live: publish::Live<'scope>,
+        cache: &TranslationCache,
+        fast_live: bool,
+        wake_dispatch: impl Fn() + Send + 'scope,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cache_path = cache.path.clone();
+        let source_lang = cache.source_lang.clone();
+        let target_lang = cache.target_lang.clone();
+        let sync_first_live =
+            !fast_live && !crate::engine::mvmz::translation_file::load_time(live.game, live.cfg);
+        threads.spawn(move || {
+            run_bg_publisher(
+                live,
+                cache_path,
+                source_lang,
+                target_lang,
+                fast_live,
+                rx,
+                done_tx,
+                || {
+                    if fast_live {
+                        wake_dispatch();
+                    }
+                },
+            );
+        });
+        Self {
+            tx,
+            done_rx,
+            in_flight: 0,
+            staged_cache: HashMap::new(),
+            staged_live: Vec::new(),
+            last_live_publish: None,
+            sync_first_live,
+            fast_live,
+        }
+    }
+
     pub(super) fn stage(
         &mut self,
         cache: &TranslationCache,
@@ -328,15 +420,17 @@ impl BgPublisher {
         translated: &mut usize,
         log: &mut dyn FnMut(&str),
     ) -> anyhow::Result<()> {
+        let mut result = Ok(());
         while self.in_flight > 0 {
             let done = self
                 .done_rx
                 .recv()
                 .map_err(|_| anyhow::anyhow!("background live publisher exited unexpectedly"))?;
             self.in_flight -= 1;
-            self.apply_done(done, stats, translated, log)?;
+            let completed = self.apply_done(done, stats, translated, log);
+            result = result.and(completed);
         }
-        Ok(())
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,9 +454,10 @@ impl BgPublisher {
                 && !scene_edits.is_empty()
                 && done.saturating_sub(*scene_checkpoint_done) >= 3);
         let live_due = !self.staged_live.is_empty()
-            && self
-                .last_live_publish
-                .is_none_or(|last| now.saturating_duration_since(last) >= LIVE_PUBLISH_INTERVAL);
+            && (self.fast_live
+                || self.last_live_publish.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= LIVE_PUBLISH_INTERVAL
+                }));
         if !(cache_due || scene_due || live_due) || self.in_flight > 0 {
             return Ok(());
         }
@@ -424,7 +519,7 @@ impl BgPublisher {
         translated: &mut usize,
         log: &mut dyn FnMut(&str),
     ) -> anyhow::Result<()> {
-        self.poll_done(stats, translated, log)?;
+        let prior = self.poll_done(stats, translated, log);
         let cache_entries: Vec<_> = self
             .staged_cache
             .drain()
@@ -449,6 +544,6 @@ impl BgPublisher {
         *scene_checkpoint_done = done;
         self.last_live_publish = Some(now);
         let _ = sync_rx.recv();
-        self.wait_all(stats, translated, log)
+        prior.and(self.wait_all(stats, translated, log))
     }
 }

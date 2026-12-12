@@ -273,21 +273,23 @@
         }
 
         window.addEventListener("error", function (event) {
-            var target = event.target;
-            if (target && target !== window && (target.src || target.href)) {
-                // The engine's plugin loader marks its scripts with _url and
-                // reports their failure itself. Another script a plugin adds
-                // is optional to the game: code that needed it fails visibly.
-                var optional = target.tagName === "SCRIPT" && !target._url;
-                record(optional ? "resource-optional" : "resource",
-                    optional ? "Optional script failed to load" : "Browser resource failed to load",
-                    target.src || target.href);
-            } else {
-                errorKind(event.error, "Uncaught script error", event.filename);
-            }
+            inspect(function () {
+                var target = event.target;
+                if (target && target !== window && (target.src || target.href)) {
+                    // The engine's plugin loader marks its scripts with _url and
+                    // reports their failure itself. Another script a plugin adds
+                    // is optional to the game: code that needed it fails visibly.
+                    var optional = target.tagName === "SCRIPT" && !target._url;
+                    record(optional ? "resource-optional" : "resource",
+                        optional ? "Optional script failed to load" : "Browser resource failed to load",
+                        target.src || target.href);
+                } else {
+                    errorKind(event.error, "Uncaught script error", event.filename);
+                }
+            });
         }, true);
         window.addEventListener("unhandledrejection", function (event) {
-            errorKind(event.reason, "Unhandled promise rejection");
+            inspect(function () { errorKind(event.reason, "Unhandled promise rejection"); });
         });
 
         observe(SceneManager, "catchException", function (error) {

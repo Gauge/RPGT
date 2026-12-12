@@ -64,22 +64,26 @@ var RPGMrtLoadTime = (function () {
 
     // ---- The `was` hash (src/engine/mvmz/loadtime.rs: was_hash) ----
 
-    function canonical(value) {
+    function canonical(value, drawOnly) {
         if (value === null || value === undefined) { return "null"; }
         if (typeof value === "boolean") { return value ? "true" : "false"; }
         if (typeof value === "number") { return value === 0 ? "0" : String(value); }
         if (typeof value === "string") { return "\"" + value.replace(/["\\]/g, "\\$&") + "\""; }
-        if (Array.isArray(value)) { return "[" + value.map(canonical).join(",") + "]"; }
+        if (Array.isArray(value)) {
+            var list = drawOnly ? value : listOfData(value);
+            return "[" + list.map(function (item) { return canonical(item, drawOnly); }).join(",") + "]";
+        }
         var keys = Object.keys(value).sort();
         return "{" + keys.map(function (key) {
-            return canonical(key) + ":" + canonical(value[key]);
+            var item = drawOnly ? value[key] : dataProperty(value, key).value;
+            return canonical(key) + ":" + canonical(item, drawOnly);
         }).join(",") + "}";
     }
 
     function hex(n) { return ("0000000" + (n >>> 0).toString(16)).slice(-8); }
 
-    function wasHash(value) {
-        var text = canonical(value);
+    function wasHash(value, drawOnly) {
+        var text = canonical(value, drawOnly);
         var fnv = 0x811c9dc5, djb = 5381;
         for (var i = 0; i < text.length; i++) {
             var unit = text.charCodeAt(i);
@@ -99,81 +103,140 @@ var RPGMrtLoadTime = (function () {
         });
     }
 
-    function resolve(root, path) {
-        var parent = null, key = null, current = root;
-        for (var i = 0; i < path.length; i++) {
-            if (current === null || typeof current !== "object") { return null; }
-            var segment = path[i];
-            if (Array.isArray(current)) {
-                if (!/^(0|[1-9][0-9]*)$/.test(segment)) { return null; }
-                segment = Number(segment);
-                if (segment >= current.length) { return null; }
-            } else if (!Object.prototype.hasOwnProperty.call(current, segment)) {
-                return null;
-            }
-            parent = current;
-            key = segment;
-            current = current[segment];
-        }
-        return { parent: parent, key: key, value: current };
+    var MISSING = {}, ACCESSOR = {}, READONLY = {};
+
+    function dataProperty(object, key) {
+        var descriptor = Object.getOwnPropertyDescriptor(object, key);
+        if (!descriptor) { throw MISSING; }
+        if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) { throw ACCESSOR; }
+        return descriptor;
     }
 
+    function listOfData(array) {
+        var length = dataProperty(array, "length").value;
+        var list = new Array(length);
+        for (var i = 0; i < length; i++) {
+            var descriptor = Object.getOwnPropertyDescriptor(array, i);
+            if (descriptor) {
+                if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) { throw ACCESSOR; }
+                list[i] = descriptor.value;
+            } else if (i in array) { throw ACCESSOR; }
+        }
+        return list;
+    }
+
+    function requireWritable(object, descriptor) {
+        if (!object || !descriptor.writable || Object.isFrozen(object)) { throw READONLY; }
+    }
+
+    function resolve(root, path) {
+        var parent = null, key = null, descriptor = null, current = root;
+        for (var i = 0; i < path.length; i++) {
+            if (current === null || typeof current !== "object") { throw MISSING; }
+            key = path[i];
+            if (Array.isArray(current) && !/^(0|[1-9][0-9]*)$/.test(key)) { throw MISSING; }
+            parent = current;
+            descriptor = dataProperty(parent, key);
+            current = descriptor.value;
+        }
+        return { parent: parent, key: key, descriptor: descriptor, value: current };
+    }
+
+    // A JSON value detached from live objects, without using their getters,
+    // array methods, or toJSON.
     function copyOf(value) {
-        return (value !== null && typeof value === "object") ? JSON.parse(JSON.stringify(value)) : value;
+        if (value === null || typeof value !== "object") { return value; }
+        if (Array.isArray(value)) { return listOfData(value).map(copyOf); }
+        var out = {};
+        Object.keys(value).forEach(function (key) {
+            Object.defineProperty(out, key, { value: copyOf(dataProperty(value, key).value),
+                                              writable: true, enumerable: true, configurable: true });
+        });
+        return out;
+    }
+
+    function skipReason(error) {
+        if (error === MISSING) { return "missing"; }
+        if (error === ACCESSOR) { return "accessor"; }
+        if (error === READONLY) { return "readonly"; }
+        return "exception";
+    }
+
+    // Preserve array identity at initial load and for root arrays. Validate
+    // every affected index before changing any of them.
+    function commitSplice(array, next, start) {
+        var length = dataProperty(array, "length");
+        if (length.value !== next.length) { requireWritable(array, length); }
+        var changes = [];
+        for (var i = start; i < Math.max(length.value, next.length); i++) {
+            var before = Object.getOwnPropertyDescriptor(array, i);
+            var after = Object.getOwnPropertyDescriptor(next, i);
+            if (before && after && Object.is(before.value, after.value)) { continue; }
+            if (before && !before.writable ||
+                before && !after && !before.configurable ||
+                !before && after && !Object.isExtensible(array)) { throw READONLY; }
+            if (before || after) { changes.push({ index: i, before: before, after: after }); }
+        }
+        changes.forEach(function (change) {
+            if (!change.after) { delete array[change.index]; }
+            else if (change.before) { array[change.index] = change.after.value; }
+            else Object.defineProperty(array, change.index, change.after);
+        });
+        if (length.value !== next.length) { array.length = next.length; }
     }
 
     /**
-     * Apply one operation. With `undo`, what it replaced is recorded there so
-     * a later version of the file can take it back. With `replace`, a splice
-     * builds a new list and puts it in place of the old one, so an event
-     * already running keeps the list it started with.
+     * Apply one operation or take it back. Live nested splices replace the
+     * list so a running event keeps the list it started with.
      */
-    function applyOne(root, op, undo, replace) {
-        var path = parsePointer(op.at);
-        var found = path && resolve(root, path);
-        if (found && op.op === "set" && found.parent !== null &&
-            wasHash(found.value) === op.was) {
-            if (undo) { undo.push({ op: op, value: copyOf(found.value) }); }
-            found.parent[found.key] = copyOf(op.to);
-            return true;
+    function editOne(root, op, undo, record, initial) {
+        try {
+            var path = parsePointer(op.at);
+            if (!path) { return "missing"; }
+            var found = resolve(root, path);
+            var value = found.value, answer, previous, inPlace = false;
+            if (op.op === "set") {
+                requireWritable(found.parent, found.descriptor);
+                if (!Object.prototype.hasOwnProperty.call(op, "to")) { return "invalid"; }
+                if (wasHash(value) !== (record ? wasHash(op.to) : op.was)) { return "hash"; }
+                answer = copyOf(record ? record.value : op.to);
+                if (undo) { previous = { op: op, value: copyOf(value) }; }
+            } else if (op.op === "splice" && Array.isArray(value)) {
+                if (!Array.isArray(op.insert)) { return "invalid"; }
+                if (Object.isFrozen(value)) { return "readonly"; }
+                inPlace = initial || !found.parent;
+                if (!inPlace) { requireWritable(found.parent, found.descriptor); }
+                answer = listOfData(value);
+                var remove = record ? op.insert.length : op.remove;
+                if (!Number.isInteger(op.index) || op.index < 0 || !Number.isInteger(remove) ||
+                    remove < 0 || op.index + remove > answer.length) { return "invalid"; }
+                if (wasHash(answer) !== (record ? record.hash : op.was)) { return "hash"; }
+                var insert = copyOf(record ? record.removed : op.insert);
+                var removed = Array.prototype.splice.apply(answer, [op.index, remove].concat(insert));
+                if (record && wasHash(answer) !== op.was) { return "hash"; }
+                if (undo) { previous = { op: op, removed: copyOf(removed), hash: wasHash(answer) }; }
+            } else {
+                return "invalid";
+            }
+            if (inPlace) { commitSplice(value, answer, op.index); }
+            else { found.parent[found.key] = answer; }
+            if (undo) { undo.push(previous); }
+            return null;
+        } catch (error) {
+            return skipReason(error);
         }
-        if (found && op.op === "splice" && Array.isArray(found.value) &&
-            op.index + op.remove <= found.value.length &&
-            wasHash(found.value) === op.was) {
-            var list = (replace && found.parent !== null) ? found.value.slice() : found.value;
-            var removed = Array.prototype.splice.apply(list, [op.index, op.remove].concat(copyOf(op.insert)));
-            if (list !== found.value) { found.parent[found.key] = list; }
-            if (undo) { undo.push({ op: op, removed: copyOf(removed) }); }
-            return true;
-        }
-        return false;
     }
 
-    /** Take back an operation applied with `applyOne`, if its result is still there. */
-    function revertOne(root, record) {
-        var op = record.op;
-        var path = parsePointer(op.at);
-        var found = path && resolve(root, path);
-        if (!found) { return false; }
-        if (op.op === "set") {
-            if (found.parent === null || wasHash(found.value) !== wasHash(op.to)) { return false; }
-            found.parent[found.key] = copyOf(record.value);
-            return true;
-        }
-        if (!Array.isArray(found.value) || op.index + op.insert.length > found.value.length) { return false; }
-        var list = found.parent !== null ? found.value.slice() : found.value;
-        Array.prototype.splice.apply(list, [op.index, op.insert.length].concat(copyOf(record.removed)));
-        if (wasHash(list) !== op.was) { return false; }
-        if (list !== found.value) { found.parent[found.key] = list; }
-        return true;
-    }
-
-    /** Apply one file's operations; a changed original is skipped and reported. */
+    /** Apply a file, reporting each skipped operation independently. */
     function applyOps(root, ops, onSkip, undo) {
         var applied = 0, skipped = 0;
         for (var i = 0; i < ops.length; i++) {
-            if (applyOne(root, ops[i], undo, false)) { applied++; }
-            else { skipped++; if (onSkip) { onSkip(ops[i]); } }
+            var why = editOne(root, ops[i], undo, null, true);
+            if (why === null) { applied++; }
+            else {
+                skipped++;
+                if (onSkip) { try { onSkip(ops[i], why); } catch (e) { /* Diagnostics only. */ } }
+            }
         }
         return { applied: applied, skipped: skipped };
     }
@@ -345,7 +408,9 @@ var RPGMrtLoadTime = (function () {
     }
 
     function parseTranslation(raw) {
-        var parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+        var parsed;
+        try { parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw); }
+        catch (e) { throw new Error("invalid translation file JSON"); }
         if (!parsed || parsed.v !== FORMAT_VERSION || typeof parsed.files !== "object") {
             throw new Error("unsupported translation file version");
         }
@@ -410,15 +475,21 @@ var RPGMrtLoadTime = (function () {
 
     // ---- Live answers ----
 
-    /** The drawn rows of the live section that text fit has not been given yet. */
-    function newDrawnRows(translation, given) {
-        var rows = (translation.live && Array.isArray(translation.live.drawn)) ? translation.live.drawn : [];
-        var fresh = [];
-        rows.forEach(function (row) {
-            var key = JSON.stringify(row);
-            if (!given[key]) { given[key] = true; fresh.push(row); }
-        });
-        return fresh;
+    // Diagnostics identify a repeated exception without recording its text.
+    function errorReporter(log) {
+        var seen = new Set();
+        return function (where, error) {
+            try {
+                var message = typeof error === "string" ? error : "";
+                if (error && typeof error === "object") {
+                    var descriptor = Object.getOwnPropertyDescriptor(error, "message");
+                    if (descriptor && typeof descriptor.value === "string") { message = descriptor.value; }
+                }
+                if (seen.has(message)) { return; }
+                seen.add(message);
+                log({ kind: "error", message: where, error_id: wasHash(message) });
+            } catch (e) { /* Reporting must not interrupt the game. */ }
+        };
     }
 
     /**
@@ -428,42 +499,62 @@ var RPGMrtLoadTime = (function () {
      * loaded, and the windows on screen are redrawn. No reload is needed.
      */
     function watch(global, fs, file, installed, translation, log, every) {
-        var given = Object.create(null);
+        var given = new Set();
+        var report = installed.reportError || errorReporter(log);
         var stamp = null;
+        var current = translation, pending = true, redraw = false, forceRedraw = false;
         // MV's older NW.js has no mtimeMs; a rename also changes the inode.
         function stampOf(info) { return info.size + ":" + (info.mtime ? +info.mtime : 0) + ":" + info.ino; }
         try { stamp = stampOf(fs.statSync(file)); } catch (e) { stamp = null; }
-        function liveRows() { return global.__rpgmrtLiveRows; }
-        function deliver(next, force) {
-            var rows = newDrawnRows(next, given);
-            var hooks = liveRows();
-            if (hooks && rows.length) {
-                try { hooks.apply(rows); } catch (e) { log({ kind: "error", message: "drawn rows: " + String(e && e.message) }); }
-            }
-            if (hooks && (rows.length || force)) {
-                try { hooks.redraw(force); } catch (e) { /* A redraw must not stop the game. */ }
-            }
+        function deliver() {
+            if (!pending) { return; }
+            try {
+                var hooks = global.__rpgmrtLiveRows;
+                if (!hooks) { return; }
+                var rows = current.live && current.live.drawn;
+                var keys = new Set();
+                var fresh = Array.isArray(rows) ? rows.filter(function (row) {
+                    var key = JSON.stringify(row);
+                    if (given.has(key) || keys.has(key)) { return false; }
+                    keys.add(key);
+                    return true;
+                }) : [];
+                if (fresh.length) {
+                    hooks.apply(fresh);
+                    keys.forEach(function (key) { given.add(key); });
+                    redraw = true;
+                }
+                if (redraw || forceRedraw) {
+                    hooks.redraw(forceRedraw);
+                    redraw = false;
+                    forceRedraw = false;
+                }
+                pending = false;
+            } catch (e) { report("live delivery", e); }
         }
-        deliver(translation, false);
-        var failed = false;
+        deliver();
         function poll() {
-            var info;
-            try { info = fs.statSync(file); } catch (e) { return false; }
-            var now = stampOf(info);
-            if (now === stamp) { return false; }
-            stamp = now;
-            var next;
-            try { next = parseTranslation(readTranslationText(fs, file)); }
-            catch (e) {
-                if (!failed) { log({ kind: "error", message: "live: " + String(e && e.message) }); }
-                failed = true;
-                return false;
-            }
-            failed = false;
-            var changed = installed.update(next);
-            log({ kind: "live", ops: changed.ops, labels: changed.labels, skipped: changed.skipped });
-            deliver(next, changed.ops > 0 || changed.labels > 0);
-            return true;
+            try {
+                var info;
+                try { info = fs.statSync(file); }
+                catch (e) { if (e.code === "ENOENT") { return false; } throw e; }
+                var nextStamp = stampOf(info);
+                if (nextStamp === stamp) { deliver(); return false; }
+                stamp = nextStamp;
+                var next;
+                try { next = parseTranslation(readTranslationText(fs, file)); }
+                catch (e) {
+                    report(e.code === "RPGT_TRANSLATION_SIZE" ? e.message : "live file read or parse", e);
+                    return false;
+                }
+                var changed = installed.update(next);
+                current = next;
+                pending = true;
+                forceRedraw = forceRedraw || changed.ops > 0 || changed.labels > 0;
+                deliver();
+                log({ kind: "live", ops: changed.ops, labels: changed.labels, skipped: changed.skipped });
+                return true;
+            } catch (e) { report("live poll", e); return false; }
         }
         if (every && typeof setInterval === "function") { setInterval(poll, every); }
         return poll;
@@ -491,29 +582,39 @@ var RPGMrtLoadTime = (function () {
         }
         if (value === null || typeof value !== "object") { return FAIL; }
         var key = path[index];
-        if (Array.isArray(value)) {
-            if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= value.length) { return FAIL; }
-            key = Number(key);
-        } else if (!Object.prototype.hasOwnProperty.call(value, key)) {
-            return FAIL;
-        }
-        var result = setDeep(value[key], path, index + 1, op);
+        if (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)) { return FAIL; }
+        var descriptor = dataProperty(value, key);
+        var result = setDeep(descriptor.value, path, index + 1, op);
         if (result === FAIL) { return FAIL; }
-        value[key] = result;
+        // Objects are edited at their leaf. A containing JSON string does
+        // need replacing, but a containing object keeps its identity.
+        if (descriptor.value !== result) {
+            requireWritable(value, descriptor);
+            value[key] = result;
+        }
         return value;
     }
 
     /** Rewrite the parameters PluginManager stores, by plugin name (MV and MZ). */
     function applyParameters(manager, ops, onSkip) {
         var applied = 0, skipped = 0;
-        var store = manager && manager._parameters;
         for (var i = 0; i < ops.length; i++) {
-            var op = ops[i];
-            var params = (store && typeof op.plugin === "string") ? store[op.plugin.toLowerCase()] : null;
-            var path = parsePointer(op.at);
-            var done = op.op === "param" && params !== null && typeof params === "object" &&
-                path !== null && path.length > 0 && setDeep(params, path, 0, op) !== FAIL;
-            if (done) { applied++; } else { skipped++; if (onSkip) { onSkip(op); } }
+            var op = ops[i], why = "invalid";
+            try {
+                if (manager && op.op === "param" && typeof op.plugin === "string") {
+                    var store = manager._parameters;
+                    var params = store && store[op.plugin.toLowerCase()];
+                    var path = parsePointer(op.at);
+                    if (path && path.length && params && typeof params === "object") {
+                        why = setDeep(params, path, 0, op) === FAIL ? "hash" : null;
+                    }
+                }
+            } catch (e) { why = skipReason(e); }
+            if (why === null) { applied++; }
+            else {
+                skipped++;
+                if (onSkip) { try { onSkip(op, why); } catch (e) { /* Diagnostics only. */ } }
+            }
         }
         return { applied: applied, skipped: skipped };
     }
@@ -709,7 +810,8 @@ var RPGMrtLoadTime = (function () {
             var method = descriptor.value;
             if (key === "createTextState" && state.messageText) {
                 method = function (text) {
-                    arguments[0] = state.messageText(this, text);
+                    try { arguments[0] = state.messageText(this, text); }
+                    catch (e) { state.reportError("message label swap", e); }
                     return descriptor.value.apply(this, arguments);
                 };
             }
@@ -755,7 +857,11 @@ var RPGMrtLoadTime = (function () {
             inDataManager: 0, drawing: 0, context: displayContext(global)
         };
         var swapper = makeSwapper(state.labelText, ranges || []);
-        state.labelSwap = function (text) { return swapper(text); };
+        state.reportError = errorReporter(log);
+        state.labelSwap = function (text) {
+            try { return swapper(text); }
+            catch (e) { state.reportError("label swap", e); return text; }
+        };
         state.swap = state.labelSwap;
         // The data objects the game holds, with what each applied operation
         // replaced, so a newer translation file can be applied to them.
@@ -795,9 +901,9 @@ var RPGMrtLoadTime = (function () {
         }
 
         function skipper(key) {
-            return function (op) {
+            return function (op, why) {
                 var at = op.op === "cell" ? "/" + op.row + "/" + op.col : op.at;
-                log({ kind: "mismatch", file: key, at: at, op: op.op });
+                log({ kind: "mismatch", file: key, at: at, op: op.op, why: why || "hash" });
             };
         }
 
@@ -811,12 +917,16 @@ var RPGMrtLoadTime = (function () {
                         if (/^data\/Map\d+\.json$/i.test(name)) { delete loaded[name]; }
                     });
                 }
-                loaded[key] = { root: object, applied: [] };
+                loaded[key] = { root: object, applied: [], skipped: new Set() };
             }
             if (!ops || !ops.length || object === null || typeof object !== "object") { return object; }
             var started = now();
-            timing(key, started, ops.length,
-                   applyOps(object, ops, skipper(key), keep ? loaded[key].applied : null));
+            var entry = keep ? loaded[key] : null;
+            var skip = skipper(key);
+            timing(key, started, ops.length, applyOps(object, ops, function (op, why) {
+                if (entry) { entry.skipped.add(JSON.stringify(op)); }
+                skip(op, why);
+            }, entry && entry.applied));
             return object;
         };
 
@@ -826,11 +936,20 @@ var RPGMrtLoadTime = (function () {
          * the drawn rows to text fit. Returns what changed.
          */
         state.update = function (next) {
-            var previousLabels = state.labelText;
-            files = next.files || {};
-            live = next.live || {};
-            index();
             var changed = { ops: 0, labels: 0, skipped: 0 };
+            try { update(next, changed); }
+            catch (e) { state.reportError("live update", e); }
+            return changed;
+        };
+
+        function update(next, changed) {
+            var previousLabels = state.labelText;
+            var nextFiles = next.files || {};
+            var nextLive = next.live || {};
+            var nextLabels = labelTextOf(next);
+            files = nextFiles;
+            live = nextLive;
+            index();
             if (state.display) {
                 changed.ops = state.display.refresh();
             }
@@ -838,39 +957,60 @@ var RPGMrtLoadTime = (function () {
                 var entry = loaded[key];
                 var wanted = opsFor(key) || [];
                 var wantedText = wanted.map(function (op) { return JSON.stringify(op); });
-                var keep = [], drop = [];
-                entry.applied.forEach(function (record) {
-                    (wantedText.indexOf(JSON.stringify(record.op)) >= 0 ? keep : drop).push(record);
-                });
-                var held = keep.map(function (record) { return JSON.stringify(record.op); });
-                for (var i = drop.length - 1; i >= 0; i--) {
-                    if (revertOne(entry.root, drop[i])) { changed.ops++; }
-                    else {
-                        keep.push(drop[i]);
-                        held.push(JSON.stringify(drop[i].op));
-                        log({ kind: "mismatch", file: key, at: drop[i].op.at, op: drop[i].op.op, live: true });
-                    }
+                var wantedKeys = new Set(wantedText);
+                var held = new Set(), blocked = [];
+                function mismatch(op, why) {
+                    try { log({ kind: "mismatch", file: key, at: op && op.at, op: op && op.op,
+                                live: true, why: why }); }
+                    catch (e) { state.reportError("live mismatch log", e); }
                 }
-                entry.applied = keep;
-                wanted.forEach(function (op, n) {
-                    if (held.indexOf(wantedText[n]) >= 0) { return; }
-                    if (applyOne(entry.root, op, entry.applied, true)) { changed.ops++; }
-                    else {
-                        changed.skipped++;
-                        log({ kind: "mismatch", file: key, at: op.at, op: op.op, live: true });
+                var keep = [];
+                for (var i = entry.applied.length - 1; i >= 0; i--) {
+                    var record = entry.applied[i];
+                    var signature = JSON.stringify(record.op);
+                    if (wantedKeys.has(signature)) {
+                        held.add(signature);
+                        keep.push(record);
+                        continue;
                     }
+                    if (!record.blocked) {
+                        var why = editOne(entry.root, record.op, null, record);
+                        if (!why) { changed.ops++; continue; }
+                        record.blocked = why;
+                        mismatch(record.op, why);
+                    }
+                    blocked.push(record.op.at);
+                    changed.skipped++;
+                    keep.push(record);
+                }
+                entry.applied = keep.reverse();
+                var skipped = new Set();
+                wanted.forEach(function (op, n) {
+                    var signature = wantedText[n];
+                    if (held.has(signature)) { return; }
+                    if (!entry.skipped.has(signature) && !skipped.has(signature)) {
+                        var at = op && op.at;
+                        var overlaps = typeof at === "string" && blocked.some(function (path) {
+                            return at === path || at.indexOf(path + "/") === 0 || path.indexOf(at + "/") === 0;
+                        });
+                        var why = overlaps ? "blocked_undo" : editOne(entry.root, op, entry.applied);
+                        if (!why) { changed.ops++; held.add(signature); return; }
+                        mismatch(op, why);
+                    }
+                    skipped.add(signature);
+                    changed.skipped++;
                 });
+                entry.skipped = skipped;
             });
-            state.labelText = labelTextOf(next);
-            var keys = Object.keys(state.labelText);
+            var keys = Object.keys(nextLabels);
             if (keys.length !== Object.keys(previousLabels).length ||
-                keys.some(function (key) { return previousLabels[key] !== state.labelText[key]; })) {
+                keys.some(function (key) { return previousLabels[key] !== nextLabels[key]; })) {
+                swapper = makeSwapper(nextLabels, ranges || []);
+                state.labelText = nextLabels;
                 changed.labels = 1;
-                swapper = makeSwapper(state.labelText, ranges || []);
                 if (state.display) { state.display.refresh(); }
             }
-            return changed;
-        };
+        }
 
         /** The translation file's key for a path or URL under a data folder. */
         state.fileKey = function (url) {
@@ -928,7 +1068,9 @@ var RPGMrtLoadTime = (function () {
     function dataKey(url) {
         if (typeof url !== "string") { return null; }
         var match = /(?:^|[\/\\])data[\/\\]([^\/\\?#]+\.json)(?:[?#].*)?$/i.exec(url);
-        return match ? "data/" + decodeURIComponent(match[1]) : null;
+        if (!match) { return null; }
+        try { return "data/" + decodeURIComponent(match[1]); }
+        catch (e) { return null; }
     }
 
     function toBuffer(bytes, like) {
@@ -947,7 +1089,7 @@ var RPGMrtLoadTime = (function () {
                 if (typeof data === "string") { return state.patchString(key, data); }
                 if (isBytes(data)) { return toBuffer(state.patchBytes(key, data), data); }
             } catch (e) {
-                state.log({ kind: "error", message: String(e && e.message) });
+                state.reportError("file translation", e);
             }
             return data;
         }
@@ -1000,16 +1142,21 @@ var RPGMrtLoadTime = (function () {
             var resetResponse = new WeakMap();
             var open = proto.open;
             proto.open = function (method, url) {
-                var reset = resetResponse.get(this);
+                try { patchRequest(this, url); }
+                catch (e) { state.reportError("XHR setup", e); }
+                return open.apply(this, arguments);
+            };
+            function patchRequest(xhr, url) {
+                var reset = resetResponse.get(xhr);
                 if (reset) {
                     reset();
-                    resetResponse.delete(this);
+                    resetResponse.delete(xhr);
                 }
                 var key = state.fileKey(String(url));
                 var text = key !== null && state.isText(key);
                 if (key && !text && state.inDataManager) { key = null; }
                 if (key && state.hasOps(key) && textGetter) {
-                    var xhr = this, cached = null, cachedBytes = null, patchedJson = false;
+                    var cached = null, cachedBytes = null, patchedJson = false;
                     var patched = function () {
                         if (cached === null) {
                             var body = textGetter.call(xhr);
@@ -1041,44 +1188,52 @@ var RPGMrtLoadTime = (function () {
                         return raw;
                     };
                     var getters = { responseText: patched, response: response };
+                    var names = Object.keys(getters);
                     var previous = {};
-                    Object.keys(getters).forEach(function (name) {
-                        previous[name] = Object.getOwnPropertyDescriptor(xhr, name);
-                        Object.defineProperty(xhr, name, { configurable: true, get: getters[name] });
-                    });
+                    if (!names.every(function (name) {
+                        var descriptor = previous[name] = Object.getOwnPropertyDescriptor(xhr, name);
+                        return descriptor ? descriptor.configurable : Object.isExtensible(xhr);
+                    })) { return; }
                     // open() also starts a new request on a reused XHR.
                     // Remove only the previous request's own translation hooks.
                     resetResponse.set(xhr, function () {
-                        Object.keys(getters).forEach(function (name) {
+                        names.forEach(function (name) {
                             var descriptor = Object.getOwnPropertyDescriptor(xhr, name);
                             if (!descriptor || descriptor.get !== getters[name]) { return; }
+                            if (!descriptor.configurable) { return; }
                             if (previous[name]) { Object.defineProperty(xhr, name, previous[name]); }
                             else { delete xhr[name]; }
                         });
                     });
+                    names.forEach(function (name) {
+                        Object.defineProperty(xhr, name, { configurable: true, get: getters[name] });
+                    });
                 }
-                return open.apply(this, arguments);
-            };
+            }
         }
         if (typeof global.fetch === "function" && typeof global.Response === "function" &&
             !global.fetch.__rpgmrtLoadTime) {
             var fetch = global.fetch;
             global.fetch = function (input) {
-                var url = typeof input === "string" ? input : (input && input.url);
-                var key = state.fileKey(String(url));
+                var key = null;
+                try {
+                    var url = typeof input === "string" ? input : input && input.url;
+                    key = state.fileKey(String(url));
+                } catch (e) { state.reportError("fetch URL", e); }
                 var request = fetch.apply(this, arguments);
                 if (!key) { return request; }
                 return request.then(function (response) {
-                    if (!response.ok) { return response; }
-                    var init = { status: response.status, statusText: response.statusText,
-                                 headers: response.headers };
-                    var body = state.isText(key) ?
-                        response.clone().arrayBuffer().then(function (buffer) {
-                            return state.patchBytes(key, new Uint8Array(buffer));
-                        }) :
-                        response.clone().text().then(function (text) { return state.patchString(key, text); });
-                    return body.then(function (patched) { return new global.Response(patched, init); })
-                        .catch(function () { return response; });
+                    return Promise.resolve().then(function () {
+                        if (!response.ok) { return response; }
+                        var init = { status: response.status, statusText: response.statusText,
+                                     headers: response.headers };
+                        var body = state.isText(key) ?
+                            response.clone().arrayBuffer().then(function (buffer) {
+                                return state.patchBytes(key, new Uint8Array(buffer));
+                            }) :
+                            response.clone().text().then(function (text) { return state.patchString(key, text); });
+                        return body.then(function (patched) { return new global.Response(patched, init); });
+                    }).catch(function (e) { state.reportError("fetch translation", e); return response; });
                 });
             };
             global.fetch.__rpgmrtLoadTime = true;
@@ -1097,11 +1252,15 @@ var RPGMrtLoadTime = (function () {
             // A single character is a glyph drawn on its own (a message
             // typed out): labels only, as in load-time mode.
             state.swap = function (text) {
-                return swapLabels(typeof text === "string" && text.length > 1 ? state.display.display(text) : text);
+                try {
+                    return swapLabels(typeof text === "string" && text.length > 1 ? state.display.display(text) : text);
+                } catch (e) { state.reportError("label swap", e); return text; }
             };
             state.exact = function (text) {
-                var answer = state.display.exact(text);
-                return answer !== null ? answer : text;
+                try {
+                    var answer = state.display.exact(text);
+                    return answer !== null ? answer : text;
+                } catch (e) { state.reportError("exact label swap", e); return text; }
             };
             state.late = function () {
                 state.late = function () {};
@@ -1116,9 +1275,9 @@ var RPGMrtLoadTime = (function () {
         var params = (translation.files || {})["js/plugins.js"];
         if (params && params.length) {
             var started = now();
-            var result = applyParameters(global.PluginManager, params, function (op) {
+            var result = applyParameters(global.PluginManager, params, function (op, why) {
                 var plugin = String(op.plugin).replace(/~/g, "~0").replace(/\//g, "~1");
-                log({ kind: "mismatch", file: "js/plugins.js", at: "/" + plugin + op.at, op: op.op });
+                log({ kind: "mismatch", file: "js/plugins.js", at: "/" + plugin + op.at, op: op.op, why: why });
             });
             log({ kind: "timing", file: "js/plugins.js", ms: Math.round((now() - started) * 1000) / 1000,
                   ops: params.length, applied: result.applied, skipped: result.skipped });
@@ -1165,21 +1324,30 @@ var RPGMrtLoadTime = (function () {
         }
         var onLoad = DM.onLoad;
         DM.onLoad = function (object) {
-            var src = null;
-            if (current && global[current.name] === object) {
-                src = current.src;
-                delete pending[current.name];
-            } else {
-                for (var name in pending) {
-                    if (global[name] === object) { src = pending[name]; delete pending[name]; break; }
-                }
-            }
-            if (src !== null) {
-                try { state.patch("data/" + src, object, true); }
-                catch (e) { state.log({ kind: "error", message: String(e && e.message) }); }
-            }
+            try {
+                var src = pendingSource(global, pending, current, object);
+                if (src !== null) { state.patch("data/" + src, object, true); }
+            } catch (e) { state.reportError("data load", e); }
             return onLoad.apply(this, arguments);
         };
+    }
+
+    function pendingSource(global, pending, current, object) {
+        function matches(name) {
+            return global[name] === object;
+        }
+        if (current && matches(current.name)) {
+            delete pending[current.name];
+            return current.src;
+        }
+        for (var name in pending) {
+            if (matches(name)) {
+                var src = pending[name];
+                delete pending[name];
+                return src;
+            }
+        }
+        return null;
     }
 
     // ---- Labels at draw time ----
@@ -1188,11 +1356,13 @@ var RPGMrtLoadTime = (function () {
         var profile = state.profile;
         var has = Object.prototype.hasOwnProperty;
         function timed(fn) {
-            return function () {
-                if (!profile.on) { return fn.apply(this, arguments); }
-                var started = now();
-                try { return fn.apply(this, arguments); }
-                finally { profile.ms += now() - started; profile.calls++; }
+            return function (text) {
+                try {
+                    if (!profile.on) { return fn.apply(this, arguments); }
+                    var started = now();
+                    try { return fn.apply(this, arguments); }
+                    finally { profile.ms += now() - started; profile.calls++; }
+                } catch (e) { state.reportError("label draw", e); return text; }
             };
         }
         var swap = timed(state.swap);
@@ -1260,16 +1430,23 @@ var RPGMrtLoadTime = (function () {
         if (TextClass && TextClass.prototype && typeof TextClass.prototype.updateText === "function") {
             var updateText = TextClass.prototype.updateText;
             TextClass.prototype.updateText = function () {
-                var original = this._text;
-                var drawn = typeof original === "string" ? swap(original) : original;
+                var original, drawn, replaced = false;
+                try {
+                    original = this._text;
+                    drawn = typeof original === "string" ? swap(original) : original;
+                    if (drawn !== original) { this._text = drawn; replaced = true; }
+                } catch (e) { state.reportError("PIXI label swap", e); }
                 state.drawing++;
                 context.depth++;
-                if (drawn !== original) { this._text = drawn; }
                 try { return updateText.apply(this, arguments); }
                 finally {
                     state.drawing--;
                     context.depth--;
-                    if (drawn !== original) { this._text = original; }
+                    if (replaced) {
+                        try {
+                            this._text = original;
+                        } catch (e) { state.reportError("PIXI label restore", e); }
+                    }
                 }
             };
         }
@@ -1296,9 +1473,11 @@ var RPGMrtLoadTime = (function () {
             var updateTitle = Scene_Boot.prototype.updateDocumentTitle;
             Scene_Boot.prototype.updateDocumentTitle = function () {
                 var result = updateTitle.apply(this, arguments);
-                if (typeof document !== "undefined" && document.title) {
-                    document.title = state.swap(document.title);
-                }
+                try {
+                    if (typeof document !== "undefined" && document.title) {
+                        document.title = state.swap(document.title);
+                    }
+                } catch (e) { state.reportError("document label swap", e); }
                 return result;
             };
         }
@@ -1322,6 +1501,26 @@ var RPGMrtLoadTime = (function () {
         }).join("/") : "";
     }
 
+    // Draw-only lookup uses the values the game exposes for rendering.
+    function readDrawPath(root, path) {
+        var parent = null, key = null, current = root;
+        for (var i = 0; i < path.length; i++) {
+            if (current === null || typeof current !== "object") { return null; }
+            var segment = path[i];
+            if (Array.isArray(current)) {
+                if (!/^(0|[1-9][0-9]*)$/.test(segment)) { return null; }
+                segment = Number(segment);
+                if (segment >= current.length) { return null; }
+            } else if (!Object.prototype.hasOwnProperty.call(current, segment)) {
+                return null;
+            }
+            parent = current;
+            key = segment;
+            current = current[segment];
+        }
+        return { parent: parent, key: key, value: current };
+    }
+
     function isCommandList(value) {
         var first = Array.isArray(value) && value.length ? value[0] : null;
         return first !== null && typeof first === "object" && typeof first.code === "number" &&
@@ -1331,12 +1530,12 @@ var RPGMrtLoadTime = (function () {
     /** The event command list an operation falls in: its path, or null. */
     function listPathOf(root, path, op) {
         if (op.op === "splice") {
-            var whole = resolve(root, path);
+            var whole = readDrawPath(root, path);
             return whole && isCommandList(whole.value) ? path : null;
         }
         for (var k = path.length - 2; k >= 1; k--) {
             if (!/^(0|[1-9][0-9]*)$/.test(path[k])) { continue; }
-            var found = resolve(root, path.slice(0, k));
+            var found = readDrawPath(root, path.slice(0, k));
             if (found && isCommandList(found.value)) { return path.slice(0, k); }
         }
         return null;
@@ -1497,11 +1696,11 @@ var RPGMrtLoadTime = (function () {
             changeRows(rows, 1);
         }
 
-        function skipped(key, at, op) {
+        function skipped(key, at, op, why) {
             var id = key + "\u0000" + at;
             if (reported[id]) { return; }
             reported[id] = true;
-            log({ kind: "mismatch", file: key, at: at, op: op });
+            log({ kind: "mismatch", file: key, at: at, op: op, why: why || "hash" });
         }
 
         function placeOf(list, index) {
@@ -1559,13 +1758,17 @@ var RPGMrtLoadTime = (function () {
             var ops = state.opsFor(key) || [];
             var out = [], groups = [], byList = Object.create(null);
             ops.forEach(function (op) {
+                try { pairOp(op); }
+                catch (e) { skipped(key, op && op.at, op && op.op, skipReason(e)); }
+            });
+            function pairOp(op) {
                 if (op.op !== "set" && op.op !== "splice") { return; }
                 var path = parsePointer(op.at);
                 if (!path) { skipped(key, op.at, op.op); return; }
                 var listPath = listPathOf(root, path, op);
                 if (!listPath) {
-                    var found = resolve(root, path);
-                    if (found && op.op === "set" && wasHash(found.value) === op.was) {
+                    var found = readDrawPath(root, path);
+                    if (found && op.op === "set" && wasHash(found.value, true) === op.was) {
                         var where = key + ":" + op.at;
                         var before = out.length;
                         pairValues(found.value, op.to, where, out);
@@ -1580,17 +1783,21 @@ var RPGMrtLoadTime = (function () {
                 var listKey = pointerOf(listPath);
                 if (!byList[listKey]) { byList[listKey] = { path: listPath, ops: [] }; groups.push(byList[listKey]); }
                 byList[listKey].ops.push({ op: op, rest: path.slice(listPath.length) });
-            });
+            }
             groups.forEach(function (group) {
-                var list = resolve(root, group.path).value;
-                var holder = { l: copyOf(list) };
-                group.ops.forEach(function (item) {
-                    var op = item.op;
-                    var relative = { op: op.op, at: pointerOf(["l"].concat(item.rest)), was: op.was, to: op.to,
-                                     index: op.index, remove: op.remove, insert: op.insert };
-                    if (!applyOne(holder, relative, null, false)) { skipped(key, op.at, op.op); }
-                });
-                pairCommands(list, holder.l, key, pointerOf(group.path), out, live);
+                try {
+                    var list = readDrawPath(root, group.path).value;
+                    var holder = { l: JSON.parse(JSON.stringify(list)) };
+                    group.ops.forEach(function (item) {
+                        var op = item.op;
+                        var relative = { op: op.op, at: pointerOf(["l"].concat(item.rest)), was: op.was, to: op.to,
+                                         index: op.index, remove: op.remove, insert: op.insert };
+                        if (editOne(holder, relative)) { skipped(key, op.at, op.op); }
+                    });
+                    pairCommands(list, holder.l, key, pointerOf(group.path), out, live);
+                } catch (e) {
+                    group.ops.forEach(function (item) { skipped(key, item.op.at, item.op.op, skipReason(e)); });
+                }
             });
             return out;
         }
@@ -1605,21 +1812,26 @@ var RPGMrtLoadTime = (function () {
         }
 
         function pairParameters() {
-            var ops = state.opsFor("js/plugins.js") || [];
-            var store = global.PluginManager && global.PluginManager._parameters;
+            var key = "js/plugins.js";
+            var ops = state.opsFor(key) || [];
             var out = [];
             ops.forEach(function (op) {
-                var params = (store && typeof op.plugin === "string") ? store[op.plugin.toLowerCase()] : null;
-                var path = parsePointer(op.at);
-                var value = (params && path && path.length) ? deepValue(params, path, 0) : FAIL;
-                var plugin = String(op.plugin).replace(/~/g, "~0").replace(/\//g, "~1");
-                if (value !== FAIL && wasHash(value) === op.was) {
-                    pairValues(value, op.to, "js/plugins.js:/" + plugin + op.at, out);
-                } else {
-                    skipped("js/plugins.js", "/" + plugin + op.at, op.op);
-                }
+                var at;
+                try {
+                    var plugin = op.plugin.replace(/~/g, "~0").replace(/\//g, "~1");
+                    at = "/" + plugin + op.at;
+                    var store = global.PluginManager && global.PluginManager._parameters;
+                    var params = store && store[op.plugin.toLowerCase()];
+                    var path = parsePointer(op.at);
+                    var value = path && path.length ? deepValue(params, path, 0) : FAIL;
+                    if (value !== FAIL && wasHash(value, true) === op.was) {
+                        pairValues(value, op.to, key + ":" + at, out);
+                    } else {
+                        skipped(key, at, op.op);
+                    }
+                } catch (e) { skipped(key, at, op && op.op, skipReason(e)); }
             });
-            setRows("js/plugins.js", out);
+            setRows(key, out);
         }
 
         function unquote(cell) {
@@ -1661,6 +1873,15 @@ var RPGMrtLoadTime = (function () {
         }
 
         function step() {
+            try { scanNext(); }
+            catch (e) { state.reportError("draw-time background pairing", e); }
+            if (filling) {
+                try { schedule(step); }
+                catch (e) { filling = false; state.reportError("draw-time scheduling", e); }
+            }
+        }
+
+        function scanNext() {
             var key = queue.shift();
             if (key === undefined) {
                 filling = false;
@@ -1670,13 +1891,10 @@ var RPGMrtLoadTime = (function () {
             if (!loaded[key] && read) {
                 var raw = read(key, null);
                 if (typeof raw === "string") {
-                    try {
-                        var object = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-                        if (!loaded[key]) { setRows(key, pairData(key, object, false)); }
-                    } catch (e) { log({ kind: "error", message: "draw-time: " + key + ": " + String(e && e.message) }); }
+                    var object = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+                    if (!loaded[key]) { setRows(key, pairData(key, object, false)); }
                 }
             }
-            schedule(step);
         }
 
         /** Originals with different answers by location, once each, without their text. */
@@ -1906,7 +2124,11 @@ var RPGMrtLoadTime = (function () {
         }
 
         return {
-            start: start, fill: fill, refresh: refresh, loadedData: loadedData,
+            start: start, fill: fill, loadedData: loadedData,
+            refresh: function () {
+                try { return refresh(); }
+                catch (e) { state.reportError("display refresh", e); return 0; }
+            },
             display: display, exact: exact, message: message, choices: choices,
             stats: function () {
                 var bytes = 0, entries = 0;
@@ -1948,19 +2170,12 @@ var RPGMrtLoadTime = (function () {
         var onLoad = DM.onLoad;
         DM.onLoad = function (object) {
             var src = null;
-            if (current && global[current.name] === object) {
-                src = current.src;
-                delete pending[current.name];
-            } else {
-                for (var name in pending) {
-                    if (global[name] === object) { src = pending[name]; delete pending[name]; break; }
-                }
-            }
+            try { src = pendingSource(global, pending, current, object); }
+            catch (e) { state.reportError("display data source", e); }
             var result = onLoad.apply(this, arguments);
-            if (src !== null) {
-                try { state.display.loadedData("data/" + src, object); }
-                catch (e) { state.log({ kind: "error", message: String(e && e.message) }); }
-            }
+            try {
+                if (src !== null) { state.display.loadedData("data/" + src, object); }
+            } catch (e) { state.reportError("display data load", e); }
             return result;
         };
     }
@@ -2037,12 +2252,15 @@ var RPGMrtLoadTime = (function () {
                 var method = proto[key];
                 if (typeof method !== "function") { return; }
                 proto[key] = function (index) {
-                    var message = global.$gameMessage;
-                    var raw = message && message._choices;
-                    if (!Array.isArray(raw) || !raw.length) { return method.apply(this, arguments); }
                     var previous = choice;
-                    choice = { win: this, raw: raw, shown: display.choices(raw, located(CHOICES)),
-                               index: drawing ? index : -1, next: 0 };
+                    try {
+                        var message = global.$gameMessage;
+                        var raw = message && message._choices;
+                        if (Array.isArray(raw) && raw.length) {
+                            choice = { win: this, raw: raw, shown: display.choices(raw, located(CHOICES)),
+                                       index: drawing ? index : -1, next: 0 };
+                        }
+                    } catch (e) { state.reportError("choice label swap", e); }
                     try { return method.apply(this, arguments); }
                     finally { choice = previous; }
                 };

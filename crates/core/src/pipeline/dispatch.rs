@@ -2,7 +2,7 @@
 //! priority promotion, resource checks, and ordered or live publication.
 
 use super::dispatch_bg::{
-    run_bg_publisher, BgPublisher, DispatchProfile, CACHE_CHECKPOINT_INTERVAL,
+    committed_cache, BgPublisher, DispatchProfile, CACHE_CHECKPOINT_INTERVAL,
 };
 use super::{
     editor_outcomes, plan, progress, publish, request, scene, verify, BatchDependencies,
@@ -166,11 +166,8 @@ pub(super) fn run_batches(
     // rows reach the game as soon as each batch is checked; normal Translate
     // publishes strictly in scan order (docs/harness.md Decision 1).
     let publish_immediately = scope.live() || live.is_some();
-    // In Translate with a live copy, move both live publishing (coalesced per
-    // LIVE_PUBLISH_INTERVAL) and 10 s cache checkpoints off the dispatch thread
-    // so slow re-injection never starves the model slots. Auto fix runs short
-    // rounds and keeps per-batch immediate publish.
-    let coalesce_live = !scope.live() && live.is_some();
+    // Live writes and shared-cache checkpoints run alongside the model.
+    let coalesce_live = live.is_some();
     let mut last_checkpoint = ctl.now();
     let mut scene_checkpoint_done = 0;
     let mut scene_edits = BTreeMap::new();
@@ -187,6 +184,7 @@ pub(super) fn run_batches(
     llm.set_work_pool(Some(std::sync::Arc::clone(&pool)));
     enum WorkerEvent {
         HttpDone(usize),
+        LivePublished,
         BatchDone(
             usize,
             Box<std::thread::Result<(Llm, verify::VerifiedBatch, f64)>>,
@@ -200,29 +198,13 @@ pub(super) fn run_batches(
             }
         }
         let _shutdown = ShutdownGuard(&pool);
-        let mut bg_publisher = if let Some(live) = live.filter(|_| coalesce_live) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let cache_path = cache.path.clone();
-            let source_lang = cache.source_lang.clone();
-            let target_lang = cache.target_lang.clone();
-            let sync_first_live = !crate::engine::mvmz::translation_file::load_time(g, cfg);
-            threads.spawn(move || {
-                run_bg_publisher(live, cache_path, source_lang, target_lang, rx, done_tx);
-            });
-            Some(BgPublisher {
-                tx,
-                done_rx,
-                in_flight: 0,
-                staged_cache: HashMap::new(),
-                staged_live: Vec::new(),
-                last_live_publish: None,
-                sync_first_live,
-            })
-        } else {
-            None
-        };
         let (finished, replies) = std::sync::mpsc::channel();
+        let mut bg_publisher = live.map(|live| {
+            let finished = finished.clone();
+            BgPublisher::spawn(threads, live, cache, scope.live(), move || {
+                let _ = finished.send(WorkerEvent::LivePublished);
+            })
+        });
         for _ in 0..pool_threads {
             let pool = std::sync::Arc::clone(&pool);
             let pending_jobs = &pending_jobs;
@@ -393,8 +375,7 @@ pub(super) fn run_batches(
                 cache,
                 publish::Flush {
                     checkpoint,
-                    immediate_live: scope.live(),
-                    title: title_flush,
+                    title: title_flush.filter(|_| !scope.live() || !coalesce_live),
                     scene_edits,
                     publish_scene,
                 },
@@ -427,9 +408,13 @@ pub(super) fn run_batches(
                         translated,
                         log,
                     )?;
+                    if scope.live() {
+                        *cache = committed_cache(cache.path.clone(), (src, tgt), &g.path)?;
+                        if let Some(title) = publish::checked_title(cache, title_flush) {
+                            ctl.set_title(&title);
+                        }
+                    }
                 }
-            } else if let Some(live) = &live {
-                live.batch(cache, &outcome.live_answers, &mut stats.live_published, log)?;
             }
             *translated += outcome.translated;
             *re_asked += outcome.re_asked;
@@ -456,7 +441,33 @@ pub(super) fn run_batches(
             Ok(())
         };
 
-        while done < batches.len() {
+        let mut first_wave_sent = false;
+        let dispatch_result = 'dispatch: loop {
+            // Route errors through the same synchronous flush as Stop.
+            macro_rules! dispatch_try {
+                ($result:expr) => {
+                    match $result {
+                        Ok(value) => value,
+                        Err(error) => break 'dispatch Err(error),
+                    }
+                };
+            }
+            if done >= batches.len() {
+                break Ok(());
+            }
+            if let Some(bg) = bg_publisher.as_mut().filter(|bg| bg.fast_live) {
+                dispatch_try!(bg.maybe_dispatch(
+                    ctl.now(),
+                    done,
+                    batches.len(),
+                    &mut last_checkpoint,
+                    &mut scene_checkpoint_done,
+                    &mut scene_edits,
+                    stats,
+                    &mut translated,
+                    log,
+                ));
+            }
             if !stopped && ctl.cancelled() {
                 stopped = true;
                 switching = false;
@@ -466,12 +477,14 @@ pub(super) fn run_batches(
                 log("  model switch requested - the batches in flight finished on this model");
             }
             let guests = ctl.guests.as_ref().filter(|guests| guests.waiting());
-            let preempted = scope.live() && ctl.preempted();
+            // Setup can be preempted on every round while play keeps producing
+            // new lines. Always give this round a wave before yielding.
+            let preempted = scope.live() && first_wave_sent && ctl.preempted();
             if !stopped && !switching && !preempted && undispatched > 0 {
                 if let Some(guests) = guests.filter(|_| active.is_empty()) {
                     // They may be waiting for lines that are done.
                     if let Some(bg) = bg_publisher.as_mut() {
-                        bg.flush_sync(
+                        dispatch_try!(bg.flush_sync(
                             ctl.now(),
                             done,
                             &mut last_checkpoint,
@@ -480,9 +493,10 @@ pub(super) fn run_batches(
                             stats,
                             &mut translated,
                             log,
-                        )?;
+                        ));
                     } else {
-                        translated += publish::checkpoint(g, cache, &mut scene_edits, log)?;
+                        translated +=
+                            dispatch_try!(publish::checkpoint(g, cache, &mut scene_edits, log));
                         last_checkpoint = ctl.now();
                         scene_checkpoint_done = done;
                     }
@@ -498,7 +512,7 @@ pub(super) fn run_batches(
                     if resource_check || force_resource_check || due {
                         if let Err(error) = llm.check_resources() {
                             if let Some(bg) = bg_publisher.as_mut() {
-                                bg.flush_sync(
+                                dispatch_try!(bg.flush_sync(
                                     ctl.now(),
                                     done,
                                     &mut last_checkpoint,
@@ -507,12 +521,14 @@ pub(super) fn run_batches(
                                     stats,
                                     &mut translated,
                                     log,
-                                )?;
+                                ));
                             } else {
-                                publish::checkpoint(g, cache, &mut scene_edits, log)?;
+                                dispatch_try!(publish::checkpoint(g, cache, &mut scene_edits, log));
                             }
-                            std::mem::take(&mut editor_outcomes).publish(&g.path, src, tgt)?;
-                            return Err(error);
+                            dispatch_try!(
+                                std::mem::take(&mut editor_outcomes).publish(&g.path, src, tgt)
+                            );
+                            break Err(error);
                         }
                         resource_check = false;
                         force_resource_check = false;
@@ -764,6 +780,7 @@ pub(super) fn run_batches(
                     } else {
                         active_http.min(width)
                     };
+                    first_wave_sent |= batches.len() - undispatched >= width;
                     if prof.enabled && current_in_flight < width && undispatched > 0 {
                         let empty = width - current_in_flight;
                         prof.refill_underfilled_calls += 1;
@@ -860,7 +877,7 @@ pub(super) fn run_batches(
                         .collect();
                     for idx in remaining_indices {
                         if let Some(result) = completed.remove(&idx) {
-                            publish_one(
+                            dispatch_try!(publish_one(
                                 idx,
                                 result,
                                 cache,
@@ -883,7 +900,7 @@ pub(super) fn run_batches(
                                 &mut published,
                                 &order,
                                 &mut next_publish,
-                            )?;
+                            ));
                         }
                     }
                 }
@@ -894,7 +911,7 @@ pub(super) fn run_batches(
                         }
                     }
                 }
-                break;
+                break Ok(());
             }
             let t_recv = prof.enabled.then(Instant::now);
             let recv_in_flight = if pipeline_verify_enabled {
@@ -907,9 +924,12 @@ pub(super) fn run_batches(
                 && !preempted
                 && undispatched > 0
                 && recv_in_flight < dispatch.width();
-            let first_reply = replies
-                .recv()
-                .expect("active worker must report its result");
+            let event = BgPublisher::receive_event(
+                bg_publisher.as_ref(),
+                &replies,
+                ctl.now(),
+                last_checkpoint,
+            );
             if let Some(t) = t_recv {
                 let dt = t.elapsed().as_nanos() as u64;
                 prof.recv_waits += 1;
@@ -919,6 +939,11 @@ pub(super) fn run_batches(
                     prof.ns_recv_wait_with_empty_slot += dt;
                 }
             }
+            let first_reply = match event {
+                Ok(event) => event,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => break Err(error.into()),
+            };
             let mut ready_replies = vec![first_reply];
             while let Ok(more) = replies.try_recv() {
                 ready_replies.push(more);
@@ -926,6 +951,7 @@ pub(super) fn run_batches(
             let mut batch_completed = false;
             for event in ready_replies {
                 let (index, result) = match event {
+                    WorkerEvent::LivePublished => continue,
                     WorkerEvent::HttpDone(index) => {
                         if let Some((_, _, http_done)) = active.get_mut(&index) {
                             if !*http_done {
@@ -982,7 +1008,7 @@ pub(super) fn run_batches(
 
                 let t_pub = prof.enabled.then(Instant::now);
                 if publish_immediately {
-                    publish_one(
+                    dispatch_try!(publish_one(
                         index,
                         result,
                         cache,
@@ -1005,7 +1031,7 @@ pub(super) fn run_batches(
                         &mut published,
                         &order,
                         &mut next_publish,
-                    )?;
+                    ));
                 } else {
                     completed.insert(index, result);
                     for &w in &dependencies[index].writes {
@@ -1024,7 +1050,7 @@ pub(super) fn run_batches(
                                 }
                             }
                         }
-                        publish_one(
+                        dispatch_try!(publish_one(
                             head,
                             ready,
                             cache,
@@ -1047,7 +1073,7 @@ pub(super) fn run_batches(
                             &mut published,
                             &order,
                             &mut next_publish,
-                        )?;
+                        ));
                     }
                 }
                 if let Some(t) = t_pub {
@@ -1078,7 +1104,7 @@ pub(super) fn run_batches(
             }
             if let Some(bg) = bg_publisher.as_mut() {
                 let t_bg = prof.enabled.then(Instant::now);
-                bg.maybe_dispatch(
+                dispatch_try!(bg.maybe_dispatch(
                     ctl.now(),
                     done,
                     batches.len(),
@@ -1088,7 +1114,7 @@ pub(super) fn run_batches(
                     stats,
                     &mut translated,
                     log,
-                )?;
+                ));
                 if let Some(t) = t_bg {
                     prof.ns_bg_dispatch += t.elapsed().as_nanos() as u64;
                 }
@@ -1117,7 +1143,7 @@ pub(super) fn run_batches(
                     prof.ns_sections_reply += t.elapsed().as_nanos() as u64;
                 }
             }
-        }
+        };
         {
             let speed = (processed != 0)
                 .then(|| processed as f64 / translating_since.elapsed().as_secs_f64());
@@ -1126,7 +1152,8 @@ pub(super) fn run_batches(
         }
         prof.sample_active(0, false);
         prof.report(log);
-        if let Some(bg) = bg_publisher.as_mut() {
+        let finishing_at = prof.enabled.then(Instant::now);
+        let flush_result = if let Some(bg) = bg_publisher.as_mut() {
             bg.flush_sync(
                 ctl.now(),
                 done,
@@ -1136,12 +1163,23 @@ pub(super) fn run_batches(
                 stats,
                 &mut translated,
                 log,
-            )?;
+            )
+        } else {
+            Ok(())
+        };
+        if let Some(at) = finishing_at {
+            log(&format!(
+                "DISPATCH_FINISH flush={:.1} ms",
+                at.elapsed().as_secs_f64() * 1000.0
+            ));
         }
-        Ok(())
+        dispatch_result.and(flush_result)
     });
     llm.set_work_pool(None);
     loop_result?;
+    if scope.live() && coalesce_live {
+        *cache = committed_cache(cache.path.clone(), (src, tgt), &g.path)?;
+    }
     Ok(DispatchOutcome {
         section_run,
         done,

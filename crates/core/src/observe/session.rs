@@ -206,16 +206,12 @@ pub struct Session {
     pub(super) stop: Arc<AtomicBool>,
     pub(super) listener: Option<Listener>,
     pub(super) tail: Option<std::thread::JoinHandle<Result<Measurement>>>,
-    pub(super) warm: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Session {
     pub fn finish(&mut self) -> Result<Measurement> {
         self.listener.take();
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(warm) = self.warm.take() {
-            let _ = warm.join();
-        }
         match self.tail.take() {
             Some(tail) => tail
                 .join()
@@ -233,9 +229,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(warm) = self.warm.take() {
-            let _ = warm.join();
-        }
     }
 }
 
@@ -250,20 +243,13 @@ pub fn start_session(
     mut log: impl FnMut(&str) + Send + 'static,
 ) -> Result<Session> {
     let mut collector = Collector::with_languages(dir.to_path_buf(), src, tgt)?;
-    let game = {
-        let setup = (|| {
-            let root = feed.parent().context("observer feed has no parent")?;
-            let source =
-                workdir::read_source(root)?.context("working copy has no source marker")?;
-            let game = Game::detect(&source.original.to_string_lossy())?;
-            collector.track_activity(&game, cfg, src, tgt)?;
-            Ok::<_, anyhow::Error>(game)
-        })();
-        match setup {
-            Ok(game) => game,
-            Err(error) => return Err(error.context("could not prepare coverage measurement")),
-        }
-    };
+    (|| {
+        let root = feed.parent().context("observer feed has no parent")?;
+        let source = workdir::read_source(root)?.context("working copy has no source marker")?;
+        let game = Game::detect(&source.original.to_string_lossy())?;
+        collector.track_activity(&game, cfg, src, tgt)
+    })()
+    .context("could not prepare coverage measurement")?;
     let collector = Arc::new(collector);
     collector.coverage_started();
     let listener = log_listener(&collector, port, &mut log);
@@ -271,26 +257,6 @@ pub fn start_session(
     let feed = feed.to_path_buf();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_tail = stop.clone();
-    // Warm the saved screen-monitor history in the background alongside model
-    // loading so the first Auto fix round finds it ready or waits only for
-    // what is left.
-    let warm = if crate::engine::mvmz::textfit::backstop_enabled(cfg) && !src.is_empty() {
-        collector.scan().and_then(|scan| {
-            let stop = stop.clone();
-            let src = src.to_owned();
-            let tgt = tgt.to_owned();
-            std::thread::Builder::new()
-                .name("sightings-warm".into())
-                .spawn(move || {
-                    // Safe to ignore: the first Auto fix round calls
-                    // drawn_sightings and logs any persistent error.
-                    let _ = scan.warm_drawn_sightings(&game, &src, &tgt, &stop);
-                })
-                .ok()
-        })
-    } else {
-        None
-    };
     let thread = std::thread::Builder::new()
         .name("observer-tail".into())
         .spawn(move || {
@@ -307,6 +273,5 @@ pub fn start_session(
         stop,
         listener,
         tail: Some(thread),
-        warm,
     })
 }

@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "anyhow",
  "boa_ast",
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-bench"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-core"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "rpgt-gui"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3842,14 +3842,14 @@ dependencies = [
 
 [[package]]
 name = "rpgt-test-support"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rpgt-unity"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "anyhow",
  "clrmeta",

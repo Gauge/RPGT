@@ -138,7 +138,8 @@ enum Msg {
     /// Inject's one-line game-page notice for a game, or none.
     TranslationNotice(PathBuf, Option<String>),
     TranslationReady(Box<flow::PendingInjection>),
-    AutoFix(Box<Result<crate::autofix::BatchResult, String>>),
+    AutoFixChanged,
+    AutoFixError(PathBuf, String),
     /// How many of the lines Auto fix handed to a running Translate it has
     /// answered.
     HandedDone(PathBuf, usize),
@@ -234,6 +235,7 @@ struct WatchState {
     key: PairKey,
 }
 
+#[cfg(any(debug_assertions, test))]
 struct AutoFixState {
     session: crate::autofix::Session,
 }
@@ -311,11 +313,15 @@ pub struct App {
     again: bool,
     watch: Option<WatchState>,
     /// The Auto fix session of the watched game.
-    auto_fix: Option<AutoFixState>,
+    auto_fix: Option<jobs::AutoFixLoop>,
+    auto_fix_access: std::sync::Arc<jobs::AutoFixAccess>,
+    #[cfg(test)]
+    auto_fix_hardware_probe: Option<jobs::AutoFixHardwareProbe>,
+    model_selection_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(any(debug_assertions, test))]
+    auto_fix_preview: Option<AutoFixState>,
     auto_fix_io: Option<jobs::AutoFixIo>,
-    auto_fix_end: bool,
     auto_fix_restart: Option<PathBuf>,
-    auto_fix_closed: Option<PathBuf>,
     pair_disk: Option<game_page::PairDisk>,
     pair_read: Option<Receiver<game_page::PairDisk>>,
     /// The last session's summary per game ("Last session").
@@ -325,10 +331,8 @@ pub struct App {
     /// Games whose Translate was stopped together with Auto fix: Continue
     /// starts both again.
     stopped_translate: std::collections::HashSet<PathBuf>,
-    /// The handed lines a running Translate has answered, and when that was
-    /// last counted (a count is out while the time is set and the count old).
+    /// The handed lines a running Translate has answered.
     handed_done: Option<(PathBuf, usize)>,
-    handed_check: Option<std::time::Instant>,
 
     /// The window geometry worth saving.
     window: window_state::Tracker,
@@ -459,17 +463,20 @@ impl Default for App {
             again: false,
             watch: None,
             auto_fix: None,
+            auto_fix_access: Default::default(),
+            #[cfg(test)]
+            auto_fix_hardware_probe: None,
+            model_selection_revision: Default::default(),
+            #[cfg(any(debug_assertions, test))]
+            auto_fix_preview: None,
             auto_fix_io: None,
-            auto_fix_end: false,
             auto_fix_restart: None,
-            auto_fix_closed: None,
             pair_disk: None,
             pair_read: None,
             auto_fix_last: Default::default(),
             confirm_forget: false,
             stopped_translate: Default::default(),
             handed_done: None,
-            handed_check: None,
             window: window_state::Tracker::default(),
             activity: activity_drawer::Drawer::default(),
             error: None,
@@ -688,7 +695,12 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.auto_fix_io.is_some()
+        self.auto_fix_pending()
+            || self
+                .auto_fix
+                .as_ref()
+                .and_then(jobs::AutoFixLoop::snapshot)
+                .is_some_and(|s| s.running)
             || self.job.is_some()
             || !self.game_jobs.is_empty()
             || !self.launch_jobs.is_empty()
@@ -727,6 +739,10 @@ impl App {
             self.auto_fix_io
                 .as_ref()
                 .is_some_and(|work| work.path == entry.path)
+                || self
+                    .auto_fix
+                    .as_ref()
+                    .is_some_and(|active| active.path == entry.path && self.auto_fix_pending())
         }) {
             return Some(Self::auto_fix_wait_reason());
         }
@@ -791,7 +807,15 @@ impl App {
         {
             return Some(JobKind::Translate);
         }
-        self.active_game_job().map(|job| job.kind).or(self.job)
+        self.active_game_job()
+            .map(|job| job.kind)
+            .or(self.job)
+            .or_else(|| {
+                self.selected_entry()
+                    .and_then(|entry| self.auto_fix_for(&entry.path))
+                    .is_some_and(|s| s.running)
+                    .then_some(JobKind::AutoFix)
+            })
     }
 
     fn visible_phase(&self) -> JobKind {

@@ -1043,7 +1043,10 @@
             translateDomRecords(domBackstop.takeRecords(), true);
         } catch (e) { /* DOM attribution must not interrupt the renderer. */ }
         if (previous.length) {
-            Promise.resolve().then(function() { translateDomRecords(previous, false); });
+            Promise.resolve().then(function() {
+                try { translateDomRecords(previous, false); }
+                catch (e) { /* A redraw diagnostic must not reject the game promise queue. */ }
+            });
         }
     }
 
@@ -1232,7 +1235,8 @@
         if (backstopTable && !domBackstop && typeof document !== "undefined" &&
             typeof MutationObserver !== "undefined") {
             domBackstop = new MutationObserver(function(records) {
-                translateDomRecords(records, false);
+                try { translateDomRecords(records, false); }
+                catch (e) { /* An unsupported DOM node must not interrupt the game. */ }
             });
             domBackstop.observe(document, { subtree: true, childList: true, characterData: true });
             if (document.body) { translateDom(document.body); }

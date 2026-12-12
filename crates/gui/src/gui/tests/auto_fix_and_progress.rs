@@ -13,7 +13,7 @@ fn an_auto_fix_session_ends_with_its_failed_lines_in_activity() {
             ..App::default()
         };
         let path = app.entries[0].path.clone();
-        app.auto_fix = Some(AutoFixState {
+        app.auto_fix_preview = Some(AutoFixState {
             session: crate::autofix::Session::preview(path.clone(), 0, 27, 2),
         });
         app.end_auto_fix();
@@ -33,6 +33,60 @@ fn an_auto_fix_session_ends_with_its_failed_lines_in_activity() {
         );
         assert_eq!(app.auto_fix_last[&path].couldnt.len(), 2);
     });
+}
+
+#[test]
+fn game_page_counts_only_unsettled_screen_keys_after_auto_fix_closes() {
+    use crate::autofix::{seen::SeenList, BatchResult, Session};
+    use crate::text::text_key;
+
+    let home = crate::test_home::TestHome::new();
+    let path = home.path().to_path_buf();
+    let mut row = entry("Synthetic queue", Status::NeedTranslate);
+    row.path = path.clone();
+    let mut app = App {
+        entries: vec![row],
+        selected: Some(0),
+        source: "Japanese".into(),
+        target: "English".into(),
+        ..App::default()
+    };
+    let pair = PairKey::new(path.clone(), "Japanese", "English");
+    let queue_path = SeenList::queue_path(&pair.path, &pair.source, &pair.target).unwrap();
+    std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+    let mut session = Session::preview(path.clone(), 4, 0, 0);
+    session.preview_state(true, false, (0, 0, 0), std::time::Duration::ZERO, &[]);
+    let batch = session.queue.take_batch();
+    assert_eq!(batch.len(), 4);
+    std::fs::write(
+        queue_path,
+        serde_json::json!({"v": 1, "pending": batch.iter().map(|item| text_key(&item.text)).collect::<Vec<_>>()}).to_string(),
+    ).unwrap();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let draw = |app: &mut App| said(&ctx.run(screen(), |ctx| app.draw(ctx)));
+    app.refresh_pair_disk_now_for_test(&pair);
+    let before = draw(&mut app);
+    assert!(before.contains("4 queued"), "{before}");
+
+    session
+        .finish_batch(&BatchResult {
+            fixed: vec![batch[0].text.clone(), batch[1].text.clone()],
+            not_needed: vec![batch[2].text.clone()],
+            failed: vec![batch[3].text.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    app.auto_fix_preview = Some(AutoFixState { session });
+    app.end_auto_fix();
+    await_auto_fix(&mut app);
+    assert_eq!(
+        crate::observe::queued(&path, &pair.source, &pair.target).unwrap(),
+        [text_key(&batch[3].text)].into_iter().collect(),
+    );
+    app.refresh_pair_disk_now_for_test(&pair);
+    let after = draw(&mut app);
+    assert!(after.contains("1 queued"), "{after}");
 }
 
 #[test]
@@ -126,7 +180,7 @@ fn ending_auto_fix_keeps_its_own_games_mode_when_another_is_selected() {
     }
     app.selected = Some(1);
     let playing = app.entries[0].path.clone();
-    app.auto_fix = Some(AutoFixState {
+    app.auto_fix_preview = Some(AutoFixState {
         session: crate::autofix::Session::preview(playing.clone(), 0, 3, 0),
     });
     // No library refresh: this game's folder is not a real game.
@@ -183,7 +237,7 @@ fn auto_fix_progress_states_drive_the_card_the_slot_and_the_tiles() {
             std::time::Duration::from_secs(48),
             &[crate::engine::Area::Map(2)],
         );
-        app.auto_fix = Some(AutoFixState { session });
+        app.auto_fix_preview = Some(AutoFixState { session });
         let out = draw(&mut app);
         let labels = said(&out);
         assert!(
@@ -204,7 +258,7 @@ fn auto_fix_progress_states_drive_the_card_the_slot_and_the_tiles() {
         // 2 · Stopped: Continue takes Stop's place; the card stays still while
         // the monitor keeps adding lines.
         app.stop();
-        let state = app.auto_fix.as_mut().unwrap();
+        let state = app.auto_fix_preview.as_mut().unwrap();
         assert!(state.session.stopped);
         state.session.preview_offer(3);
         let out = draw(&mut app);
@@ -230,7 +284,7 @@ fn auto_fix_progress_states_drive_the_card_the_slot_and_the_tiles() {
 
         // Continue picks it up again.
         app.continue_auto_fix();
-        assert!(!app.auto_fix.as_ref().unwrap().session.stopped);
+        assert!(!app.auto_fix_preview.as_ref().unwrap().session.stopped);
         let continued = log.query(&crate::activity::Filter {
             category: None,
             game: Some(&game),
@@ -239,7 +293,11 @@ fn auto_fix_progress_states_drive_the_card_the_slot_and_the_tiles() {
         assert_eq!(continued.len(), 1);
 
         // 3 · The game closed: the seen lines are finished without it.
-        app.auto_fix.as_mut().unwrap().session.game_closed(false);
+        app.auto_fix_preview
+            .as_mut()
+            .unwrap()
+            .session
+            .game_closed(false);
         let out = draw(&mut app);
         let labels = said(&out);
         assert!(
@@ -252,7 +310,7 @@ fn auto_fix_progress_states_drive_the_card_the_slot_and_the_tiles() {
 
         // 4 · Later, even after a restart: the seen list on disk keeps the
         // count, and the slot offers Continue.
-        app.auto_fix = None;
+        app.auto_fix_preview = None;
         let mut seen =
             crate::autofix::seen::SeenList::for_game(&pair.path, &pair.source, &pair.target, false)
                 .unwrap();
@@ -340,7 +398,7 @@ fn stop_stops_translate_and_auto_fix_together() {
     );
     let mut session = crate::autofix::Session::preview(path.clone(), 14, 0, 0);
     session.preview_handed();
-    app.auto_fix = Some(AutoFixState { session });
+    app.auto_fix_preview = Some(AutoFixState { session });
     app.handed_done = Some((path.clone(), 6));
     let pair = PairKey::new(path.clone(), "Japanese", "English");
     let ctx = egui::Context::default();
@@ -355,7 +413,7 @@ fn stop_stops_translate_and_auto_fix_together() {
     app.stop();
     assert!(ctl.cancelled(), "Translate stops");
     assert!(
-        app.auto_fix.as_ref().unwrap().session.stopped,
+        app.auto_fix_preview.as_ref().unwrap().session.stopped,
         "Auto fix stops"
     );
     assert!(app.stopped_translate.contains(&path));
@@ -418,17 +476,18 @@ fn a_held_seen_writer_does_not_hold_the_frame_or_let_continue_overtake_it() {
             shown: None,
         }])
         .unwrap();
-    app.auto_fix = Some(AutoFixState { session });
+    app.auto_fix_preview = Some(AutoFixState { session });
     app.end_auto_fix();
     let ctx = egui::Context::default();
     app.pump(&ctx);
     assert!(
-        app.auto_fix_io.is_some(),
+        app.auto_fix_pending(),
         "the held writer still owns the session"
     );
     assert!(!app.action_available(game_page::Action::Continue));
     app.continue_auto_fix();
-    assert!(app.auto_fix.is_none());
+    assert!(app.auto_fix_pending());
+    assert!(app.auto_fix_for(&g.path).is_none_or(|view| !view.running));
     release
         .send(())
         .expect("the frame returned before the lock timed out");
@@ -442,7 +501,7 @@ fn a_held_seen_writer_does_not_hold_the_frame_or_let_continue_overtake_it() {
     );
     app.continue_auto_fix();
     await_auto_fix(&mut app);
-    assert_eq!(app.auto_fix.as_ref().unwrap().session.seen.len(), 1);
+    assert_eq!(app.auto_fix_for(&g.path).unwrap().seen, 1);
 
     // Forget works on the persisted list with no session in the window.
     app.end_auto_fix();
@@ -553,7 +612,7 @@ fn header_eta_uses_total_remaining_across_all_sections() {
     });
     let mut session = crate::autofix::Session::preview(path.clone(), 30, 60, 0);
     session.preview_state(false, false, (0, 0, 0), Duration::from_secs(60), &[]);
-    app.auto_fix = Some(AutoFixState { session });
+    app.auto_fix_preview = Some(AutoFixState { session });
     let text = said(&ctx.run(screen(), |ctx| app.draw(ctx)));
     assert!(
         text.contains("Auto fix · about 2 min") && text.contains("60 lines/min"),

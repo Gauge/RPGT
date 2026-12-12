@@ -11,6 +11,9 @@ mod pump;
 mod scan;
 mod translate;
 
+#[cfg(test)]
+pub(super) use auto_fix::AutoFixHardwareProbe;
+pub(super) use auto_fix::{AutoFixAccess, AutoFixLoop};
 pub(super) use auto_fix_io::AutoFixIo;
 pub(super) use play::FollowedGame;
 pub(super) use scan::refresh_after_translate;
@@ -47,7 +50,14 @@ impl App {
         self.started = Some(std::time::Instant::now());
         self.run_progress = progress::RunProgress::default();
         self.error = None;
-        run_worker(kind, self.tx.clone(), ctl.clone(), work);
+        run_worker(
+            kind,
+            self.tx.clone(),
+            ctl.clone(),
+            self.auto_fix_access.clone(),
+            None,
+            work,
+        );
         self.ctl = Some(ctl);
     }
 
@@ -113,7 +123,7 @@ impl App {
             &mut self.game_jobs
         };
         jobs.insert(
-            path,
+            path.clone(),
             GameJob {
                 kind,
                 ctl: ctl.clone(),
@@ -124,7 +134,14 @@ impl App {
                 base_total,
             },
         );
-        run_worker(kind, tx, ctl, work);
+        run_worker(
+            kind,
+            tx,
+            ctl,
+            self.auto_fix_access.clone(),
+            Some(path),
+            work,
+        );
     }
 
     /// The selected game's first start, while it is made ready.
@@ -205,11 +222,18 @@ impl App {
     }
 }
 
-fn run_worker<F>(kind: JobKind, tx: Sender<Msg>, ctl: Ctl, work: F)
-where
+fn run_worker<F>(
+    kind: JobKind,
+    tx: Sender<Msg>,
+    ctl: Ctl,
+    access: std::sync::Arc<AutoFixAccess>,
+    path: Option<PathBuf>,
+    work: F,
+) where
     F: FnOnce(Sender<Msg>, Ctl, &mut dyn FnMut(&str)) -> Result<String, String> + Send + 'static,
 {
     std::thread::spawn(move || {
+        let guard = access.job(path, (kind == JobKind::Translate).then(|| ctl.clone()));
         let wire = tx.clone();
         llm::install_wire(move |line| {
             let _ = wire.send(Msg::Line(line.to_owned()));
@@ -222,6 +246,7 @@ where
             work(tx.clone(), ctl, &mut log)
         }));
         let result = out.unwrap_or_else(|_| Err(i18n::tr("game-error-worker-panicked")));
+        drop(guard);
         let _ = tx.send(Msg::Done(kind, result));
     });
 }

@@ -11,6 +11,7 @@ use crate::detect::Game;
 use anyhow::Result;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -247,6 +248,10 @@ impl Collector {
         if let Some(scan) = self.scan() {
             memo.seed(scan);
         }
+    }
+
+    pub(crate) fn queue_settlements(&self) -> Option<Arc<Mutex<BTreeSet<String>>>> {
+        self.session.as_ref().map(|session| session.settled.clone())
     }
 
     /// The sightings since the last call.

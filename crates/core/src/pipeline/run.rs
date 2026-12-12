@@ -84,6 +84,18 @@ pub(super) fn translate_game_inner(
         crate::platform::shown_path(&g.path)
     ));
     let t0 = Instant::now();
+    let profile_setup = scope.live() && std::env::var_os("RPGMRT_DISPATCH_PROFILE").is_some();
+    let mut setup_at = t0;
+    let mut profile_stage = |stage: &str, log: &mut dyn FnMut(&str)| {
+        if profile_setup {
+            let now = Instant::now();
+            log(&format!(
+                "DISPATCH_SETUP {stage}={:.1} ms",
+                now.duration_since(setup_at).as_secs_f64() * 1000.0
+            ));
+            setup_at = now;
+        }
+    };
     let unity_scan = if only.is_none() && g.engine == crate::engine::EngineKind::Unity {
         crate::engine::unity::check_setting(g)?;
         // This needs no translator, and can take minutes.
@@ -125,6 +137,7 @@ pub(super) fn translate_game_inner(
         ex.unique.len()
     ));
     let scan_seconds = t0.elapsed().as_secs_f64();
+    profile_stage("scan", log);
     let positions = ex.total();
     let scanned = |unique, already_translated, pending| {
         activity::emit(game, || {
@@ -279,6 +292,7 @@ pub(super) fn translate_game_inner(
         only,
         log,
     )?;
+    profile_stage("sources", log);
     let unique: Vec<_> = ex.unique.iter().chain(&runtime).chain(&lookahead).collect();
     // Lines with no file to write: their answers must suit a drawn line.
     // Names a script compares are drawn only through the backstop.
@@ -388,6 +402,7 @@ pub(super) fn translate_game_inner(
         None => &owned_scenes,
     };
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    profile_stage("cache", log);
     let mut characters = match &memo_scan {
         Some(scan) => scan.characters(g, (&src, &tgt))?,
         None => match preloaded_resources {
@@ -399,6 +414,7 @@ pub(super) fn translate_game_inner(
             None => characters::Index::new(g, (&src, &tgt), scenes, &ex.name_box_names)?,
         },
     };
+    profile_stage("characters", log);
     let resume = ctl.resume();
     let plan::CachePlan {
         stale,
@@ -463,6 +479,7 @@ pub(super) fn translate_game_inner(
         resume: resume.as_ref(),
     }
     .run(plan::askable_title(g), cache);
+    profile_stage("cache_plan", log);
     let no_answer = unique.len() - cached_before;
     if again {
         log(&format!(
@@ -514,10 +531,18 @@ pub(super) fn translate_game_inner(
         }
     }
     let glossary_matcher = plan::GlossaryMatcher::new(&glossary_terms);
-    let play_order = (g.engine.is_mv_mz() || (g.engine == EngineKind::VxAce && !scope.live()))
-        .then(|| crate::engine::mvmz::play_order::PlayOrder::load(g))
-        .flatten();
+    let mut owned_play_order = None;
+    let play_order = if g.engine.is_mv_mz() || (g.engine == EngineKind::VxAce && !scope.live()) {
+        match &memo_scan {
+            Some(scan) => scan.play_order(g),
+            None => crate::engine::mvmz::play_order::PlayOrder::load(g)
+                .map(|order| &*owned_play_order.insert(order)),
+        }
+    } else {
+        None
+    };
     crate::engine::snapshot::release_parsed_data();
+    profile_stage("glossary_and_play_order", log);
 
     if managed_profile.is_none() {
         let price = config::active_connection(cfg)?.and_then(|profile| profile.price_per_million);
@@ -601,6 +626,7 @@ pub(super) fn translate_game_inner(
     ctl.stage("preparing characters");
     let judge = (!llm.translation_only()?).then_some(&llm);
     characters.prepare(judge, || ctl.cancelled(), log)?;
+    profile_stage("model_and_character_preparation", log);
 
     let kept_names = characters.kept_names();
     let planner = plan::BatchPlanner {
@@ -621,7 +647,7 @@ pub(super) fn translate_game_inner(
         lookahead_files: &lookahead_files,
         characters: &characters,
         glossary: &glossary_matcher,
-        play_order: g.engine.is_mv_mz().then_some(play_order.as_ref()).flatten(),
+        play_order: g.engine.is_mv_mz().then_some(play_order).flatten(),
         title: title.as_deref(),
         limits: llm.batch_limits(),
         with_context: !llm.retry_context("A").is_empty(),
@@ -718,7 +744,7 @@ pub(super) fn translate_game_inner(
     );
     if !scope.live() {
         let ace_order = (g.engine == EngineKind::VxAce)
-            .then_some(play_order.as_ref())
+            .then_some(play_order)
             .flatten();
         play_priority.reorder_by(&mut order[usize::from(title.is_some())..], |index| {
             let map =
@@ -742,6 +768,7 @@ pub(super) fn translate_game_inner(
         });
     section_run.working(order.first().copied(), &batches, scenes, cache, prior_speed);
     ctl.set_sections(&section_run.view);
+    profile_stage("batch_plan", log);
     let outcome = dispatch::run_batches(
         DispatchInput {
             g,

@@ -1,5 +1,56 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+# Cargo invokes this mode once per test executable. Use the actual wait status
+# so an executable that exits with code 137 cannot be mistaken for SIGKILL.
+if [[ "${1:-}" == --wine-test-runner ]]; then
+    shift
+    exec python3 -c '
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryFile() as log:
+    status = subprocess.call(["wine", *sys.argv[1:]], stdout=log, stderr=log)
+    log.seek(0)
+    announced = None
+    summary = None
+    for line in log:
+        sys.stdout.buffer.write(line)
+        line = line.rstrip(b"\r\n")
+        banner = re.fullmatch(rb"running ([0-9]+) tests?", line)
+        if banner:
+            announced = int(banner[1])
+            summary = None
+        elif line.startswith(b"test result:"):
+            summary = re.fullmatch(
+                rb"test result: ok\. ([0-9]+) passed; 0 failed; "
+                rb"([0-9]+) ignored; ([0-9]+) measured; [0-9]+ filtered out"
+                rb"; finished in [0-9]+\.[0-9]+s",
+                line,
+            )
+
+if status == -signal.SIGKILL and summary:
+    passed, ignored, measured = map(int, summary.groups())
+    if passed + ignored + measured == announced:
+        name = os.path.basename(sys.argv[1])
+        print(
+            f"Windows gate: {name}: Wine sent SIGKILL after a complete passing result "
+            f"({announced} tests announced, {passed} passed, {ignored} ignored, {measured} measured)",
+            flush=True,
+        )
+        sys.exit(0)
+
+if status < 0:
+    print(f"Windows gate: {sys.argv[1]}: Wine process ended by {signal.Signals(-status).name}", file=sys.stderr)
+    status = 128 - status
+sys.exit(status)
+' "$@"
+fi
+
 cd -P "$(dirname "$0")/.."
 target=x86_64-pc-windows-gnu
 
@@ -13,6 +64,8 @@ fail() {
     printf 'Windows gate: %s\n' "$*" >&2
     exit 1
 }
+command -v python3 >/dev/null || fail "python3 is required for the Wine test runner"
+python3 tools/test_windows_gate.py || fail "the Wine test runner failed its own test"
 [[ "$(realpath -m -- "$WINEPREFIX")" == "$WINEPREFIX" ]] ||
     fail "test prefix path crosses a symlink ($WINEPREFIX)"
 mkdir -p "$PWD/target" "$WINEPREFIX"
@@ -98,5 +151,13 @@ for arg in "$@"; do
         break
     fi
 done
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --workspace --target "$target" --features full-tests \
+runner=$(python3 -c 'import json, sys; print("target." + sys.argv[1] + ".runner = " + json.dumps(sys.argv[2:], ensure_ascii=False))' \
+    "$target" "$PWD/tools/windows-gate.sh" --wine-test-runner)
+cargo --config "$runner" test --workspace --target "$target" --features full-tests \
     "$@" "${separator[@]}" --skip game_store::tests::atomic_snapshots_can_replace_a_file_held_open_for_reading 9>&-
+
+# A wall-clock measurement, ignored above because it needs the machine to itself.
+alone=pipeline::tests::twenty_four_slot_story_run_keeps_ninety_percent_utilisation
+output=$(cargo --config "$runner" test -p rpgt-core --lib --target "$target" "$alone" \
+    -- --exact --ignored 2>&1 9>&-) || { printf '%s\n' "$output" >&2; fail "$alone failed"; }
+printf '%s\n' "$output" | tr -d '\r' | grep '^test result: ok\. 1 passed;' || fail "$alone did not run"

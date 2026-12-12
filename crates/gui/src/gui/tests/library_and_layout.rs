@@ -377,11 +377,11 @@ fn workbench_fits_the_minimum_viewport_in_every_primary_state() {
     );
     // Playing with Auto fix, and after the session: the unified bar fits cleanly.
     let game = app.entries[0].path.clone();
-    app.auto_fix = Some(AutoFixState {
+    app.auto_fix_preview = Some(AutoFixState {
         session: crate::autofix::Session::preview(game.clone(), 12, 9, 1),
     });
     assert_visible(&mut app, &["Auto fix", "Screen", "Menus", "Story", "Other"]);
-    app.auto_fix = None;
+    app.auto_fix_preview = None;
     app.auto_fix_last.insert(
         game.clone(),
         crate::autofix::Summary {
@@ -907,7 +907,7 @@ fn frame_path_avoids_is_dir_and_caches_library_view_across_frames() {
         "Continue must respect PairDisk.copy_exists=true even when copy is absent on disk"
     );
 
-    // 2. poll_auto_fix must respect session.copy_exists / PairDisk.copy_exists,
+    // 2. The Auto fix loop must respect session.copy_exists,
     // never calling copy.is_dir() on the UI thread.
     std::fs::create_dir_all(&copy_dir).unwrap();
     let mut session = crate::autofix::Session::resume(
@@ -925,14 +925,15 @@ fn frame_path_avoids_is_dir_and_caches_library_view_across_frames() {
         &mut |_| {},
     );
     session.copy_exists = false;
+    session.preview_offer(1);
     app.set_pair_disk_copy_exists_for_test(pair, false);
-    app.auto_fix = Some(AutoFixState { session });
-    app.poll_auto_fix();
+    app.start_test_auto_fix(session);
+    await_auto_fix(&mut app);
     assert!(
-        !app.game_jobs.contains_key(&game_dir),
-        "poll_auto_fix must not bypass background copy_exists with UI-thread is_dir()"
+        !app.auto_fix_for(&game_dir).unwrap().running,
+        "the loop must respect the background copy_exists check"
     );
-    app.auto_fix = None;
+    app.drain_auto_fix_on_exit();
 
     // 3. Running N frames with unchanged (entries, filter, group) rebuilds the
     // library view once and performs zero rebuilds on subsequent frames, with

@@ -198,6 +198,11 @@ impl Ctl {
             .extend(lines);
     }
 
+    /// Promote this round's screen lines without changing another job's queue.
+    pub(crate) fn promote_live(&mut self, lines: Vec<String>) {
+        self.promote = std::sync::Arc::new(std::sync::Mutex::new(lines));
+    }
+
     /// Switch the running job to the model `cfg` selects. The request or
     /// batch in flight finishes on the old model; the remaining lines go to the
     /// new one. A later request replaces an earlier one.

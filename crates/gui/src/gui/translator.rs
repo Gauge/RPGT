@@ -203,46 +203,60 @@ impl App {
     }
 
     pub(super) fn reset_managed_session(&mut self) {
-        // Lines that failed once get their one more try with the new model.
-        if let Some(state) = self.auto_fix.as_mut() {
-            let retried = state.session.retry_failed();
-            if retried > 0 {
-                self.push_log(&format!(
-                    "Auto fix: {} lines that failed get one more try with the new model",
-                    format_count(retried)
-                ));
-            }
-        }
+        self.update_auto_fix_config(true);
         self.translator.last_speed = None;
         self.translator.speed_data = None;
         self.translator.tested = false;
-        if self.switch_running_jobs() {
-            // The running workers stop the old server once their batches
-            // in flight finish; stopping it here would cut those short.
-            return;
-        }
+        self.model_selection_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.switch_running_jobs();
         self.stop_managed_server();
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Server cleanup waits for the translator turn on a worker"
+    )]
     fn stop_managed_server(&self) {
-        let stop = self.translator.session.stop_task();
+        use std::sync::atomic::Ordering;
+        let wanted = match config::translator(&self.cfg) {
+            Ok(Translator::Managed(id)) => Some(id.to_owned()),
+            _ => None,
+        };
+        let revision = self.model_selection_revision.clone();
+        let requested = revision.load(Ordering::Relaxed);
+        let session = self.translator.session.clone();
+        let guests = self.translate_guests.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Err(error) = stop() {
-                let line = format!("Could not stop managed translator: {error:#}");
-                crate::activity::problem(None, crate::activity::Severity::Error, &line, "");
-                let _ = tx.send(Msg::Line(line));
+            let Some(_turn) =
+                guests.lock_turn_cancellable(|| revision.load(Ordering::Relaxed) != requested)
+            else {
+                return;
+            };
+            let Some(active) = session.active_model_id() else {
+                return;
+            };
+            if wanted.as_deref() != Some(active) {
+                if let Err(error) = session.stop() {
+                    let line = format!("Could not stop managed translator: {error:#}");
+                    crate::activity::problem(None, crate::activity::Severity::Error, &line, "");
+                    let _ = tx.send(Msg::Line(line));
+                }
             }
         });
     }
 
     /// Hand the newly selected model to every running Translate. Auto fix
-    /// reads the selection when its next batch starts. Whether any job will
-    /// take the switch.
-    fn switch_running_jobs(&mut self) -> bool {
+    /// reads the selection when its next batch starts.
+    fn switch_running_jobs(&mut self) {
         let cfg = self.cfg_form();
         let name = self.translator_name();
-        let mut switching = false;
+        let mut switching = self
+            .auto_fix
+            .as_ref()
+            .and_then(jobs::AutoFixLoop::snapshot)
+            .is_some_and(|s| s.running);
         for job in self.game_jobs.values() {
             match job.kind {
                 JobKind::Translate => {
@@ -258,7 +272,6 @@ impl App {
                 "Switching to {name} once the lines being translated finish"
             ));
         }
-        switching
     }
 
     /// After the last Translate or Auto fix ends, stop a Self Host server the
@@ -266,9 +279,14 @@ impl App {
     /// after the last batch).
     pub(super) fn release_unused_server(&mut self) {
         if self
-            .game_jobs
-            .values()
-            .any(|job| matches!(job.kind, JobKind::Translate | JobKind::AutoFix))
+            .auto_fix
+            .as_ref()
+            .and_then(jobs::AutoFixLoop::snapshot)
+            .is_some_and(|s| s.running)
+            || self
+                .game_jobs
+                .values()
+                .any(|job| matches!(job.kind, JobKind::Translate | JobKind::AutoFix))
         {
             return;
         }
@@ -405,7 +423,9 @@ impl App {
     pub(super) fn set_detected_hardware(&mut self, hardware: Arc<Hardware>) {
         let hardware = hardware.as_ref().clone().with_preference(&self.cfg);
         hardware.report_missing_preference();
-        self.translator.hardware = Some(hardware.into());
+        let hardware = Arc::new(hardware);
+        self.translator.hardware = Some(hardware.clone());
+        self.update_auto_fix_hardware(hardware);
         // Windows reports GPU driver status once detection finishes; the
         // check has run only in a real session (never in tests).
         if cfg!(target_os = "windows") && self.system.checked.is_some() {

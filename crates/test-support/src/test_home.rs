@@ -1,8 +1,10 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::test_dir::TestDir;
+use std::path::Path;
+use std::process::Command;
 
-pub struct TestHome(PathBuf);
+pub struct TestHome {
+    dir: TestDir,
+}
 
 impl Default for TestHome {
     fn default() -> Self {
@@ -12,30 +14,44 @@ impl Default for TestHome {
 
 impl TestHome {
     pub fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let dir = std::env::temp_dir().join(format!(
-                "rpgt-runtime-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir.canonicalize().unwrap()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("failed to create test home: {error}"),
-            }
-        }
+        let mut dir = TestDir::new();
+        dir.0 = dir.0.canonicalize().unwrap();
+        Self { dir }
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.dir.0
     }
 }
 
-impl Drop for TestHome {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("Could not delete test home: {error}");
-        }
+/// Run this test in a fresh app home. Returns true in the child, where the
+/// assertions run, and false in the parent after the child has passed.
+pub fn in_isolated_home(test_name: &str) -> bool {
+    const CHILD: &str = "RPGT_ISOLATED_HOME_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test_name) {
+        return true;
     }
+
+    let home = TestHome::new();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            test_name,
+            "--include-ignored",
+            "--nocapture",
+            "--color",
+            "never",
+        ])
+        .env(CHILD, test_name)
+        .env("RPGMRT_HOME", home.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{test_name}: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }

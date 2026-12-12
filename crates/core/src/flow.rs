@@ -1321,16 +1321,19 @@ mod tests {
 
     #[test]
     fn translate_library_titles_batches_uncached_titles_and_ignores_failures() {
-        let _home = crate::runtime::tests::TestHome::new();
+        if !rpgt_test_support::test_home::in_isolated_home(
+            "flow::tests::translate_library_titles_batches_uncached_titles_and_ignores_failures",
+        ) {
+            return;
+        }
         // When the endpoint is unreachable, translate_library_titles returns empty without failing.
         let bad_cfg = Settings::from_iter([
             ("translator".into(), "endpoint".into()),
             ("api_url".into(), "http://127.0.0.1:1/v1".into()),
             ("model".into(), "test-model".into()),
         ]);
-        let pid = std::process::id();
-        let title_a = format!("星降る夜の物語{pid}");
-        let title_b = format!("古びた灯台の秘密{pid}");
+        let title_a = "星降る夜の物語".to_owned();
+        let title_b = "古びた灯台の秘密".to_owned();
         let targets = vec![
             LibraryTitleTarget {
                 path: std::path::PathBuf::from("/games/A"),

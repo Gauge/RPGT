@@ -224,17 +224,14 @@ fn seen_line_preempts_multi_wave_background_round_before_last_wave() {
     use crate::test_server::{Reply, Script};
     use std::sync::{Arc, Mutex};
 
-    let dir = crate::platform::tests::TestDir::new();
-    let game_dir = dir.0.clone();
-    let nonce = dir
-        .0
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("preempt");
-    let bg_lines: Vec<String> = (0..8)
-        .map(|i| format!("背景の台詞その{i}です。({nonce})"))
-        .collect();
-    let seen_line = format!("画面に出た新しい台詞です。({nonce})");
+    if !rpgt_test_support::test_home::in_isolated_home(
+        "autofix::tests::seen_line_preempts_multi_wave_background_round_before_last_wave",
+    ) {
+        return;
+    }
+    let game_dir = config::app_dir().join("fixture");
+    let bg_lines: Vec<String> = (0..8).map(|i| format!("背景の台詞その{i}です。")).collect();
+    let seen_line = "画面に出た新しい台詞です。".to_owned();
 
     let data_dir = game_dir.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -527,6 +524,7 @@ fn the_prewarm_only_starts_self_host_on_capable_hardware() {
 
 mod batch;
 mod context_ab;
+mod coverage_queue;
 mod e2e;
 mod growing;
 mod loadtime_live;
@@ -537,6 +535,7 @@ mod round_work;
 mod sample;
 mod seen_list;
 mod stop_continue;
+mod throughput;
 
 /// An answer no live row can show (its lines do not match the source's)
 /// leaves the line unfixed.

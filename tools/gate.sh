@@ -39,6 +39,23 @@ step() {
   "$@"
 }
 
+# Wall-clock measurements need the machine to themselves, so the parallel run
+# ignores them. A filter that matches nothing also passes, so check the count.
+# Below 8 cores (hosted CI runners have 4) the test build itself, not the
+# dispatcher, limits the result.
+step_alone() {
+  local output cores
+  cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-1}")
+  command -v nproc >/dev/null && cores=$(nproc)
+  if [ "$cores" -lt 8 ]; then
+    echo "gate($mode): SKIPPED $1: needs 8 CPU cores, this machine offers $cores" >&2
+    return 0
+  fi
+  echo "gate($mode): $1 (alone)" >&2
+  output=$(cargo test -p rpgt-core --lib "$1" -- --exact --ignored 2>&1) || { printf '%s\n' "$output" >&2; return 1; }
+  grep -q '^test result: ok\. 1 passed;' <<<"$output" || { printf '%s\ngate: %s did not run\n' "$output" "$1" >&2; return 1; }
+}
+
 warn_large_files() {
   local hits count
   hits=$(find src crates/*/src -type f -name '*.rs' \
@@ -64,3 +81,4 @@ warn_large_files
 step cargo fmt --all --check
 step cargo clippy --workspace --all-targets --features full-tests -- -D warnings
 step cargo test --workspace --no-fail-fast "${tier[@]}" "$@"
+step_alone pipeline::tests::twenty_four_slot_story_run_keeps_ninety_percent_utilisation

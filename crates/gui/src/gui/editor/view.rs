@@ -45,6 +45,7 @@ pub(in crate::gui) struct UndoHistory;
 
 pub(in crate::gui) struct Editor {
     path: std::path::PathBuf,
+    auto_fix_access: Option<std::sync::Arc<gui::jobs::AutoFixAccess>>,
     source: String,
     target: String,
     loading: Option<Task<EditorModel>>,
@@ -133,6 +134,7 @@ impl Editor {
     pub(super) fn new(path: std::path::PathBuf, source: String, target: String) -> Self {
         Self {
             path,
+            auto_fix_access: None,
             source,
             target,
             loading: None,
@@ -152,6 +154,13 @@ impl Editor {
             leave: None,
             reselect: true,
         }
+    }
+
+    pub(in crate::gui) fn coordinate_auto_fix(
+        &mut self,
+        access: std::sync::Arc<gui::jobs::AutoFixAccess>,
+    ) {
+        self.auto_fix_access = Some(access);
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -342,7 +351,10 @@ impl Editor {
         let target = model.target(index);
         self.error = None;
         self.save_error = None;
+        let access = self.auto_fix_access.clone();
+        let game = self.path.clone();
         self.saving = Some(task(ctx, move || {
+            let _access = access.map(|access| access.job(Some(game), None));
             let entry = match suggested {
                 Some(meta) => {
                     anyhow::ensure!(
@@ -425,12 +437,14 @@ impl Editor {
         let session = app.translator.session.clone();
         let hardware = app.translator.hardware.clone();
         let guests = app.translate_guests.clone();
+        let access = app.auto_fix_access.clone();
         let name = app.translator_name();
         self.error = None;
         self.save_error = None;
         self.pending_improve = None;
         self.improve_note = None;
         let receiver = task(ctx, move || {
+            let _access = access.job(None, None);
             let _turn = guests.lock_turn();
             let game = crate::detect::Game::detect(&target.game.to_string_lossy())?;
             let hardware =

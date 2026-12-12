@@ -288,7 +288,7 @@ impl App {
     ) {
         let key = PairKey::new(entry.path.clone(), source, target);
         let undo = self.editor_undo.remove(&key).unwrap_or_default();
-        self.editor = Some(super::editor::Editor::start(
+        let mut editor = super::editor::Editor::start(
             ctx,
             entry,
             source.into(),
@@ -299,7 +299,9 @@ impl App {
                 .filter(|scan| self.scan_matches(scan, entry))
                 .and_then(|scan| scan.positions.clone()),
             undo,
-        ));
+        );
+        editor.coordinate_auto_fix(self.auto_fix_access.clone());
+        self.editor = Some(editor);
     }
 
     /// The end-of-Translate report on the lines still untranslated.

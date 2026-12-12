@@ -4,7 +4,7 @@
 #   - Any baselined file that grows more than 150 lines above its baseline fails.
 # When shrinking a file, lower its baseline here or remove it once <= 1,200 lines.
 1586 crates/core/src/activity.rs
-1820 crates/core/src/autofix.rs
+1465 crates/core/src/autofix.rs
 2232 crates/core/src/cache.rs
 1605 crates/core/src/codes.rs
 2032 crates/core/src/diagnostics/issues.rs

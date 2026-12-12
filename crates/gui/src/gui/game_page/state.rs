@@ -287,7 +287,7 @@ impl App {
     pub(in crate::gui) fn refresh_pair_disk(&mut self, ui: &egui::Ui, pair: &PairKey) {
         self.poll_pair_disk();
         let load_time = self.load_time_mode();
-        if self.auto_fix_io.is_some() || self.pair_read.is_some() {
+        if self.auto_fix_pending() || self.pair_read.is_some() {
             return;
         }
         let interval = std::time::Duration::from_millis(500);

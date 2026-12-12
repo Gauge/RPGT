@@ -119,7 +119,7 @@ impl Scan<'_> {
         let queued = observe::queued(&g.path, src, tgt)?;
         let mut draws = BTreeSet::new();
         let mut replayed_draws = false;
-        if backstop_enabled && !src.is_empty() {
+        if only.is_none() && backstop_enabled && !src.is_empty() {
             let sightings = match memo_scan {
                 Some(scan) => scan.drawn_sightings(g, src, tgt),
                 None => observe::drawn_sightings(g, src, tgt),

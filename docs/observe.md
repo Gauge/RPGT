@@ -115,8 +115,11 @@ Play while translating.
 
 Translate processes queued sources before other pending lines. Usable and
 reviewed answers keep their existing precedence. Failed attempts stay queued
-for the next run. The yellow game page banner includes runtime-only gaps
-recorded by the monitor. Translate also checks earlier captured sessions.
+for the next run. Auto fix removes sightings it settled when the game closes
+and again after it finishes any remaining rounds. At close it also clears
+older queued extracted lines that already have usable or reviewed answers.
+The yellow game page banner includes pending runtime-only gaps recorded by
+the monitor. Translate also checks earlier captured sessions.
 
 The CLI command `rpgt coverage <game> [--target <language>]` shows gaps the scanner
 couldn't match to extracted text, including those queued for the draw-time

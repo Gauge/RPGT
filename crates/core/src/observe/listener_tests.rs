@@ -294,7 +294,6 @@ fn stopping_a_session_releases_its_status_port_before_relaunch() {
         collector: collector.clone(),
         listener: Some(listener),
         tail: None,
-        warm: None,
     };
 
     drop(session);
@@ -386,6 +385,68 @@ fn synthetic_game(root: &Path) -> Game {
 /// copies under the shared `app_dir()` never collide across parallel tests.
 fn isolated_synthetic_game(home: &crate::runtime::tests::TestHome) -> Game {
     synthetic_game(&home.path().join(home.path().file_name().unwrap()))
+}
+
+#[test]
+fn late_monitor_write_keeps_new_keys_without_reviving_settled_sightings() {
+    use crate::autofix::{BatchResult, Item, Session};
+    use std::time::Instant;
+
+    let home = crate::runtime::tests::TestHome::new();
+    let game = isolated_synthetic_game(&home);
+    let (src, tgt) = ("Japanese", "English");
+    let copy = crate::workdir::prepare_with_mode(
+        &game,
+        src,
+        tgt,
+        crate::workdir::CopyMode::Reuse,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mut collector = Collector::with_languages(home.path().join("monitor"), src, tgt).unwrap();
+    collector
+        .track_activity(&game, &Settings::default(), src, tgt)
+        .unwrap();
+    let mut auto = Session::start(&game, &copy, (src, tgt), true, &collector, &mut |_| {}).unwrap();
+    let history = collector.session.as_ref().unwrap();
+    let done = "合成済みのテスト項目です。";
+    let fresh = "新しいテスト項目が追加されました。";
+    let ledger = Ledger::new(src, tgt);
+    history
+        .write(&ledger, BTreeSet::from([string_key(done)]))
+        .unwrap();
+    auto.queue.offer(
+        Item {
+            text: done.into(),
+            source: None,
+            runtime_only: true,
+            seen: true,
+            shown: None,
+        },
+        Instant::now(),
+    );
+    assert_eq!(auto.queue.take_batch().len(), 1);
+    auto.finish_batch(&BatchResult {
+        fixed: vec![done.into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    auto.game_closed(false);
+    assert!(queued(&game.path, src, tgt).unwrap().is_empty());
+    // The collector computed this set before Auto fix closed, then writes
+    // it afterward using the same queue update as a regular snapshot.
+    history
+        .write(
+            &ledger,
+            BTreeSet::from([string_key(done), string_key(fresh)]),
+        )
+        .unwrap();
+    assert_eq!(
+        queued(&game.path, src, tgt).unwrap(),
+        BTreeSet::from([string_key(fresh)])
+    );
+    std::fs::remove_dir_all(copy).unwrap();
 }
 
 #[test]
@@ -1025,7 +1086,7 @@ fn first_autofix_round_reuses_session_scan_with_same_settings() {
 }
 
 #[test]
-fn start_session_warms_drawn_sightings_in_background_with_identical_results() {
+fn start_session_leaves_saved_sightings_for_an_explicit_read() {
     let home = crate::runtime::tests::TestHome::new();
     let game = isolated_synthetic_game(&home);
     let copy = crate::workdir::prepare_with_mode(
@@ -1059,19 +1120,14 @@ fn start_session_warms_drawn_sightings_in_background_with_identical_results() {
     let feed = crate::game_store::copy_path(copy.as_ref(), FEED_FILE);
     let dir = feed_dir(&game);
     let mut session = start_session(&feed, &dir, &cfg, src, tgt, 0, |_| {}).unwrap();
-    // Wait for the background warm thread to finish, then verify the first
-    // drawn_sightings call on this thread decodes 0 rows and returns the
-    // exact same set.
-    if let Some(warm) = session.warm.take() {
-        warm.join().unwrap();
-    }
+    // The one saved snapshot must still need decoding on first access.
     let scan = session.collector.scan().expect("session scan");
     let before = sighting_rows_decoded();
     let actual = scan.drawn_sightings(&game, src, tgt).unwrap();
     assert_eq!(
         sighting_rows_decoded() - before,
-        0,
-        "first round must find the warmed sightings already decoded"
+        1,
+        "the first explicit read must decode the saved snapshot"
     );
     assert_eq!(actual, expected);
     let _ = session.finish();

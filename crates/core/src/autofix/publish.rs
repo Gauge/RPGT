@@ -25,6 +25,16 @@ const KEPT_ORIGINAL: &str = "kept_original";
 /// expected: the planner and the pipeline select the same lines.
 const NOT_SENT: &str = "not_sent";
 
+#[cfg(test)]
+thread_local! {
+    static FINAL_LIVE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn final_live_writes() -> usize {
+    FINAL_LIVE_WRITES.with(std::cell::Cell::get)
+}
+
 pub(crate) struct Fixes<'a> {
     pub game: &'a Game,
     pub cfg: &'a Settings,
@@ -60,6 +70,11 @@ impl Fixes<'_> {
         let mut rows = Vec::new();
         let mut unpublished_answered = BTreeSet::new();
         for (item, kind, line) in planned {
+            if let Kind::Resolved { source, .. } = kind {
+                result
+                    .resolved_sources
+                    .insert(item.text.clone(), source.clone());
+            }
             if planner.answered(kind, cache, locations) {
                 let answer = cache
                     .get_with_meta(line)
@@ -108,6 +123,8 @@ impl Fixes<'_> {
             let published = if unpublished_answered.is_empty() && rows.is_empty() {
                 !live_published.paused
             } else {
+                #[cfg(test)]
+                FINAL_LIVE_WRITES.with(|count| count.set(count.get() + 1));
                 Live {
                     game,
                     cfg,

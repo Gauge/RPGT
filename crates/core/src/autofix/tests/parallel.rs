@@ -47,7 +47,7 @@ fn parallel_requests_publish_their_rows_as_each_finishes() {
 }
 
 /// The lines a request asks, in any request shape the pipeline sends.
-fn asked_lines(user: &str) -> Vec<String> {
+pub(super) fn asked_lines(user: &str) -> Vec<String> {
     if let Some(line) = user
         .lines()
         .find_map(|line| line.strip_prefix("STRING TO TRANSLATE: "))

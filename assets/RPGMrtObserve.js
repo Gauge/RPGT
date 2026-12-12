@@ -893,9 +893,11 @@ try {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
     domObserver = new MutationObserver(function (mutations) {
       mutations.forEach(function (mutation) {
-        if (mutation.type === "childList") {
-          for (var i = 0; i < mutation.addedNodes.length; i++) addDomCandidates(mutation.addedNodes[i]);
-        } else addDomCandidates(mutation.target);
+        try {
+          if (mutation.type === "childList") {
+            for (var i = 0; i < mutation.addedNodes.length; i++) addDomCandidates(mutation.addedNodes[i]);
+          } else addDomCandidates(mutation.target);
+        } catch (e) { _rpgmrtFail("DOM observation", e); }
       });
     });
     domObserver.observe(document, { subtree: true, childList: true, characterData: true,

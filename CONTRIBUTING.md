@@ -63,7 +63,9 @@ tools/gate.sh full    # before a pull request; CI runs this
 
 Every pull request must pass the **full** gate on Linux and Windows (CI runs
 both). The fast tier only leaves tests out; it never changes what a test
-checks. The full-tier suites live in `tests/full/` (declared in `Cargo.toml`
+checks. Both tiers end with one wall-clock measurement that runs alone, because
+other tests running beside it would change its result. It needs 8 CPU cores: on a
+smaller machine, such as a hosted CI runner, the gate prints that it was skipped. The full-tier suites live in `tests/full/` (declared in `Cargo.toml`
 under `[[test]]` with `required-features = ["full-tests"]`), so the fast tier
 does not build them either. A suite belongs there when it takes about 2 seconds or more on its own,
 or runs long end-to-end flows (game launches, large timing checks). Arguments
