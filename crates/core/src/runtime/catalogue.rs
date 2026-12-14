@@ -1,8 +1,12 @@
 //! Versioned model metadata and request settings shipped with the app.
 
+mod character_exchange;
+mod gender_clues;
 mod pairs;
 
 pub use crate::codes::pair_chrf;
+pub use character_exchange::CharacterExchangeProfile;
+pub(crate) use gender_clues::{gender_clues, GenderClues};
 pub use pairs::{
     ensure_supported, preflight_samples, synthetic_reference, test_connection_pair,
     test_managed_pair, LanguagePair, PairEvidence, PairMeasurement, PairMetric, PairRating,
@@ -174,6 +178,9 @@ pub struct PromptProfile {
     /// RPGT's instructions.
     #[serde(default)]
     pub request: Option<NativeRequest>,
+    /// An optional earlier user/assistant exchange for a known character.
+    #[serde(default)]
+    pub character_exchange: Option<CharacterExchangeProfile>,
     /// The language pairs (canonical keys, source then target) the profile
     /// translates; empty means any pair.
     #[serde(default)]
@@ -1202,6 +1209,9 @@ pub(super) fn validate_profile(profile: &PromptProfile, defaults: &RequestDefaul
         }),
         "invalid language directions for {id}"
     );
+    if let Some(exchange) = &profile.character_exchange {
+        exchange.validate(profile)?;
+    }
     let sampling = &profile.sampling;
     ensure!(
         !profile.single_output_guard || !profile.reasoning_used,

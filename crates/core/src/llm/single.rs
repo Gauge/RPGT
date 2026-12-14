@@ -6,8 +6,8 @@
 use super::decode::{bare, parse_json_array};
 use super::wire::{activity_recovery, clip, note_next_call, stopped, wire};
 use super::{
-    possible_refusal, Llm, NativeTurn, OutputLoop, ReplyFormat, ScopedSingleResult, SingleFailure,
-    SingleFn, SingleRequestFailed, SingleResult,
+    possible_refusal, Llm, NativeTurn, OutputLoop, ReplyFormat, RetryContext, ScopedSingleResult,
+    SingleFailure, SingleFn, SingleRequestFailed, SingleResult,
 };
 use crate::codes::{display_text, is_request_wrapper};
 use crate::runtime::{CodeMarkers, PromptProfile, RequestAnswer, SingleContext, SingleInput};
@@ -51,7 +51,10 @@ impl Llm {
             original,
             source_lang,
             target_lang,
-            context,
+            RetryContext {
+                adjacent: context,
+                exchange: None,
+            },
             after_batch_cap,
             &crate::codes::EscapeBoundaries::default(),
         )
@@ -63,7 +66,7 @@ impl Llm {
         original: &str,
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         after_batch_cap: bool,
         boundaries: &crate::codes::EscapeBoundaries,
     ) -> ScopedSingleResult {
@@ -134,7 +137,7 @@ impl Llm {
         original: &str,
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         boundaries: &crate::codes::EscapeBoundaries,
     ) -> ScopedSingleResult {
         self.single_numbered(
@@ -262,7 +265,7 @@ impl Llm {
     pub(super) fn request_single(
         &self,
         user: &str,
-        native: Option<&NativeTurn>,
+        native: Option<&NativeTurn<'_>>,
         original: &str,
         note: &str,
         format: ReplyFormat,
@@ -301,6 +304,15 @@ impl Llm {
                 error.downcast_ref::<SingleRequestFailed>().unwrap().0,
             )),
             Ok(answer)
+                if native
+                    .and_then(|turn| turn.exchange)
+                    .is_some_and(|exchange| {
+                        bare(&answer).is_some_and(|answer| exchange.echoed_by(&answer))
+                    }) =>
+            {
+                Ok(None)
+            }
+            Ok(answer)
                 if matches!(
                     format,
                     ReplyFormat::Single {
@@ -319,7 +331,7 @@ impl Llm {
         original: &str,
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         format: ReplyFormat,
         boundaries: &crate::codes::EscapeBoundaries,
     ) -> ScopedSingleResult {
@@ -357,7 +369,7 @@ impl Llm {
         original: &str,
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         after_batch_cap: bool,
         boundaries: &crate::codes::EscapeBoundaries,
         require_groups: bool,
@@ -403,7 +415,7 @@ impl Llm {
         (masked, tokens): (&str, &[String]),
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         format: ReplyFormat,
     ) -> std::result::Result<Option<String>, SingleFailure> {
         let layout = self.request_layout();
@@ -435,7 +447,7 @@ impl Llm {
         original: &str,
         source_lang: &str,
         target_lang: &str,
-        context: Option<&str>,
+        context: RetryContext<'_>,
         format: ReplyFormat,
         boundaries: &crate::codes::EscapeBoundaries,
     ) -> ScopedSingleResult {
@@ -484,12 +496,13 @@ impl Llm {
         text: &str,
         original: &str,
         (source, target): (&str, &str),
-        context: Option<&str>,
+        context: RetryContext<'_>,
         note: &str,
         format: ReplyFormat,
     ) -> SingleResult {
         let layout = self.request_layout();
-        if let (SingleContext::UserBlock, Some(context)) = (layout.single_context, context) {
+        if let (SingleContext::UserBlock, Some(context)) = (layout.single_context, context.adjacent)
+        {
             user.push_str(&layout.render("single_context", &[("context", context)]));
         }
         if layout.single_input == SingleInput::InstructedText {
@@ -498,9 +511,19 @@ impl Llm {
         let Ok(input) = self.translation_input(&[text]) else {
             return Ok(None);
         };
-        let context = context.filter(|_| layout.single_context == SingleContext::TemplateKwarg);
+        let adjacent = context
+            .adjacent
+            .filter(|_| layout.single_context == SingleContext::TemplateKwarg);
         // An unsupported language pair already failed the line's first request.
-        let Ok(native) = self.native_turn(input.clone(), source, target, context, &[], true) else {
+        let Ok(native) = self.native_turn(
+            input.clone(),
+            source,
+            target,
+            adjacent,
+            &[],
+            true,
+            context.exchange,
+        ) else {
             return Ok(None);
         };
         if layout.answer == RequestAnswer::JsonArray {

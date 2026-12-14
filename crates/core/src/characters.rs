@@ -1,9 +1,17 @@
 //! Character context shared by Translate, the editor and scene-based review.
 
-use crate::config::Settings;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod clues;
+#[cfg(test)]
+mod guess_tests;
+#[cfg(test)]
+mod typed_label_tests;
+mod typed_labels;
+
+use crate::{config::Settings, llm::CharacterExchange};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -47,6 +55,7 @@ pub struct Row {
     pub name: String,
     pub target_name: String,
     pub pronouns: String,
+    pub pronoun_source: &'static str,
     pub note: String,
     pub spoken: usize,
     pub mentioned: usize,
@@ -59,27 +68,146 @@ struct Candidate {
     mentioned: usize,
     spoken_examples: Vec<String>,
     mentioned_examples: Vec<(Option<String>, String)>,
+    guess: Option<clues::Guess>,
 }
 
 /// Character candidates and per-line mentions derived from the game's scan.
 /// Depends only on the game files, not on the per-pair resource file, so a
 /// play session builds it once and shares it across Auto fix rounds.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Scanned {
     candidates: BTreeMap<String, Candidate>,
     names_by_line: HashMap<String, Vec<String>>,
+    mentions_by_line: HashMap<String, Vec<String>>,
+    typed_speakers: HashMap<String, String>,
+    matcher: NameMatcher,
+}
+
+#[cfg(test)]
+impl PartialEq for Scanned {
+    fn eq(&self, other: &Self) -> bool {
+        self.candidates == other.candidates
+            && self.names_by_line == other.names_by_line
+            && self.mentions_by_line == other.mentions_by_line
+            && self.typed_speakers == other.typed_speakers
+    }
+}
+
+#[derive(Debug)]
+struct NameAlias {
+    text: String,
+    names: BTreeSet<String>,
+    word: Option<regex::Regex>,
+}
+
+#[derive(Debug)]
+struct NameMatcher {
+    set: regex::RegexSet,
+    aliases: Vec<NameAlias>,
+    aliases_by_first: HashMap<char, Vec<usize>>,
+    actor_codes: regex::Regex,
+    actors_by_id: HashMap<usize, String>,
+}
+
+impl NameMatcher {
+    fn appearances(&self, text: &str, label_end: usize) -> (Vec<&str>, usize) {
+        let mut matches: Vec<_> = self
+            .set
+            .matches(text)
+            .iter()
+            .flat_map(|i| {
+                let alias = &self.aliases[i];
+                let start = match &alias.word {
+                    Some(word) => word.find_iter(text).last().map(|hit| hit.start()),
+                    None => text.rfind(&alias.text),
+                }
+                .expect("matched name");
+                alias
+                    .names
+                    .iter()
+                    .map(move |name| (start, start + alias.text.len(), name.as_str()))
+            })
+            .collect();
+        matches.extend(self.actor_codes.captures_iter(text).filter_map(|capture| {
+            let name = self.actors_by_id.get(&capture[1].parse::<usize>().ok()?)?;
+            let hit = capture.get(0)?;
+            Some((hit.start(), hit.end(), name.as_str()))
+        }));
+        matches.sort_unstable();
+        let label_names = matches.partition_point(|(start, _, _)| *start < label_end);
+        (
+            matches.into_iter().map(|(_, _, name)| name).collect(),
+            label_names,
+        )
+    }
+}
+
+struct LineMatch<'a> {
+    names: Vec<&'a str>,
+    label_names: usize,
+    typed_speaker: Option<&'a str>,
+    body: &'a str,
+    bare_name: bool,
+}
+
+fn scan_lines<'a>(
+    lines: &[&'a scene::Line],
+    matcher: &'a NameMatcher,
+    rules: Option<&crate::runtime::GenderClues>,
+    counts: &mut clues::Counts<'a>,
+    mut apply: impl FnMut(usize, &'a scene::Line, LineMatch<'a>),
+) {
+    let mut start = 0;
+    for message in lines.chunk_by(|left, right| typed_labels::same_message(left, right)) {
+        let mut typed_speaker = None;
+        for (offset, &line) in message.iter().enumerate() {
+            let mut label_end = 0;
+            if let Some((name, end)) = typed_labels::for_row(matcher, line) {
+                typed_speaker = Some(name);
+                label_end = end;
+            }
+            let body = &line.source[label_end..];
+            let (names, label_names) = matcher.appearances(&line.source, label_end);
+            let speaker = typed_speaker.or_else(|| line.speaker.as_ref()?.name.as_deref());
+            if let Some(rules) = rules {
+                counts.record(rules, body, speaker, &names[label_names..]);
+            }
+            if !names.is_empty() || speaker.is_some() {
+                let bare_name =
+                    !names.is_empty() && typed_labels::is_bare_name(matcher, &line.source);
+                apply(
+                    start + offset,
+                    line,
+                    LineMatch {
+                        names,
+                        label_names,
+                        typed_speaker,
+                        body,
+                        bare_name,
+                    },
+                );
+            }
+        }
+        start += message.len();
+    }
 }
 
 impl Scanned {
-    pub(crate) fn new(game: &Game, scenes: &[Scene], labels: &BTreeSet<String>) -> Result<Self> {
+    pub(crate) fn new(
+        game: &Game,
+        source: &str,
+        scenes: &[Scene],
+        labels: &BTreeSet<String>,
+    ) -> Result<Self> {
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
-        Self::new_with_threads(game, scenes, labels, threads)
+        Self::new_with_threads(game, source, scenes, labels, threads)
     }
 
     pub(crate) fn new_with_threads(
         game: &Game,
+        source: &str,
         scenes: &[Scene],
         labels: &BTreeSet<String>,
         threads: usize,
@@ -125,114 +253,141 @@ impl Scanned {
                 escaped
             }
         });
-        let matcher = regex::RegexSet::new(patterns).context("building character name index")?;
+        let set = regex::RegexSet::new(patterns).context("building character name index")?;
+        let aliases = set
+            .patterns()
+            .iter()
+            .zip(aliases)
+            .map(|(pattern, (text, names))| {
+                let word = (text.chars().count() == 1)
+                    .then(|| regex::Regex::new(pattern))
+                    .transpose()?;
+                Ok(NameAlias { text, names, word })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut aliases_by_first = HashMap::<char, Vec<usize>>::new();
+        for (index, alias) in aliases.iter().enumerate() {
+            if let Some(first) = alias.text.chars().next() {
+                aliases_by_first.entry(first).or_default().push(index);
+            }
+        }
+        for indices in aliases_by_first.values_mut() {
+            indices.sort_unstable_by_key(|&index| std::cmp::Reverse(aliases[index].text.len()));
+        }
+        let matcher = NameMatcher {
+            set,
+            aliases,
+            aliases_by_first,
+            actor_codes: regex::Regex::new(r"\\[Nn]\[([0-9]+)\]").expect("actor code pattern"),
+            actors_by_id,
+        };
         let mut names_by_line = HashMap::new();
-        let actor_codes = regex::Regex::new(r"\\[Nn]\[([0-9]+)\]").expect("actor code pattern");
+        let mut mentions_by_line = HashMap::new();
+        let mut typed_speakers = HashMap::new();
         let lines: Vec<&scene::Line> = scenes
             .iter()
             .flat_map(|scene| &scene.lines)
             .filter(|line| !line.name)
             .collect();
         let workers = threads.clamp(1, 16);
-        fn match_line<'a>(
-            line: &'a scene::Line,
-            matcher: &regex::RegexSet,
-            aliases: &'a [(String, BTreeSet<String>)],
-            actor_codes: &regex::Regex,
-            actors_by_id: &'a HashMap<usize, String>,
-        ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
-            let speaker = line
+        let rules = crate::runtime::gender_clues(source)?;
+        let mut counts = clues::Counts::default();
+        let mut apply_match = |line: &scene::Line, matched: LineMatch<'_>| {
+            let original_speaker = line
                 .speaker
                 .as_ref()
                 .and_then(|speaker| speaker.name.as_deref());
-            let mentioned: BTreeSet<&'a str> = matcher
-                .matches(&line.source)
+            let mut people: BTreeSet<_> = matched
+                .names
                 .iter()
-                .flat_map(|index| aliases[index].1.iter().map(String::as_str))
-                .chain(
-                    actor_codes
-                        .captures_iter(&line.source)
-                        .filter_map(|capture| {
-                            actors_by_id
-                                .get(&capture[1].parse::<usize>().ok()?)
-                                .map(String::as_str)
-                        }),
-                )
+                .copied()
+                .chain(original_speaker)
                 .collect();
-            let people: BTreeSet<&'a str> = mentioned.iter().copied().chain(speaker).collect();
-            (mentioned, people)
-        }
-        let mut apply_match =
-            |line: &scene::Line, mentioned: BTreeSet<&str>, people: BTreeSet<&str>| {
-                if people.is_empty() {
-                    return;
-                }
-                let speaker = line
-                    .speaker
-                    .as_ref()
-                    .and_then(|speaker| speaker.name.as_deref());
-                for &name in &people {
-                    let candidate = candidates.get_mut(name).expect("known character");
-                    let speaking = speaker == Some(name);
-                    candidate.spoken += usize::from(speaking);
-                    candidate.mentioned += usize::from(mentioned.contains(name));
-                    let excerpt: String = line.source.chars().take(200).collect();
-                    if speaking {
-                        if candidate.spoken_examples.len() < 4
-                            && !candidate.spoken_examples.contains(&excerpt)
-                        {
-                            candidate.spoken_examples.push(excerpt);
-                        }
-                    } else if candidate.mentioned_examples.len() < 8
-                        && !candidate
-                            .mentioned_examples
-                            .iter()
-                            .any(|(_, text)| text == &excerpt)
+            if !people.is_empty() {
+                names_by_line.insert(
+                    line.key.clone(),
+                    people.iter().map(|name| (*name).to_owned()).collect(),
+                );
+            }
+            let mentioned = if matched.bare_name {
+                &matched.names[..]
+            } else {
+                &matched.names[matched.label_names..]
+            };
+            if !mentioned.is_empty() && !matched.bare_name {
+                mentions_by_line.insert(
+                    line.key.clone(),
+                    mentioned.iter().map(|name| (*name).to_owned()).collect(),
+                );
+            }
+            let mut speaker = original_speaker;
+            if let Some(name) = matched.typed_speaker {
+                typed_speakers.insert(line.key.clone(), name.to_owned());
+                speaker = (!matched.body.trim().is_empty()).then_some(name);
+                people.retain(|name| mentioned.contains(name));
+                people.extend(speaker);
+            }
+            for &name in &people {
+                let candidate = candidates.get_mut(name).expect("known character");
+                let speaking = speaker == Some(name);
+                candidate.spoken += usize::from(speaking);
+                candidate.mentioned += usize::from(mentioned.contains(&name));
+                if speaking {
+                    if candidate.spoken_examples.len() >= 4 {
+                        continue;
+                    }
+                    let excerpt: String = matched.body.chars().take(200).collect();
+                    if !candidate.spoken_examples.contains(&excerpt) {
+                        candidate.spoken_examples.push(excerpt);
+                    }
+                } else if candidate.mentioned_examples.len() < 8 && !matched.body.trim().is_empty()
+                {
+                    let excerpt: String = matched.body.chars().take(200).collect();
+                    if !candidate
+                        .mentioned_examples
+                        .iter()
+                        .any(|(_, text)| text == &excerpt)
                     {
                         candidate
                             .mentioned_examples
                             .push((speaker.map(str::to_owned), excerpt));
                     }
                 }
-                names_by_line.insert(
-                    line.key.clone(),
-                    people.into_iter().map(str::to_owned).collect(),
-                );
-            };
+            }
+        };
 
         if workers <= 1 || lines.len() < 512 {
-            for line in lines {
-                let (mentioned, people) =
-                    match_line(line, &matcher, &aliases, &actor_codes, &actors_by_id);
-                apply_match(line, mentioned, people);
-            }
+            scan_lines(&lines, &matcher, rules, &mut counts, |_, line, matched| {
+                apply_match(line, matched)
+            });
         } else {
             let chunk_size = lines.len().div_ceil(workers);
             let matcher_ref = &matcher;
-            let aliases_ref = &aliases;
-            let codes_ref = &actor_codes;
-            let actors_ref = &actors_by_id;
+            let mut ranges = Vec::new();
+            let mut start = 0;
+            while start < lines.len() {
+                let mut end = (start + chunk_size).min(lines.len());
+                while end < lines.len() && typed_labels::same_message(lines[end - 1], lines[end]) {
+                    end += 1;
+                }
+                ranges.push((start, &lines[start..end]));
+                start = end;
+            }
             let chunks: Vec<_> = std::thread::scope(|scope| {
-                let handles: Vec<_> = lines
-                    .chunks(chunk_size)
-                    .enumerate()
-                    .map(|(chunk_idx, chunk)| {
-                        let base = chunk_idx * chunk_size;
+                let handles: Vec<_> = ranges
+                    .into_iter()
+                    .map(|(base, chunk)| {
                         scope.spawn(move || {
                             let mut out = Vec::new();
-                            for (offset, &line) in chunk.iter().enumerate() {
-                                let (mentioned, people) = match_line(
-                                    line,
-                                    matcher_ref,
-                                    aliases_ref,
-                                    codes_ref,
-                                    actors_ref,
-                                );
-                                if !people.is_empty() {
-                                    out.push((base + offset, mentioned, people));
-                                }
-                            }
-                            out
+                            let mut counts = clues::Counts::default();
+                            scan_lines(
+                                chunk,
+                                matcher_ref,
+                                rules,
+                                &mut counts,
+                                |offset, _, matched| out.push((base + offset, matched)),
+                            );
+                            (out, counts)
                         })
                     })
                     .collect();
@@ -241,15 +396,30 @@ impl Scanned {
                     .map(|h| h.join().expect("characters scan worker"))
                     .collect()
             });
-            for chunk in chunks {
-                for (line_idx, mentioned, people) in chunk {
-                    apply_match(lines[line_idx], mentioned, people);
+            for (chunk, chunk_counts) in chunks {
+                for (line_idx, matched) in chunk {
+                    apply_match(lines[line_idx], matched);
                 }
+                counts.merge(chunk_counts);
+            }
+        }
+        if let Some(rules) = rules {
+            for (name, candidate) in &mut candidates {
+                candidate.guess = counts.guess(
+                    rules,
+                    name,
+                    &candidate.profile,
+                    candidate.spoken,
+                    candidate.mentioned,
+                );
             }
         }
         Ok(Self {
             candidates,
             names_by_line,
+            mentions_by_line,
+            typed_speakers,
+            matcher,
         })
     }
 }
@@ -258,6 +428,48 @@ pub(crate) struct Index {
     scanned: std::sync::Arc<Scanned>,
     file: ResourceFile,
     path: std::path::PathBuf,
+    exchange_profile: Option<&'static crate::runtime::PromptProfile>,
+    exchange_neighbours: HashMap<String, Vec<String>>,
+}
+
+/// The earlier lines represented in the native adjacent context, nearest first.
+fn exchange_neighbours(
+    scenes: &[Scene],
+    selected: Option<&HashSet<String>>,
+    cap: usize,
+    has_mentions: impl Fn(&str) -> bool,
+) -> HashMap<String, Vec<String>> {
+    let mut neighbours = HashMap::new();
+    for scene in scenes {
+        for (idx, line) in scene.lines.iter().enumerate() {
+            let earlier = &scene.lines[idx.saturating_sub(2)..idx];
+            if selected.is_some_and(|selected| !selected.contains(&line.source))
+                || !earlier.iter().any(|line| has_mentions(&line.key))
+            {
+                continue;
+            }
+            let mut start = "before: ".len();
+            let mut keys: Vec<_> = earlier
+                .iter()
+                .filter(|line| !line.source.trim().is_empty())
+                .take_while(|line| {
+                    let visible = start < cap;
+                    start += crate::pipeline::plan::adjacent_text(&line.source)
+                        .chars()
+                        .count()
+                        + " / ".len();
+                    visible
+                })
+                .filter(|line| has_mentions(&line.key))
+                .map(|line| line.key.clone())
+                .collect();
+            keys.reverse();
+            if !keys.is_empty() {
+                neighbours.insert(line.key.clone(), keys);
+            }
+        }
+    }
+    neighbours
 }
 
 fn explicit_pronouns(profile: &str) -> Option<&'static str> {
@@ -316,6 +528,8 @@ impl Index {
             scanned,
             file,
             path,
+            exchange_profile: None,
+            exchange_neighbours: HashMap::new(),
         }
     }
 
@@ -325,7 +539,7 @@ impl Index {
         scenes: &[Scene],
         labels: &BTreeSet<String>,
     ) -> Result<Self> {
-        let scanned = std::sync::Arc::new(Scanned::new(game, scenes, labels)?);
+        let scanned = std::sync::Arc::new(Scanned::new(game, pair.0, scenes, labels)?);
         let path = resources::resource_path(game, pair.0, pair.1)?;
         let file = resources::read_resource_file(&path)?;
         Ok(Self::from_scanned(scanned, path, file))
@@ -339,28 +553,36 @@ impl Index {
         explicit_pronouns(&self.scanned.candidates.get(name)?.profile)
     }
 
-    fn value(&self, name: &str) -> &str {
+    fn value(&self, name: &str) -> (&str, &'static str) {
         let saved = self.saved(name);
         let annotation = saved.and_then(|entry| entry.pronouns.as_ref());
         annotation
             .filter(|entry| entry.authority == Authority::User)
-            .map(|entry| entry.value.as_str())
-            .or_else(|| self.data_pronouns(name))
+            .map(|entry| {
+                let value = entry.value.as_str();
+                (value, if value == "unknown" { "" } else { "user" })
+            })
+            .or_else(|| self.data_pronouns(name).map(|value| (value, "game")))
             .or_else(|| {
                 annotation
                     .filter(|entry| {
-                        entry.authority != Authority::Inferred
-                            || entry
+                        entry.authority == Authority::Inferred
+                            && entry.value != "unknown"
+                            && entry
                                 .confidence
                                 .is_some_and(|confidence| confidence >= 0.75)
                     })
-                    .map(|entry| entry.value.as_str())
+                    .map(|entry| (entry.value.as_str(), "model"))
             })
-            .unwrap_or("unknown")
+            .or_else(|| {
+                let guess = self.scanned.candidates.get(name)?.guess?;
+                Some((guess.value(), "guess"))
+            })
+            .unwrap_or(("unknown", ""))
     }
 
     pub(crate) fn pronouns(&self, name: &str) -> Option<&str> {
-        let value = self.value(name);
+        let (value, _) = self.value(name);
         (value != "unknown").then_some(value)
     }
 
@@ -394,7 +616,7 @@ impl Index {
         names
             .into_iter()
             .filter_map(|name| {
-                let value = self.value(name);
+                let (value, _) = self.value(name);
                 (value != "unknown").then(|| format!("{} ({value})", self.target_name(name, cache)))
             })
             .collect()
@@ -403,11 +625,148 @@ impl Index {
     pub(crate) fn changed(&self, key: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         self.names(key)
             .iter()
-            .filter_map(|name| {
-                let time = self.saved(name)?.pronouns.as_ref()?.changed_at.as_deref()?;
-                chrono::DateTime::parse_from_rfc3339(time).ok()
-            })
+            .filter_map(|name| self.pronoun_change(name))
             .max()
+    }
+
+    fn pronoun_change(&self, name: &str) -> Option<DateTime<FixedOffset>> {
+        let time = self.saved(name)?.pronouns.as_ref()?.changed_at.as_deref()?;
+        DateTime::parse_from_rfc3339(time).ok()
+    }
+
+    pub(crate) fn configure_exchanges(
+        &mut self,
+        profile: Option<&'static crate::runtime::PromptProfile>,
+        pair: (&str, &str),
+        scenes: &[Scene],
+        selected: Option<&HashSet<String>>,
+    ) {
+        self.exchange_profile = profile.filter(|profile| {
+            profile
+                .character_exchange
+                .as_ref()
+                .is_some_and(|exchange| exchange.applies(pair))
+        });
+        self.exchange_neighbours = self
+            .exchange_profile
+            .filter(|profile| {
+                profile.layout.adjacent_context == crate::runtime::ContextPlacement::TemplateKwarg
+            })
+            .map_or_else(HashMap::new, |profile| {
+                exchange_neighbours(
+                    scenes,
+                    selected,
+                    profile
+                        .context_budget_chars
+                        .min(profile.context.adjacent_chars_per_string),
+                    |key| self.scanned.mentions_by_line.contains_key(key),
+                )
+            });
+    }
+
+    pub(crate) fn uses_exchange(&self) -> bool {
+        self.exchange_profile.is_some()
+    }
+
+    fn exchange_subject<'a>(
+        &'a self,
+        source: &str,
+        line: Option<&scene::Line>,
+        speaker: Option<&str>,
+        with_context: bool,
+    ) -> Option<&'a str> {
+        let actor = line
+            .and_then(|line| line.speaker.as_ref()?.actor_id)
+            .and_then(|id| self.scanned.matcher.actors_by_id.get(&id))
+            .map(String::as_str);
+        let drawn_label = if line.is_none() && speaker.is_none() {
+            typed_labels::read(&self.scanned.matcher, source, false, None)
+        } else {
+            None
+        };
+        let typed_speaker = drawn_label.map(|(name, _)| name).or_else(|| {
+            self.scanned
+                .typed_speakers
+                .get(&line?.key)
+                .map(String::as_str)
+        });
+        let differs = |name: &&str| match typed_speaker {
+            Some(typed) => *name != typed,
+            None => Some(*name) != speaker && Some(*name) != actor,
+        };
+        let mentions = |key| {
+            self.scanned
+                .mentions_by_line
+                .get(key)
+                .into_iter()
+                .flatten()
+                .rev()
+                .map(String::as_str)
+        };
+        match line {
+            Some(line) => std::iter::once(&line.key)
+                .chain(
+                    self.exchange_neighbours
+                        .get(&line.key)
+                        .filter(|_| with_context)
+                        .into_iter()
+                        .flatten(),
+                )
+                .flat_map(mentions)
+                .find(differs),
+            None => {
+                let label_end = drawn_label.map_or(0, |(_, end)| end);
+                if label_end == 0 && typed_labels::is_bare_name(&self.scanned.matcher, source) {
+                    return None;
+                }
+                let (names, label_names) = self.scanned.matcher.appearances(source, label_end);
+                names.into_iter().skip(label_names).rev().find(differs)
+            }
+        }
+    }
+
+    pub(crate) fn exchange_source(
+        &self,
+        source: &str,
+        line: Option<&scene::Line>,
+        speaker: Option<&str>,
+        with_context: bool,
+    ) -> Option<&str> {
+        let exchange = self.exchange_profile?.character_exchange.as_ref()?;
+        let name = self.exchange_subject(source, line, speaker, with_context)?;
+        exchange.templates(self.pronouns(name)?)?;
+        exchange.safe_text(name).then_some(name)
+    }
+
+    pub(crate) fn exchange_for(
+        &self,
+        name: &str,
+        cache: &TranslationCache,
+    ) -> Option<CharacterExchange> {
+        let exchange = self.exchange_profile?.character_exchange.as_ref()?;
+        let target = self.target_name(name, cache);
+        if target.trim().is_empty()
+            || target.trim() == name.trim()
+            || crate::scriptcheck::has_script_of(target, &cache.source_lang)
+            || !exchange.safe_text(target)
+        {
+            return None;
+        }
+        let (user, assistant) = exchange.templates(self.pronouns(name)?)?;
+        Some(CharacterExchange {
+            user: user.replace("{source}", name),
+            assistant: assistant.replace("{target}", target),
+        })
+    }
+
+    pub(crate) fn exchange_changed(&self, line: &scene::Line) -> Option<DateTime<FixedOffset>> {
+        self.exchange_neighbours.get(&line.key)?;
+        let speaker = line
+            .speaker
+            .as_ref()
+            .and_then(|speaker| speaker.name.as_deref());
+        let name = self.exchange_subject(&line.source, Some(line), speaker, true)?;
+        self.pronoun_change(name)
     }
 
     pub(crate) fn kept_names(&self) -> Vec<&str> {
@@ -503,16 +862,20 @@ impl Index {
         self.scanned
             .candidates
             .iter()
-            .map(|(name, candidate)| Row {
-                name: name.clone(),
-                target_name: self.target_name(name, cache).into(),
-                pronouns: self.value(name).into(),
-                note: self
-                    .saved(name)
-                    .and_then(|entry| entry.pronouns.as_ref())
-                    .map_or_else(String::new, |entry| entry.note.clone()),
-                spoken: candidate.spoken,
-                mentioned: candidate.mentioned,
+            .map(|(name, candidate)| {
+                let (pronouns, pronoun_source) = self.value(name);
+                Row {
+                    name: name.clone(),
+                    target_name: self.target_name(name, cache).into(),
+                    pronouns: pronouns.into(),
+                    pronoun_source,
+                    note: self
+                        .saved(name)
+                        .and_then(|entry| entry.pronouns.as_ref())
+                        .map_or_else(String::new, |entry| entry.note.clone()),
+                    spoken: candidate.spoken,
+                    mentioned: candidate.mentioned,
+                }
             })
             .collect()
     }
@@ -721,6 +1084,36 @@ pub fn set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pronoun_edits_preserve_the_version_one_resource_fields() {
+        let home = crate::runtime::tests::TestHome::new();
+        let game = Game {
+            path: home.path().to_owned(),
+            engine: crate::engine::EngineKind::Mz,
+            exe: None,
+            title: String::new(),
+            js_base: "js".into(),
+            data_base: "data".into(),
+        };
+        let pair = ("Japanese", "English");
+        let name = "トリオ";
+        set(&game, pair, name, Some("he"), Some("Guide")).unwrap();
+        set(&game, pair, name, Some("she"), None).unwrap();
+
+        let path = resources::resource_path(&game, pair.0, pair.1).unwrap();
+        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(file["version"], 1);
+        let pronouns = &file["resources"]["character_sheet"][text_key(name)]["pronouns"];
+        let known = json!({
+            "value": "she",
+            "authority": "user",
+            "note": "Guide",
+            "changed_at": pronouns["changed_at"],
+        });
+        assert!(known["changed_at"].is_string());
+        assert_eq!(pronouns, &known);
+    }
 
     #[test]
     fn profiles_only_supply_unambiguous_explicit_sets() {

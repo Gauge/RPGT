@@ -307,7 +307,16 @@ impl Llm {
         };
         if arr.len() == strings.len() {
             self.note_batch_time(strings.len());
-            return Ok(arr.into_iter().map(|answer| Ok(Some(answer))).collect());
+            let exchange = native.as_ref().and_then(|turn| turn.exchange);
+            return Ok(arr
+                .into_iter()
+                .map(|answer| {
+                    Ok(
+                        (!exchange.is_some_and(|exchange| exchange.echoed_by(&answer)))
+                            .then_some(answer),
+                    )
+                })
+                .collect());
         }
         wire(&format!(
             "  ⇢ {} answers for {} strings: {}",

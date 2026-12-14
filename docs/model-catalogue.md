@@ -13,6 +13,9 @@ Users with no AI setup can pick a model from a short list and translate a game; 
 
 ## Catalogue schema
 
+[`catalogue/gender-clues.json`](../catalogue/gender-clues.json) contains the
+source-language patterns used to guess [character pronouns](characters.md).
+
 Entries live in [`catalogue/models.json`](../catalogue/models.json) under `models` (`version: 1`). Keep `fixture: true` only on the synthetic fixture; omit it for release models.
 
 | Field | Meaning |
@@ -48,6 +51,14 @@ Dedicated translation models translate system instructions if sent as chat. A pr
 | `glossary_kwarg` | Optional option for line terms as `[{"source", "target"}]`. |
 | `user_template` | Optional user message wrapper (`{text}`, `{src}`, `{tgt}`); allows empty `template_kwargs` so the profile works on any chat endpoint without `chat_template_kwargs`. |
 | `marker_retry_template` | Optional retry wrapper for `§N§`-marked lines after a failed first reply (requires `user_template`). |
+
+The optional profile-level `character_exchange` is supported by native
+single-line translation profiles with one matching `direction`. It defines
+`he` and `she` exchanges, each with a `source` template containing
+`{source}` and a `target` template containing `{target}`. The profiles list
+`reserved_tokens` that names must avoid. Both messages count toward
+`context_budget_chars` alongside adjacent context. The target name can come
+from an earlier request in the same translation run.
 
 `§N§` markers, single-line recovery, and program checks still apply. Run `cargo test runtime::catalogue` to validate embedded files, profile links, pins, and tiers.
 

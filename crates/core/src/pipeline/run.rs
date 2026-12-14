@@ -407,13 +407,18 @@ pub(super) fn translate_game_inner(
         Some(scan) => scan.characters(g, (&src, &tgt))?,
         None => match preloaded_resources {
             Some((path, file)) => {
-                let scanned =
-                    std::sync::Arc::new(characters::Scanned::new(g, scenes, &ex.name_box_names)?);
+                let scanned = std::sync::Arc::new(characters::Scanned::new(
+                    g,
+                    &src,
+                    scenes,
+                    &ex.name_box_names,
+                )?);
                 characters::Index::from_scanned(scanned, path, file)
             }
             None => characters::Index::new(g, (&src, &tgt), scenes, &ex.name_box_names)?,
         },
     };
+    characters.configure_exchanges(configured_profile, (&src, &tgt), scenes, scope.selected());
     profile_stage("characters", log);
     let resume = ctl.resume();
     let plan::CachePlan {
@@ -628,7 +633,11 @@ pub(super) fn translate_game_inner(
     characters.prepare(judge, || ctl.cancelled(), log)?;
     profile_stage("model_and_character_preparation", log);
 
-    let kept_names = characters.kept_names();
+    // An endpoint can select a served model when the configured name is empty.
+    let active_profile = llm.prompt_profile();
+    if active_profile.map(|profile| &profile.id) != configured_profile.map(|profile| &profile.id) {
+        characters.configure_exchanges(active_profile, (&src, &tgt), scenes, scope.selected());
+    }
     let planner = plan::BatchPlanner {
         priority: &priority,
         lookahead: &lookahead_set,
@@ -651,7 +660,9 @@ pub(super) fn translate_game_inner(
         title: title.as_deref(),
         limits: llm.batch_limits(),
         with_context: !llm.retry_context("A").is_empty(),
+        ctl,
     });
+    let kept_names = characters.kept_names();
     if let Some((pieces, packed)) = joined {
         log(&format!(
             "Batches: joined {} scene batches into {} full requests",
@@ -690,7 +701,7 @@ pub(super) fn translate_game_inner(
     ctl.progress.total.store(batches.len(), Relaxed);
     let dependencies: Vec<_> = batches
         .iter()
-        .map(|batch| BatchDependencies::new(batch, &characters, &glossary_matcher))
+        .map(|batch| BatchDependencies::new(batch, &characters, &glossary_matcher, ctl))
         .collect();
     ctl.progress.processed.store(0, Relaxed);
     ctl.progress

@@ -232,6 +232,7 @@ fn display_context_ab() {
                         speakers: &speakers,
                         characters: &[],
                         shown: &shown,
+                        exchanges: &[],
                     },
                     0,
                 );

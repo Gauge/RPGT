@@ -575,6 +575,7 @@ fn request_layout_wire_goldens() {
                 speakers: &[Some("Guide".into()), None][..width],
                 characters: &["Guide (they/them)".into()],
                 shown: &[Some("battle log (Scene_Battle)".into()), None][..width],
+                exchanges: &[],
             },
             0,
         )
@@ -770,6 +771,7 @@ fn line_backend_profile() -> &'static PromptProfile {
         p["layout"]["single_context"] = json!("none");
         p["layout"]["improve"] = json!("conversation");
         p.as_object_mut().unwrap().remove("request");
+        p.as_object_mut().unwrap().remove("character_exchange");
         p.as_object_mut().unwrap().remove("batch_output_multiplier");
         p["single_output_guard"] = json!(false);
     })
@@ -954,7 +956,7 @@ fn a_native_profile_sends_only_the_text_and_its_options() {
     assert!(llm.supports_pair("Japanese", "English"));
     assert!(!llm.supports_pair("English", "Japanese"));
     assert!(llm
-        .native_turn("x".into(), "Korean", "English", None, &[], false)
+        .native_turn("x".into(), "Korean", "English", None, &[], false, None)
         .is_err());
 }
 
@@ -1113,6 +1115,10 @@ fn improve_follows_the_translation_input_layout() {
     );
 
     let json_profile = leaked_profile(|profile| {
+        profile
+            .as_object_mut()
+            .unwrap()
+            .remove("character_exchange");
         profile["layout"]["input"] = "json-array".into();
         profile["layout"]["answer"] = "json-array".into();
         profile["output_constraint"] = "exact-array".into();
@@ -1142,7 +1148,15 @@ fn a_native_request_refuses_a_reversed_pair_before_sending() {
     )
     .unwrap();
     let error = llm
-        .native_turn("Hello".into(), "English", "Japanese", None, &[], false)
+        .native_turn(
+            "Hello".into(),
+            "English",
+            "Japanese",
+            None,
+            &[],
+            false,
+            None,
+        )
         .err()
         .unwrap()
         .to_string();
@@ -1250,6 +1264,7 @@ fn shown_system(profile: &str, shown: &[Option<String>]) -> String {
             speakers: &speakers,
             characters: &[],
             shown,
+            exchanges: &[],
         },
     };
     llm.scene_messages(batch).unwrap().0

@@ -742,8 +742,7 @@ pub(super) fn run_batches(
                             prof.ns_dispatch_other += t.elapsed().as_nanos() as u64;
                         }
                         let t_bp = prof.enabled.then(Instant::now);
-                        let prompt =
-                            BatchPrompt::new(scene_batch, characters, cache, &needs.terms, ctl);
+                        let prompt = BatchPrompt::new(scene_batch, characters, cache, needs, ctl);
                         if let Some(t) = t_bp {
                             prof.ns_batch_prompt += t.elapsed().as_nanos() as u64;
                         }

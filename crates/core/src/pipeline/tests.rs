@@ -310,6 +310,7 @@ fn a_batch_waits_for_earlier_name_writes_but_independent_batches_can_overlap() {
             reads: reads.iter().copied().collect(),
             writes: writes.iter().copied().collect(),
             terms: Vec::new(),
+            exchange_subjects: Vec::new(),
         };
     let requests = [
         batch(&[], &["Mara"]),
@@ -3033,12 +3034,22 @@ fn parallel_pre_dispatch_setup_matches_single_thread() {
     }
 
     // 2. characters::Scanned 1-thread vs 8-thread equivalence.
-    let scanned_1 =
-        crate::characters::Scanned::new_with_threads(&game, &scenes_1, &ex.name_box_names, 1)
-            .unwrap();
-    let scanned_8 =
-        crate::characters::Scanned::new_with_threads(&game, &scenes_1, &ex.name_box_names, 8)
-            .unwrap();
+    let scanned_1 = crate::characters::Scanned::new_with_threads(
+        &game,
+        "Japanese",
+        &scenes_1,
+        &ex.name_box_names,
+        1,
+    )
+    .unwrap();
+    let scanned_8 = crate::characters::Scanned::new_with_threads(
+        &game,
+        "Japanese",
+        &scenes_1,
+        &ex.name_box_names,
+        8,
+    )
+    .unwrap();
     assert_eq!(scanned_1, scanned_8);
 
     // 3. CachePlan + assess_locations 1-thread vs 8-thread equivalence (including overrides).

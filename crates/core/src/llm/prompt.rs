@@ -153,6 +153,42 @@ pub(super) fn append_context_block(
     }
 }
 
+/// An earlier translation exchange in the model's native chat format.
+#[derive(Clone)]
+pub(crate) struct CharacterExchange {
+    pub user: String,
+    pub assistant: String,
+}
+
+impl CharacterExchange {
+    pub(crate) fn fits(
+        &self,
+        profile: &crate::runtime::PromptProfile,
+        context_chars: usize,
+    ) -> bool {
+        self.user.chars().count() + self.assistant.chars().count()
+            <= profile.context_budget_chars.saturating_sub(context_chars)
+    }
+
+    pub(super) fn echoed_by(&self, answer: &str) -> bool {
+        let visible = crate::codes::display_text(answer);
+        let trimmed = visible.trim().trim_matches(['"', '\'']).trim();
+        let matches = |reference: &str| trimmed.split_whitespace().eq(reference.split_whitespace());
+        matches(&self.user)
+            || matches(&self.assistant)
+            || trimmed.split_whitespace().eq(self
+                .user
+                .split_whitespace()
+                .chain(self.assistant.split_whitespace()))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RetryContext<'a> {
+    pub adjacent: Option<&'a str>,
+    pub exchange: Option<&'a CharacterExchange>,
+}
+
 /// Metadata stays outside the strings that must be translated.
 #[derive(Clone, Copy, Default)]
 pub struct ScenePrompt<'a> {
@@ -160,13 +196,15 @@ pub struct ScenePrompt<'a> {
     pub characters: &'a [String],
     /// Where each on-screen line was drawn ("battle log (Scene_Battle)").
     pub shown: &'a [Option<String>],
+    pub(crate) exchanges: &'a [Option<CharacterExchange>],
 }
 
 impl ScenePrompt<'_> {
     pub(super) fn rows(self, range: std::ops::Range<usize>) -> Self {
         Self {
             speakers: self.speakers.get(range.clone()).unwrap_or_default(),
-            shown: self.shown.get(range).unwrap_or_default(),
+            shown: self.shown.get(range.clone()).unwrap_or_default(),
+            exchanges: self.exchanges.get(range).unwrap_or_default(),
             ..self
         }
     }
@@ -253,7 +291,10 @@ impl Llm {
         }
     }
 
-    pub(super) fn scene_native_turn(&self, batch: BatchRequest<'_>) -> Result<Option<NativeTurn>> {
+    pub(super) fn scene_native_turn<'a>(
+        &self,
+        batch: BatchRequest<'a>,
+    ) -> Result<Option<NativeTurn<'a>>> {
         if self.native_request().is_none() {
             return Ok(None);
         }
@@ -289,6 +330,7 @@ impl Llm {
             context,
             &terms,
             false,
+            batch.scene.exchanges.first().and_then(Option::as_ref),
         )
     }
 

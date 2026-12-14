@@ -28,6 +28,7 @@ pub use decode::parse_json_array;
 pub(crate) use decode::{echoes_speaker, failed_rows};
 pub(crate) use prompt::contains_prompt_instruction;
 pub use prompt::{build_system_prompt, ScenePrompt};
+pub(crate) use prompt::{CharacterExchange, RetryContext};
 pub(crate) use requests::thinking_request;
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
@@ -76,7 +77,7 @@ type SingleFn = fn(
     &str,
     &str,
     &str,
-    Option<&str>,
+    RetryContext<'_>,
     ReplyFormat,
     &crate::codes::EscapeBoundaries,
 ) -> ScopedSingleResult;
@@ -245,6 +246,7 @@ impl<'a> BatchRequest<'a> {
             speakers: self.scene.speakers.to_vec(),
             characters: self.scene.characters.to_vec(),
             shown: self.scene.shown.to_vec(),
+            exchanges: self.scene.exchanges.to_vec(),
         }
     }
 }
@@ -259,6 +261,7 @@ struct OwnedBatchRequest {
     speakers: Vec<Option<String>>,
     characters: Vec<String>,
     shown: Vec<Option<String>>,
+    exchanges: Vec<Option<CharacterExchange>>,
 }
 
 impl OwnedBatchRequest {
@@ -274,6 +277,7 @@ impl OwnedBatchRequest {
                 speakers: &self.speakers,
                 characters: &self.characters,
                 shown: &self.shown,
+                exchanges: &self.exchanges,
             },
         }
     }
@@ -286,9 +290,10 @@ pub(crate) type SceneReplies = Vec<Result<Option<String>>>;
 /// One translation request in a dedicated model's own shape: the text, or the
 /// card's frame around it, as the user message, and the model's options as
 /// chat template arguments.
-struct NativeTurn {
+struct NativeTurn<'a> {
     text: String,
     kwargs: Map<String, Value>,
+    exchange: Option<&'a CharacterExchange>,
 }
 
 pub struct Llm {

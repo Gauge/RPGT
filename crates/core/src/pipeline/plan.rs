@@ -1,5 +1,6 @@
 //! Select sources, separate prompt context from text, and schedule batches.
 
+use super::request::row_exchange_subject;
 use super::scene::{Line, Scene};
 use super::verify::assess_with;
 use super::{assess, Ctl};
@@ -94,53 +95,42 @@ pub fn file_positions(ex: &Extraction) -> (HashMap<String, Vec<String>>, FirstPo
 }
 
 /// "before: … / … | after: … / …" around index `idx`.
-pub fn adjacency_context(lst: &[String], idx: usize) -> String {
-    let mask = |x: &str| -> String {
-        let m = mask_codes(x).0;
-        let mut s: String = m.chars().take(60).collect();
-        s = s.replace('\n', " ");
-        s
+pub fn adjacency_context(lst: &[impl AsRef<str>], idx: usize) -> String {
+    let before = lst[idx.saturating_sub(2)..idx].iter().map(AsRef::as_ref);
+    let after = lst[idx + 1..(idx + 3).min(lst.len())]
+        .iter()
+        .map(AsRef::as_ref);
+    let block = |heading, lines: Vec<_>| {
+        (!lines.is_empty()).then(|| format!("{heading}: {}", lines.join(" / ")))
     };
-    let lo = idx.saturating_sub(2);
-    let before: Vec<String> = lst[lo..idx]
-        .iter()
-        .filter(|x| !x.trim().is_empty())
-        .rev()
-        .take(2)
-        .cloned()
-        .collect::<Vec<_>>()
+    let before = block(
+        "before",
+        before
+            .filter(|text| !text.trim().is_empty())
+            .map(adjacent_text)
+            .collect(),
+    );
+    let after = block(
+        "after",
+        after
+            .filter(|text| !text.trim().is_empty())
+            .map(adjacent_text)
+            .collect(),
+    );
+    before
         .into_iter()
-        .rev()
-        .collect();
-    let hi = (idx + 3).min(lst.len());
-    let after: Vec<String> = lst[idx + 1..hi]
-        .iter()
-        .filter(|x| !x.trim().is_empty())
-        .take(2)
-        .cloned()
-        .collect();
-    let mut parts: Vec<String> = Vec::new();
-    if !before.is_empty() {
-        parts.push(format!(
-            "before: {}",
-            before
-                .iter()
-                .map(|x| mask(x))
-                .collect::<Vec<_>>()
-                .join(" / ")
-        ));
-    }
-    if !after.is_empty() {
-        parts.push(format!(
-            "after: {}",
-            after
-                .iter()
-                .map(|x| mask(x))
-                .collect::<Vec<_>>()
-                .join(" / ")
-        ));
-    }
-    parts.join(" | ")
+        .chain(after)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+pub(crate) fn adjacent_text(source: &str) -> String {
+    let masked = mask_codes(source).0;
+    masked
+        .chars()
+        .take(60)
+        .collect::<String>()
+        .replace('\n', " ")
 }
 
 /// Group pending strings by source file, preserving in-file order: batching
@@ -603,6 +593,7 @@ pub(super) struct BatchDependencies<'a> {
     pub(super) writes: HashSet<&'a str>,
     pub(super) reads: HashSet<&'a str>,
     pub(super) terms: Vec<&'a str>,
+    pub(super) exchange_subjects: Vec<Option<&'a str>>,
 }
 
 impl<'a> BatchDependencies<'a> {
@@ -610,15 +601,25 @@ impl<'a> BatchDependencies<'a> {
         batch: &'a SceneBatch<'_>,
         characters: &'a characters::Index,
         glossary: &GlossaryMatcher<'a>,
+        ctl: &Ctl,
     ) -> Self {
         let terms = glossary.match_batch(&batch.texts);
         let mut reads: HashSet<_> = terms.iter().copied().collect();
         for idx in 0..batch.texts.len() {
             reads.extend(Self::line_names(batch, idx, characters));
         }
+        let exchange_subjects = if characters.uses_exchange() {
+            (0..batch.texts.len())
+                .map(|idx| row_exchange_subject(batch, idx, characters, ctl))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        reads.extend(exchange_subjects.iter().flatten().copied());
         Self {
             reads,
             terms,
+            exchange_subjects,
             writes: batch
                 .texts
                 .iter()
@@ -634,12 +635,14 @@ impl<'a> BatchDependencies<'a> {
         idx: usize,
         characters: &'a characters::Index,
         glossary: &GlossaryMatcher<'a>,
+        ctl: &Ctl,
     ) -> HashSet<&'a str> {
         let source = &batch.texts[idx];
         glossary
             .match_line(source)
             .into_iter()
             .chain(Self::line_names(batch, idx, characters))
+            .chain(row_exchange_subject(batch, idx, characters, ctl))
             .collect()
     }
 
@@ -669,87 +672,6 @@ pub(super) fn dependencies_ready<'a, 'b: 'a>(
     in_flight
         .into_iter()
         .all(|earlier| batch.reads.is_disjoint(&earlier.writes))
-}
-
-pub(super) struct BatchPrompt {
-    pub(super) speakers: Vec<Option<String>>,
-    /// Where each on-screen line was drawn ("battle log (Scene_Battle)").
-    pub(super) shown: Vec<Option<String>>,
-    pub(super) header: Vec<String>,
-    pub(super) row_headers: Vec<Vec<String>>,
-    pub(super) glossary: Vec<(String, String)>,
-}
-
-impl BatchPrompt {
-    pub(super) fn new(
-        scene_batch: &SceneBatch<'_>,
-        characters: &characters::Index,
-        cache: &TranslationCache,
-        terms: &[&str],
-        ctl: &Ctl,
-    ) -> Self {
-        let places: Vec<_> = scene_batch
-            .texts
-            .iter()
-            .map(|text| ctl.shown_for(text))
-            .collect();
-        let speakers: Vec<_> = scene_batch
-            .lines
-            .iter()
-            .zip(&places)
-            .map(|(line, place)| {
-                let extracted = line.filter(|line| !line.name).and_then(|line| {
-                    let name = line.speaker.as_ref()?.name.as_deref()?;
-                    Some(characters.target_name(name, cache).to_owned())
-                });
-                // An on-screen message with no speaker of its own: the name
-                // its name box showed.
-                extracted.or_else(|| {
-                    let name = place.as_ref()?.speaker.as_deref()?;
-                    Some(characters.target_name(name, cache).to_owned())
-                })
-            })
-            .collect();
-        let shown = places
-            .iter()
-            .map(|place| place.as_ref().and_then(|place| place.line()))
-            .collect();
-        let header = characters.header(
-            scene_batch
-                .lines
-                .iter()
-                .flatten()
-                .map(|line| line.key.as_str()),
-            cache,
-        );
-        let glossary: Vec<_> = terms
-            .iter()
-            .map(|&source| {
-                let target = characters
-                    .explicit_name(source, cache)
-                    .or_else(|| cache.get(source))
-                    .unwrap_or_default();
-                (source.to_owned(), target.to_owned())
-            })
-            .collect();
-
-        let row_headers = if scene_batch.lines.len() == 1 {
-            vec![header.clone()]
-        } else {
-            scene_batch
-                .lines
-                .iter()
-                .map(|line| characters.header(line.map(|line| line.key.as_str()), cache))
-                .collect()
-        };
-        Self {
-            speakers,
-            shown,
-            header,
-            row_headers,
-            glossary,
-        }
-    }
 }
 
 /// Normal runs and live fixes share cache validation and batch planning.
@@ -812,6 +734,7 @@ pub(super) struct BatchInput<'a, 'scene> {
     pub title: Option<&'a str>,
     pub limits: (usize, usize),
     pub with_context: bool,
+    pub ctl: &'a Ctl,
 }
 
 pub(super) struct BatchPlanner<'a> {
@@ -847,6 +770,7 @@ impl BatchPlanner<'_> {
             title,
             limits,
             with_context,
+            ctl,
         } = input;
         if game.engine == crate::engine::EngineKind::Unity {
             // Unity already ordered its candidates by source priority and
@@ -929,7 +853,7 @@ impl BatchPlanner<'_> {
                 )
             },
             |batch, idx| {
-                BatchDependencies::line_reads(batch, idx, characters, glossary)
+                BatchDependencies::line_reads(batch, idx, characters, glossary, ctl)
                     .into_iter()
                     .map(str::to_owned)
                     .collect()
@@ -1056,18 +980,18 @@ impl<'a> CachePlan<'a> {
             })
             .collect();
 
+        let refresh = |&&(line, different_speaker): &&(&Line, bool)| {
+            let changed = characters.changed(&line.key).max(
+                only.is_none()
+                    .then(|| characters.exchange_changed(line))
+                    .flatten(),
+            );
+            needs_character_refresh(cache, line, changed, different_speaker, &initial_keep_terms)
+        };
         let stale: HashSet<&'a str> = if workers <= 1 || candidates.len() < 512 {
             candidates
                 .iter()
-                .filter(|&&(line, different_speaker)| {
-                    needs_character_refresh(
-                        cache,
-                        line,
-                        characters.changed(&line.key),
-                        different_speaker,
-                        &initial_keep_terms,
-                    )
-                })
+                .filter(refresh)
                 .map(|&(line, _)| line.key.as_str())
                 .collect()
         } else {
@@ -1076,21 +1000,13 @@ impl<'a> CachePlan<'a> {
                 let handles: Vec<_> = candidates
                     .chunks(chunk_size)
                     .map(|chunk| {
-                        let terms = &initial_keep_terms;
+                        let refresh = &refresh;
                         scope.spawn(move || {
                             chunk
                                 .iter()
-                                .filter(|&&(line, different_speaker)| {
-                                    needs_character_refresh(
-                                        cache,
-                                        line,
-                                        characters.changed(&line.key),
-                                        different_speaker,
-                                        terms,
-                                    )
-                                })
+                                .filter(refresh)
                                 .map(|&(line, _)| line.key.as_str())
-                                .collect::<Vec<_>>()
+                                .collect()
                         })
                     })
                     .collect();
@@ -1411,6 +1327,7 @@ mod tests {
             offset: None,
             key: key.into(),
             command: None,
+            message_row: None,
             speaker: None,
             name: false,
             page: None,

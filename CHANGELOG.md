@@ -9,6 +9,19 @@ bar).
 
 ## Unreleased
 
+## 5.2.0 — 2026-12-13
+
+RPGT 5.2 gets "he" and "she" right more often when PLaMo translates Japanese RPG Maker MV and MZ games. It works out from the game's own text who is a he or a she, and tells the model when a line leaves out who it is about.
+
+Replaces the test build 5.2.0-rc.1.
+
+### Added
+- RPGT guesses whether a character is "he" or "she" from Japanese game text: the words they use for themselves, how their sentences end, how others address them, and role words in their name. Without clear, agreeing clues it makes no guess. A choice made with `rpgt characters --set` always wins, and `unknown` turns the guess off for that character.
+
+### Changed
+- PLaMo 3 Translate picks the right "he" or "she" more often when a Japanese line leaves out who it is about: if the character named in that line or the lines just before it is known or guessed to be he or she, RPGT tells the model. Translate and Auto fix both do this without extra requests. Lines that are already translated keep their wording until you translate them again.
+- A name typed at the start of a message counts as the speaker, not as the person being talked about.
+
 ## 5.1.1 — 2026-12-12
 
 RPGT 5.1.1 makes Auto fix much faster on RPG Maker games, keeps it running while the game covers the RPGT window, and fixes a crash in games whose plugins make some text read-only.

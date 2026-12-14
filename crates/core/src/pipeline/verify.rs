@@ -6,7 +6,8 @@ pub(crate) use super::assess::{
     assess, assess_game_locations, assess_locations, assess_locations_for,
     assess_locations_for_with_threads,
 };
-use super::plan::{BatchPrompt, SceneBatch};
+use super::plan::SceneBatch;
+use super::request::BatchPrompt;
 use super::request::RequestedBatch;
 use crate::activity;
 use crate::codes::{looks_like_meta, BatchLiterals, PreparedLine};
@@ -62,6 +63,7 @@ pub fn check_batch_answer(
         src,
         tgt,
         context,
+        None,
         (None, &[], &[]),
         |_, _| (),
     );
@@ -145,7 +147,7 @@ fn try_accept_local(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_answer(
+fn check_answer(
     llm: &Llm,
     line: &PreparedLine<'_>,
     reply: Option<&str>,
@@ -153,6 +155,7 @@ pub(crate) fn check_answer(
     src: &str,
     tgt: &str,
     context: &str,
+    exchange: Option<&llm::CharacterExchange>,
     metadata: (Option<&str>, &[String], &[&str]),
     rejected: impl FnOnce(&str, Option<&str>),
 ) -> (CheckedAnswer, bool, usize) {
@@ -301,7 +304,10 @@ pub(crate) fn check_answer(
             ));
         }
     }
-    let ctx_arg = (!context.is_empty()).then_some(context.as_str());
+    let ctx_arg = llm::RetryContext {
+        adjacent: (!context.is_empty()).then_some(context.as_str()),
+        exchange,
+    };
     let mut rechecked_echo = echo;
     let best_partial = |retry: Option<&crate::codes::Restored>, retried| {
         [result.as_ref(), retry]
@@ -367,7 +373,16 @@ pub(crate) fn check_answer(
     {
         rechecked_echo = true;
         let note = format!("{context}  {NO_FOREIGN_NOTE}");
-        let answer = match llm.recheck_echo(line.core(), src, tgt, Some(&note), boundaries) {
+        let answer = match llm.recheck_echo(
+            line.core(),
+            src,
+            tgt,
+            llm::RetryContext {
+                adjacent: Some(&note),
+                exchange,
+            },
+            boundaries,
+        ) {
             Ok(answer) => answer,
             Err(error) => return retry_failure(error),
         };
@@ -561,6 +576,7 @@ impl Verify<'_> {
                 self.pair.0,
                 self.pair.1,
                 scene_batch.contexts.get(idx).map_or("", String::as_str),
+                prompt.exchanges.get(idx).and_then(Option::as_ref),
                 (
                     prompt.speakers[idx].as_deref(),
                     &prompt.header,
@@ -604,6 +620,7 @@ impl Verify<'_> {
             batch_replies: Vec<Option<String>>,
             shift_start: Option<usize>,
             contexts: Vec<String>,
+            exchanges: Vec<Option<llm::CharacterExchange>>,
             speakers: Vec<Option<String>>,
             header: Vec<String>,
             kept_names: Vec<String>,
@@ -628,6 +645,7 @@ impl Verify<'_> {
                 .collect(),
             shift_start: other_sources.shift_start(),
             contexts: scene_batch.contexts.clone(),
+            exchanges: prompt.exchanges.clone(),
             speakers: prompt.speakers.clone(),
             header: prompt.header.clone(),
             kept_names: self.kept_names.iter().map(|&s| s.to_owned()).collect(),
@@ -658,6 +676,7 @@ impl Verify<'_> {
                     &shared.pair.0,
                     &shared.pair.1,
                     shared.contexts.get(idx).map_or("", String::as_str),
+                    shared.exchanges.get(idx).and_then(Option::as_ref),
                     (shared.speakers[idx].as_deref(), &shared.header, &kept_refs),
                     |reason, answer| {
                         note = Some((reason.to_owned(), answer.map(str::to_owned)));

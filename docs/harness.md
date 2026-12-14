@@ -17,6 +17,14 @@ in the system prompt. Applicable pronouns and glossary renderings are
 context alongside the unchanged JSON array request. Follow
 [Characters and pronouns](characters.md) for precedence and editing.
 
+PLaMo 3 Translate keeps its native single-line request. Its profile can prepend
+one user and assistant exchange about a named character. Batch planning selects
+the subject and records its name as a dependency. Request preparation looks up
+the target name after any earlier batch that translates it. The exchange uses
+the same supplemental context budget as adjacent
+lines. If space runs out, the exchange is omitted. The answer checks discard
+an echo of the exchange before it can be accepted as a translation.
+
 This document owns how a request to a model is shaped: unit of work, context,
 code handling, output format and constraints. The model catalogue
 lives in [`model-catalogue.md`](model-catalogue.md); the checks that judge an answer

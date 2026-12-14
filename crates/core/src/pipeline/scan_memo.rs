@@ -200,6 +200,7 @@ impl Scan {
             let scenes = self.scenes(game)?;
             let built = Arc::new(crate::characters::Scanned::new(
                 game,
+                pair.0,
                 scenes,
                 &self.ex.name_box_names,
             )?);

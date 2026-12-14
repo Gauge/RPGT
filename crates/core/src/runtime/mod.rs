@@ -23,7 +23,9 @@ pub use catalogue::{
     PairMeasurement, PairMetric, PairRating, PromptProfile, ReasoningOff, Tier, GENERIC_PROFILE,
     TESTED_LANGUAGES,
 };
-pub(crate) use catalogue::{endpoint_prompt_profile, endpoint_translation_only};
+pub(crate) use catalogue::{
+    endpoint_prompt_profile, endpoint_translation_only, gender_clues, GenderClues,
+};
 pub use download::{
     Download, DownloadProgress, DownloadStore, ModelState, Storage, VerifiedDownload,
 };

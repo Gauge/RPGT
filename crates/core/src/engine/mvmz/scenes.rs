@@ -35,7 +35,15 @@ pub struct Group {
     pub speaker: Option<Speaker>,
     pub name: bool,
     pub command_code: Option<u64>,
+    pub(crate) message_row: Option<MessageRow>,
     pub page: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MessageRow {
+    pub(crate) start: usize,
+    pub(crate) first: bool,
+    pub(crate) more_text: bool,
 }
 
 struct Command {
@@ -44,6 +52,7 @@ struct Command {
     branches: Vec<String>,
     cues: Cues,
     name: bool,
+    message_row: Option<MessageRow>,
 }
 
 pub struct SceneIndex<'a> {
@@ -735,12 +744,40 @@ fn commands(
     let mut staging = Staging::default();
     let mut last_indent = 0;
     let mut variable_branches = Vec::new();
+    let mut message_start = 0;
     list.iter()
         .enumerate()
         .map(|(index, command)| {
             // MV/MZ Game_Interpreter.command101 consumes 401 continuations and
             // can consume 102. command402/403 select a branch, and 404 ends it.
             let code = command["code"].as_u64().unwrap_or_default();
+            let message_row = matches!(code, 401 | 405).then(|| {
+                let embedded = |row: &Value| {
+                    row["parameters"][0]
+                        .as_str()
+                        .is_some_and(|text| text.contains('\n'))
+                };
+                let standalone = embedded(command);
+                let first = standalone
+                    || index == 0
+                    || list[index - 1]["code"] != code
+                    || embedded(&list[index - 1]);
+                if first {
+                    message_start = index;
+                }
+                let more_text = first
+                    && !standalone
+                    && list[index + 1..]
+                        .iter()
+                        .take_while(|row| row["code"] == code && !embedded(row))
+                        .filter_map(|row| row["parameters"][0].as_str())
+                        .any(|text| !crate::codes::display_text(text).trim().is_empty());
+                MessageRow {
+                    start: message_start,
+                    first,
+                    more_text,
+                }
+            });
             let indent = command["indent"].as_u64().unwrap_or_default();
             let params = &command["parameters"];
             let conditional = variable_branch(&mut variable_branches, command, code, indent);
@@ -921,6 +958,7 @@ fn commands(
                 branches: branch_stack.iter().map(|entry| entry.2.clone()).collect(),
                 cues,
                 name: code == 101,
+                message_row,
             }
         })
         .collect()
@@ -998,6 +1036,7 @@ impl<'a> SceneIndex<'a> {
                         speaker,
                         name: entry.name,
                         command_code: None,
+                        message_row: None,
                         page: Some(entry.page),
                     });
                 }
@@ -1072,6 +1111,15 @@ impl<'a> SceneIndex<'a> {
                     speaker: self.portraits.speaker(&command.cues),
                     name: command.name,
                     command_code: Some(command.code),
+                    message_row: command.message_row.filter(|_| {
+                        matches!(
+                            self.game.engine,
+                            crate::engine::EngineKind::Mv | crate::engine::EngineKind::Mz
+                        ) && matches!(
+                            &path[prefix.len()..],
+                            [Seg::Idx(_), Seg::Key(_), Seg::Idx(0)]
+                        )
+                    }),
                     page: None,
                 });
             }
@@ -1083,6 +1131,7 @@ impl<'a> SceneIndex<'a> {
             speaker: None,
             name,
             command_code: None,
+            message_row: None,
             page: None,
         })
     }

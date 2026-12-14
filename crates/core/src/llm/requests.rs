@@ -277,7 +277,8 @@ impl Llm {
 
     /// The request for `text` in the profile's native shape, or `None` when
     /// the profile uses RPGT's own instructions.
-    pub(super) fn native_turn(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_turn<'a>(
         &self,
         text: String,
         source_lang: &str,
@@ -285,7 +286,8 @@ impl Llm {
         context: Option<&str>,
         terms: &[(&str, &str)],
         retry: bool,
-    ) -> Result<Option<NativeTurn>> {
+        exchange: Option<&'a super::CharacterExchange>,
+    ) -> Result<Option<NativeTurn<'a>>> {
         let Some(request) = self.native_request() else {
             return Ok(None);
         };
@@ -314,7 +316,21 @@ impl Llm {
                 .collect();
             kwargs.insert(name.clone(), Value::Array(entries));
         }
-        Ok(Some(NativeTurn { text, kwargs }))
+        let exchange = exchange.filter(|exchange| {
+            self.prompt_profile.is_some_and(|profile| {
+                profile.character_exchange.is_some()
+                    && exchange.user != text
+                    && exchange.fits(
+                        profile,
+                        context.map_or(0, |context| context.chars().count()),
+                    )
+            })
+        });
+        Ok(Some(NativeTurn {
+            text,
+            kwargs,
+            exchange,
+        }))
     }
 
     /// Translation requests go out in the profile's native shape when it has
@@ -322,7 +338,7 @@ impl Llm {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn translation_request(
         &self,
-        native: Option<&NativeTurn>,
+        native: Option<&NativeTurn<'_>>,
         system: &str,
         user: &str,
         temperature: Option<f64>,
@@ -357,7 +373,7 @@ impl Llm {
     /// profile's template options.
     pub(super) fn native_post(
         &self,
-        turn: &NativeTurn,
+        turn: &NativeTurn<'_>,
         temperature: Option<f64>,
         max_tokens: Option<i64>,
         format: ReplyFormat,
@@ -373,7 +389,15 @@ impl Llm {
             None,
             format,
         );
-        body["messages"] = json!([{"role": "user", "content": turn.text}]);
+        body["messages"] = if let Some(exchange) = &turn.exchange {
+            json!([
+                {"role": "user", "content": exchange.user},
+                {"role": "assistant", "content": exchange.assistant},
+                {"role": "user", "content": turn.text},
+            ])
+        } else {
+            json!([{"role": "user", "content": turn.text}])
+        };
         if !turn.kwargs.is_empty() {
             let kwargs = body
                 .as_object_mut()
@@ -404,8 +428,15 @@ impl Llm {
         }
         let context = self.retry_context(context);
         let text = self.translation_input(&[masked])?;
-        let Some(turn) =
-            self.native_turn(text, source_lang, target_lang, Some(context), &[], false)?
+        let Some(turn) = self.native_turn(
+            text,
+            source_lang,
+            target_lang,
+            Some(context),
+            &[],
+            false,
+            None,
+        )?
         else {
             return Ok(None);
         };

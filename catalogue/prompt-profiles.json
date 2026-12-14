@@ -603,6 +603,12 @@
         "language_codes": { "english": "en", "japanese": "ja" },
         "context_kwarg": "context"
       },
+      "character_exchange": {
+        "direction": ["japanese", "english"],
+        "he": { "source": "{source}の話をしよう。彼は男性だ。", "target": "Let's talk about {target}. He is a man." },
+        "she": { "source": "{source}の話をしよう。彼女は女性だ。", "target": "Let's talk about {target}. She is a woman." },
+        "reserved_tokens": ["<|", "<s>", "</s>", "<unk>", "<pad>"]
+      },
       "directions": [["japanese", "english"]]
     },
     {
@@ -652,6 +658,12 @@
         "template_kwargs": { "source_lang": "{src}", "target_lang": "{tgt}" },
         "language_codes": { "english": "en", "japanese": "ja" },
         "context_kwarg": "context"
+      },
+      "character_exchange": {
+        "direction": ["japanese", "english"],
+        "he": { "source": "{source}の話をしよう。彼は男性だ。", "target": "Let's talk about {target}. He is a man." },
+        "she": { "source": "{source}の話をしよう。彼女は女性だ。", "target": "Let's talk about {target}. She is a woman." },
+        "reserved_tokens": ["<|", "<s>", "</s>", "<unk>", "<pad>"]
       },
       "directions": [["japanese", "english"]]
     },

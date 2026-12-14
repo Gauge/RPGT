@@ -42,6 +42,7 @@ license_notice() {
     printf '  assets/rpgt.desktop\n  assets/rpgt.svg (icon artwork; glyphs as noted above)\n'
     printf '  assets/rpgt.ico and assets/icons/rpgt-*.png (from rpgt.svg)\n'
     printf '  catalogue/models.json, catalogue/prompt-profiles.json, catalogue/recognition.json and catalogue/recommendations.json (model metadata, prompt profiles, recognition and recommendations)\n'
+    printf '  catalogue/gender-clues.json (character pronoun clues by source language)\n'
 
     printf '\nUnity serialized-file reader (adapted from unity-rs-core 0.6.3, MIT)\n\n'
     cat crates/unity/src/assets/format/LICENSE-MIT

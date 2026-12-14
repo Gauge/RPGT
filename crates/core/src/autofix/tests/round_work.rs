@@ -385,6 +385,136 @@ fn load_time_publish_once_child() {
 }
 
 #[test]
+fn character_exchange_is_sent_in_both_auto_fix_modes() {
+    run_isolated_child("autofix::tests::round_work::character_exchange_auto_fix_child");
+}
+
+#[test]
+#[ignore = "runs as a child with an isolated app home"]
+fn character_exchange_auto_fix_child() {
+    const MODEL: &str = "plamo-3-translate-0-8b";
+    const NAME: &str = "トリオ";
+    const BEFORE: &str = "トリオに知らせた。";
+    const ANSWER: &str = "He left early.";
+
+    for (mode, line) in [
+        ("load_time", "先に帰ってしまった。"),
+        ("copy", "先に戻ってしまった。"),
+    ] {
+        let mut script = Script::default();
+        script.expect("GET", "/v1/models", |_| {
+            Reply::json(
+                200,
+                json!({
+                    "data": [{"id": MODEL, "capabilities": {"chat_template_kwargs": true}}]
+                }),
+            )
+        });
+        script.chat(Reply::chat(ANSWER));
+        let server = script.start();
+        let home = config::app_dir();
+        let cfg = json!({
+            "config_version": 4,
+            "translation_mode": mode,
+            "connections": [{"id":"mt", "name":"MT", "address":server.url(), "model":MODEL}],
+            "active_connection": "mt",
+            "source_language": "Japanese",
+            "target_language": "English",
+        });
+        fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+        let cfg = config::try_load_config().unwrap();
+        let game = synthetic_game(&home.join("originals").join(mode), &[BEFORE, line]);
+        fs::write(
+            game.path.join("data/Actors.json"),
+            json!([
+                null,
+                {"id": 1, "name": NAME, "profile": "he/him"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            game.path.join("data/Map001.json"),
+            json!({
+                "events": [null, {"pages":[{"list":[
+                    {"code":101,"parameters":["",0,0,2,""]},
+                    {"code":401,"parameters":[BEFORE]},
+                    {"code":401,"parameters":[line]},
+                    {"code":0,"parameters":[]}
+                ]}]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let is_load_time = mode == "load_time";
+        assert_eq!(
+            crate::engine::mvmz::translation_file::load_time(&game, &cfg),
+            is_load_time
+        );
+        let mut cache = TranslationCache::for_game(&game.path, "Japanese", "English").unwrap();
+        cache.put(NAME, "Torio");
+        cache.put(BEFORE, "I told Torio.");
+        cache.flush().unwrap();
+        drop(cache);
+
+        let mut quiet = |_: &str| {};
+        let copy = crate::workdir::prepare_with_mode(
+            &game,
+            "English",
+            "English",
+            crate::workdir::CopyMode::Reuse,
+            &mut quiet,
+        )
+        .unwrap();
+        let mut session = Session::resume(
+            &game,
+            &copy,
+            ("Japanese", "English"),
+            is_load_time,
+            &mut quiet,
+        );
+        let mut ctl = Ctl::default();
+        session.prepare_batch_ctl(&cfg, &mut ctl);
+        ctl.set_model_checked(true);
+        let mut logs = Vec::new();
+        let result = run_batch(
+            &game,
+            &cfg,
+            ("Japanese", "English"),
+            &[item(line)],
+            &ctl,
+            None,
+            &mut |line| logs.push(line.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            result.fixed.len(),
+            1,
+            "{mode}: {result:?}\n{}",
+            logs.join("\n")
+        );
+        let requests = server.finish();
+        let request = requests
+            .iter()
+            .find(|request| request.path == crate::test_server::CHAT)
+            .unwrap();
+        assert_eq!(
+            request.body["messages"],
+            json!([
+                {"role":"user", "content":"トリオの話をしよう。彼は男性だ。"},
+                {"role":"assistant", "content":"Let's talk about Torio. He is a man."},
+                {"role":"user", "content":line},
+            ]),
+            "{mode}"
+        );
+        assert_eq!(
+            request.body["chat_template_kwargs"]["context"],
+            format!("before: {BEFORE}")
+        );
+    }
+}
+
+#[test]
 fn section_map_is_computed_once_for_100_progress_reads() {
     struct NoAssets;
     impl crate::engine::AssetIndex for NoAssets {

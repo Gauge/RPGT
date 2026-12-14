@@ -1,7 +1,7 @@
 use crate::{
     cache::{location_key, TranslationCache},
     detect::Game,
-    engine::mvmz::scenes::{ContextInfo, SceneIndex, Speaker},
+    engine::mvmz::scenes::{ContextInfo, MessageRow, SceneIndex, Speaker},
     extract::{format_location, Extraction, Seg},
 };
 use anyhow::Result;
@@ -14,6 +14,7 @@ pub(crate) struct Line {
     pub offset: Option<usize>,
     pub key: String,
     pub command: Option<(usize, usize)>,
+    pub message_row: Option<MessageRow>,
     pub speaker: Option<Speaker>,
     pub name: bool,
     pub page: Option<usize>,
@@ -150,6 +151,7 @@ pub(crate) fn assemble_from_with_threads(
             offset,
             source: source.clone(),
             command,
+            message_row: group.message_row,
             speaker: group.speaker,
             name: group.name,
             page: group.page,

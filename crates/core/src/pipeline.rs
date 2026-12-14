@@ -32,11 +32,12 @@ pub(crate) use guests::{Guest, TurnWait};
 #[cfg(test)]
 use plan::dependencies_ready;
 pub use plan::{adjacency_context, file_positions, group_pending, make_batches};
-use plan::{BatchDependencies, BatchPrompt, SceneBatch};
+use plan::{BatchDependencies, SceneBatch};
 pub(crate) use progress::Rank as SectionRank;
 pub use progress::{
     section_map, sections_from_extraction, CurrentWork, Section, SectionProgress, Sections,
 };
+use request::BatchPrompt;
 pub(crate) use scan::{session_lookahead, session_scan};
 use verify::ShiftCounts;
 pub(crate) use verify::{assess, assess_game_locations, assess_locations, assess_locations_for};

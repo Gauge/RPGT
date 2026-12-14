@@ -194,6 +194,38 @@ fn a_malformed_native_request_or_direction_is_rejected() {
 }
 
 #[test]
+fn character_exchange_templates_require_the_profiles_own_direction_and_native_layout() {
+    let rejected: [fn(&mut serde_json::Value); 7] = [
+        |p| p["character_exchange"]["he"]["source"] = "{target}".into(),
+        |p| p["character_exchange"]["she"]["target"] = "{target} {target}".into(),
+        |p| p["character_exchange"]["he"]["target"] = "{target} {extra}".into(),
+        |p| p["character_exchange"]["he"]["target"] = "<|plamo:op|>{target}".into(),
+        |p| p["character_exchange"]["direction"] = serde_json::json!(["english", "japanese"]),
+        |p| p["directions"] = serde_json::json!([]),
+        |p| p["translation_only"] = false.into(),
+    ];
+    for edit in rejected {
+        assert!(plamo_profile_with(edit).is_err());
+    }
+    assert!(plamo_profile_with(|profile| {
+        profile
+            .as_object_mut()
+            .unwrap()
+            .remove("character_exchange");
+    })
+    .is_ok());
+    let profiles = parse_prompt_profiles(PROFILES).unwrap();
+    assert_eq!(
+        profiles
+            .iter()
+            .filter(|p| p.character_exchange.is_some())
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["plamo-3-translate-0-8b", "plamo-3-translate-2b"],
+    );
+}
+
+#[test]
 fn every_pair_specific_profile_has_preflight_samples_for_its_sources() {
     let profiles = Catalogue::parse(MODELS, PROFILES).unwrap().profiles;
     assert!(profiles
